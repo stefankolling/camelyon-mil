@@ -88,6 +88,9 @@ def code_commit() -> str:
     return git_commit()
 
 
+MAX_PIXEL_ANISOTROPY = 0.01   # |mpp_x - mpp_y| / mpp_x: the micrometre grid assumes square pixels
+
+
 class NoTissueError(RuntimeError):
     pass
 
@@ -125,6 +128,9 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
     timings: dict[str, float] = defaultdict(float)
     t_start = time.perf_counter()
     reader = reader_factory(slide_path)
+    if abs(reader.mpp0 - reader.mpp0_y) / reader.mpp0 > MAX_PIXEL_ANISOTROPY:
+        raise ResolutionError(f"{slide_id}: pixels are not square ({reader.mpp0:.4f} × {reader.mpp0_y:.4f} µm); "
+                              "the 112 µm grid assumes they are")
     level = pick_level(reader, TARGET_MPP)
     lmpp = level_mpp(reader, level)
     if lmpp > TARGET_MPP * 1.05 and not opts.allow_upsampling:

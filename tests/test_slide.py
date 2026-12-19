@@ -1,4 +1,5 @@
 import numpy as np
+import openslide
 import pytest
 from PIL import Image
 
@@ -42,10 +43,46 @@ def test_array_reader_pads_outside_with_white():
     assert (out[:8, :8] == 0).all() and (out[8:, :] == 255).all() and (out[:, 8:] == 255).all()
 
 
+class FakeOpenSlide:
+    """Stands in for openslide.OpenSlide: given properties, two levels, and a record of close()."""
+    closed: list = []
+
+    def __init__(self, props):
+        self.properties = props
+        self.level_downsamples = (1.0, 2.0)
+        self.level_dimensions = ((100, 80), (50, 40))
+
+    def close(self):
+        FakeOpenSlide.closed.append(self)
+
+
+def _fake_openslide(monkeypatch, props):
+    FakeOpenSlide.closed = []
+    monkeypatch.setattr(openslide, "OpenSlide", lambda path: FakeOpenSlide(props))
+
+
+@pytest.mark.parametrize("props", [{}, {"openslide.mpp-x": "0.25"}, {"openslide.mpp-y": "0.25"}])
+def test_a_slide_without_mpp_is_refused_and_closed(monkeypatch, props):
+    _fake_openslide(monkeypatch, props)
+    with pytest.raises(ValueError, match="no µm/px"):
+        slide.open_slide("x.tif")
+    assert len(FakeOpenSlide.closed) == 1
+
+
+def test_the_reader_reads_both_mpps_and_falls_back_to_tiff_make(monkeypatch):
+    _fake_openslide(monkeypatch, {"openslide.mpp-x": "0.25", "openslide.mpp-y": "0.26", "tiff.Make": "Hamamatsu"})
+    r = slide.open_slide("x.tif")
+    assert (r.mpp0, r.mpp0_y) == (0.25, 0.26)
+    assert r.metadata()["manufacturer"] == "Hamamatsu"
+    _fake_openslide(monkeypatch, {"openslide.mpp-x": "0.25", "openslide.mpp-y": "0.25", "tiff.Make": "x",
+                                  "philips.DICOM_MANUFACTURER": "3DHistech"})
+    assert slide.open_slide("x.tif").metadata()["manufacturer"] == "3DHistech"
+
+
 @pytest.mark.data
 def test_openslide_reader_on_tumor_108(tumor_108):
     r = slide.open_slide(tumor_108)
-    assert abs(r.mpp0 - 0.2263) < 1e-3
+    assert abs(r.mpp0 - 0.2263) < 1e-3 and abs(r.mpp0_y - r.mpp0) / r.mpp0 < 0.01
     assert slide.pick_level(r, 0.5) == 1
     assert r.metadata()["manufacturer"] == "Hamamatsu"
     region = r.read_region(60_000, 50_000, 1, 300, 200)

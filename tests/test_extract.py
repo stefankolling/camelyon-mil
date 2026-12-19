@@ -220,3 +220,20 @@ def test_an_encoder_without_a_revision_is_recorded_as_unknown(tmp_path, syntheti
     extract.extract_slide("unused", "tumor_001", tmp_path / "s.h5", {"phikon": NoRevision()}, _opts(),
                           reader_factory=factory, device=torch.device("cpu"))
     assert store.read_attrs(tmp_path / "s.h5")["phikon_revision"] == "unknown"
+
+
+@pytest.mark.parametrize("mpp0_y, refused", [(4.1, True), (3.9, True), (4.02, False)])
+def test_extract_refuses_pixels_that_are_not_square(tmp_path, mpp0_y, refused):
+    reader = slide.ArrayReader(synthetic_he(384, 576, seed=3), mpp0=4.0, n_levels=4, mpp0_y=mpp0_y)
+    out = tmp_path / "s.h5"
+
+    def run():
+        return extract.extract_slide("unused", "tumor_001", out, {"phikon": StubEncoder()}, _opts(),
+                                     reader_factory=lambda _: reader, device=torch.device("cpu"))
+
+    if refused:
+        with pytest.raises(extract.ResolutionError, match="not square"):
+            run()
+        assert not out.exists()
+    else:
+        assert run()["n_tiles"] > 0
