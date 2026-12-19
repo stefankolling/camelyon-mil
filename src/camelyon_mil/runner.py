@@ -15,6 +15,7 @@ from .config import MAX_CONSECUTIVE_DOWNLOAD_FAILURES, NET_MAX_OUTAGE_S, Paths
 from .extract import ExtractOptions, extract_slide
 from .fetch import FetchItem, NetworkUnavailable, Prefetcher
 from .manifest import SlideRecord
+from .sparse import fetch_attrs, sidecar_path
 from .store import is_complete
 
 
@@ -26,6 +27,7 @@ class SlideJob:
     local_path: Path
     out_path: Path
     options: ExtractOptions
+    size: int | None = None       # bytes, from the manifest: the download checks it against the server's
 
 
 def plan_jobs(records: list[SlideRecord], paths: Paths, dataset: str,
@@ -40,7 +42,7 @@ def plan_jobs(records: list[SlideRecord], paths: Paths, dataset: str,
         opts = ExtractOptions(with_views=r.dataset == "c16" and r.subset == "train",
                               keep_jpeg=r.dataset == "c16" and r.subset == "test")
         jobs.append(SlideJob(r.slide_id, object_url(r.key), r.md5, paths.slides / f"{r.slide_id}.tif",
-                             paths.features / r.dataset / f"{r.slide_id}.h5", opts))
+                             paths.features / r.dataset / f"{r.slide_id}.h5", opts, r.size))
     return jobs
 
 
@@ -99,9 +101,11 @@ def _prune_failures(path: Path, jobs: list[SlideJob]) -> None:
 
 
 def extract_job(job: SlideJob, encoders: dict, workers: int, extract_fn: Callable[..., dict] = extract_slide) -> dict:
-    """Extract one downloaded slide. The manifest MD5 goes into the HDF5 attrs."""
+    """Extract one downloaded slide. The HDF5 attrs get the manifest MD5, which names the published file, and how
+    the slide was fetched (sparse.fetch_attrs: range or whole, whether its MD5 was verified)."""
     return extract_fn(job.local_path, job.slide_id, job.out_path, encoders,
-                      dataclasses.replace(job.options, num_workers=workers), extra_attrs={"md5": job.md5})
+                      dataclasses.replace(job.options, num_workers=workers),
+                      extra_attrs={"md5": job.md5, **fetch_attrs(job.local_path)})
 
 
 def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failures_csv: Path,
@@ -124,7 +128,7 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
             pending.append(j)
     log(f"{len(pending)} to do, {summary.skipped} already complete")
     t0 = time.time()
-    items = [FetchItem(j.url, j.local_path, j.md5) for j in pending]
+    items = [FetchItem(j.url, j.local_path, j.md5, j.size) for j in pending]
     stop: str | None = None
     consecutive = 0                                                  # download failures in a row
     with contextlib.closing(iter(prefetch_fn(items))) as fetched:   # an abort cancels running downloads at once
@@ -155,9 +159,11 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
                     if consecutive >= max_consecutive_failures:
                         stop = (f"{consecutive} downloads failed in a row: stopping the run. Check the disk space "
                                 f"and {failures_csv.name}; the same command resumes the run.")
-            # Reached only after a success or an Exception: on Ctrl-C the downloaded slide stays for the rerun.
+            # Reached only after a success or an Exception: on Ctrl-C the downloaded slide (and its sidecar) stays
+            # for the rerun. A kept slide loses only its sidecar.
             if job.slide_id not in keep_ids:
                 job.local_path.unlink(missing_ok=True)
+            sidecar_path(job.local_path).unlink(missing_ok=True)
             if stop:
                 break
     if stop:

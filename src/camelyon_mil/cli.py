@@ -25,6 +25,9 @@ def build_parser() -> argparse.ArgumentParser:
     pick.add_argument("--pilot", action="store_true", help="20 CAMELYON16 slides: 8 normal, 8 tumour, 4 test")
     pick.add_argument("--only", nargs="+", default=None)
     ex.add_argument("--workers", type=int, default=NUM_WORKERS)
+    ex.add_argument("--fetch", choices=["range", "whole"], default="range",
+                    help="range: fetch only the bytes extraction reads (docs/notes/range-reads.md; default); "
+                         "whole: download each whole slide and check its MD5")
     sub.add_parser("smoke", help="extract data/slides/tumor_108.tif without downloading")
     qt = sub.add_parser("qc-tissue", help="Dice against the official CAMELYON16 masks, plus a contact sheet")
     qt.add_argument("--only", nargs="+", default=None)
@@ -102,12 +105,24 @@ def main(argv: list[str] | None = None) -> int:
             jobs = plan_jobs(records, paths, args.set, only)
         except ValueError as e:                   # unknown --only IDs
             parser.error(str(e))
+        from .fetch import Prefetcher
+        from .sparse import fetch_sparse, sidecar_path
+        if args.fetch == "range":
+            prefetch = functools.partial(Prefetcher, download_fn=fetch_sparse)
+        else:
+            prefetch = Prefetcher
+            for j in jobs:                        # a sidecar left by a range run would mislabel the whole file
+                sidecar_path(j.local_path).unlink(missing_ok=True)
         encoders = _encoders()
         run_one = functools.partial(extract_job, encoders=encoders, workers=args.workers)
         log = _logger(paths.logs / f"extract-{args.set}.log")
         with _forward_package_logs(log):
+            log(f"fetch mode: {args.fetch} ("
+                + ("only the bytes extraction reads, MD5 not checked; docs/notes/range-reads.md)"
+                   if args.fetch == "range" else "whole slides, MD5 checked)"))
             try:
-                summary = run_jobs(jobs, run_one, paths.logs / f"failures-{args.set}.csv", log=log, keep_ids=KEEP)
+                summary = run_jobs(jobs, run_one, paths.logs / f"failures-{args.set}.csv", log=log, keep_ids=KEEP,
+                                   prefetch_fn=prefetch)
             except RunStopped:
                 return 3                          # already logged: why, and that the same command resumes
         return 0 if summary.failed == 0 else 1

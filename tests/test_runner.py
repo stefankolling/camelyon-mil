@@ -1,15 +1,16 @@
 import csv
+import json
 
 import numpy as np
 import pytest
 
-from camelyon_mil import fetch, runner, store
+from camelyon_mil import extract, fetch, runner, sparse, store
 from camelyon_mil.config import project_paths
 from camelyon_mil.manifest import SlideRecord
 
 
-def _rec(sid, dataset="c16", subset="train", md5="m"):
-    return SlideRecord(sid, dataset, subset, 0, sid, f"CAMELYON16/images/{sid}.tif", 1, md5, "")
+def _rec(sid, dataset="c16", subset="train", md5="m", size=1):
+    return SlideRecord(sid, dataset, subset, 0, sid, f"CAMELYON16/images/{sid}.tif", size, md5, "")
 
 
 def test_plan_jobs_sets_options_by_subset(tmp_path):
@@ -74,9 +75,9 @@ def test_run_jobs_skips_done_records_failures_and_cleans_up(tmp_path):
     assert keep.exists()                                          # protected
 
 
-def test_the_manifest_md5_reaches_the_download_check_and_the_hdf5_attrs(tmp_path):
-    (job,) = runner.plan_jobs([_rec("tumor_001", md5="abc123")], project_paths(tmp_path), "c16")
-    assert job.md5 == "abc123"
+def test_the_manifest_md5_and_size_reach_the_download_check_and_the_hdf5_attrs(tmp_path):
+    (job,) = runner.plan_jobs([_rec("tumor_001", md5="abc123", size=2_149_030_366)], project_paths(tmp_path), "c16")
+    assert job.md5 == "abc123" and job.size == 2_149_030_366
     seen = []
 
     def fake_prefetch(items):
@@ -86,15 +87,15 @@ def test_the_manifest_md5_reaches_the_download_check_and_the_hdf5_attrs(tmp_path
 
     runner.run_jobs([job], lambda j: {"n_tiles": 1, "tiles_per_s": 1.0}, tmp_path / "f.csv", log=lambda m: None,
                     prefetch_fn=fake_prefetch)
-    assert [i.md5 for i in seen] == ["abc123"]
+    assert [(i.md5, i.size) for i in seen] == [("abc123", 2_149_030_366)]
     calls = []
 
     def fake_extract(path, slide_id, out, encoders, opts, extra_attrs=None):
         calls.append((slide_id, opts.num_workers, opts.with_views, extra_attrs))
         return {}
 
-    runner.extract_job(job, {}, workers=3, extract_fn=fake_extract)
-    assert calls == [("tumor_001", 3, True, {"md5": "abc123"})]
+    runner.extract_job(job, {}, workers=3, extract_fn=fake_extract)      # no sidecar: fetch.download, MD5 checked
+    assert calls == [("tumor_001", 3, True, {"md5": "abc123", "fetch": "whole", "md5_verified": True})]
 
 
 def _scripted_prefetch(results, closed):
@@ -208,3 +209,57 @@ def test_ctrl_c_keeps_the_downloaded_slide_and_an_exception_deletes_it(tmp_path)
     assert not jobs[0].local_path.exists()                        # failed with an Exception: deleted
     assert jobs[1].local_path.read_bytes() == b"slide"            # interrupted: kept for the rerun
     assert closed == [True]
+
+
+def test_extract_job_adds_the_sidecar_attrs(tmp_path):
+    (job,) = runner.plan_jobs([_rec("tumor_001", md5="abc123")], project_paths(tmp_path), "c16")
+    job.local_path.parent.mkdir(parents=True)
+    job.local_path.write_bytes(b"slide")
+    side = {"fetch": "range", "size": 5, "etag": '"e1"', "bytes_fetched": 3, "n_requests": 2, "fraction": 0.6,
+            "region_tiles": 8, "allow_upsampling": False, "md5_verified": False}
+    sparse.sidecar_path(job.local_path).write_text(json.dumps(side))
+    seen = []
+
+    def fake_extract(path, slide_id, out, encoders, opts, extra_attrs=None):
+        seen.append(extra_attrs)
+        return {}
+
+    runner.extract_job(job, {}, workers=0, extract_fn=fake_extract)
+    assert seen == [{"md5": "abc123", "fetch": "range", "md5_verified": False, "bytes_fetched": 3, "etag": '"e1"',
+                     "fetch_fraction": 0.6}]
+    side = {"fetch": "whole", "md5_verified": True, "fallback_reason": "level 2 matches 0 pages"}
+    sparse.sidecar_path(job.local_path).write_text(json.dumps(side))
+    runner.extract_job(job, {}, workers=0, extract_fn=fake_extract)
+    assert seen[-1] == {"md5": "abc123", "fetch": "whole", "md5_verified": True,
+                        "fallback_reason": "level 2 matches 0 pages"}
+
+
+def test_the_fetch_attrs_never_collide_with_the_core_attrs():
+    assert not (set(sparse._SIDECAR_ATTRS.values()) | {"md5"}) & extract.CORE_ATTRS
+
+
+def test_the_sidecar_is_deleted_with_the_slide_and_alone_for_a_kept_slide(tmp_path):
+    paths = project_paths(tmp_path)
+    jobs = runner.plan_jobs([_rec(f"tumor_{i:03d}") for i in range(4)], paths, "c16")
+
+    def prefetch(items):
+        for item in items:
+            item.dest.parent.mkdir(parents=True, exist_ok=True)
+            item.dest.write_bytes(b"slide")
+            sparse.sidecar_path(item.dest).write_text('{"fetch": "range"}')
+            yield item, item.dest
+
+    def extract_fn(job):
+        if job.slide_id == "tumor_001":
+            raise ValueError("bad slide")
+        if job.slide_id == "tumor_003":
+            raise KeyboardInterrupt
+        return {"n_tiles": 1, "tiles_per_s": 1.0}
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_jobs(jobs, extract_fn, paths.logs / "f.csv", log=lambda m: None, prefetch_fn=prefetch,
+                        keep_ids=frozenset({"tumor_002"}))
+    side = [sparse.sidecar_path(j.local_path).exists() for j in jobs]
+    slides = [j.local_path.exists() for j in jobs]
+    assert side == [False, False, False, True]            # done, failed, kept: gone; interrupted: kept
+    assert slides == [False, False, True, True]           # the kept slide stays, without its sidecar
