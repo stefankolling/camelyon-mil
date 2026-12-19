@@ -1,0 +1,181 @@
+"""Extract all feature sets for one slide: tissue → 112 µm grid → regions → fixed batches → encoders."""
+from __future__ import annotations
+
+import functools
+import io
+import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image
+from torch.utils.data import DataLoader
+
+from . import __version__
+from .config import (
+    BATCH_SIZE,
+    HED_SIGMA,
+    JPEG_QUALITY,
+    N_AUG_VIEWS,
+    NUM_WORKERS,
+    PHIKON_REVISION,
+    REGION_TILES,
+    TARGET_MPP,
+    TILE_PX,
+    TILE_UM,
+)
+from .encoders import Encoder, pick_device
+from .grid import TileGrid, make_grid
+from .slide import SlideReader, level_mpp, open_slide, pick_level
+from .stain import (
+    HedPerturbation,
+    MacenkoParams,
+    StainEstimationError,
+    macenko_apply,
+    macenko_estimate,
+    sample_pixels,
+    view_seed,
+)
+from .store import write_slide
+from .tiles import RegionTiles, collate_regions, fixed_batches, read_tile_direct
+from .tissue import mask_level_image, tissue_mask
+
+
+@dataclass(frozen=True)
+class ExtractOptions:
+    with_views: bool = False       # HED-augmented views: CAMELYON16 training slides
+    keep_jpeg: bool = False        # keep the tiles themselves: CAMELYON16 test slides
+    macenko: bool = True
+    batch_size: int = BATCH_SIZE
+    region_tiles: int = REGION_TILES
+    num_workers: int = NUM_WORKERS
+    n_views: int = N_AUG_VIEWS
+    hed_sigma: float = HED_SIGMA
+    macenko_sample_tiles: int = 64
+    allow_upsampling: bool = False  # tests only: their synthetic slides are deliberately coarse
+
+
+class NoTissueError(RuntimeError):
+    pass
+
+
+class ResolutionError(ValueError):
+    pass
+
+
+def encode_jpeg(tile_chw_uint8: torch.Tensor, quality: int = JPEG_QUALITY) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(tile_chw_uint8.permute(1, 2, 0).numpy()).save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def estimate_slide_macenko(reader: SlideReader, grid: TileGrid, level: int, slide_id: str,
+                           n_sample: int = 64) -> MacenkoParams:
+    """Stain vectors from a fixed random sample of the slide's tissue tiles (seeded by the slide ID).
+    Raises StainEstimationError. Used by extraction and by the QC gallery, so both show the same colours."""
+    rng = np.random.default_rng(view_seed(slide_id, -1))
+    pick = rng.choice(len(grid), min(len(grid), n_sample), replace=False)
+    sample = np.stack([read_tile_direct(reader, *grid.coords0[i], grid.tile_size0, level).transpose(2, 0, 1)
+                       for i in pick])
+    return macenko_estimate(sample_pixels(sample, seed=0))
+
+
+def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoders: dict[str, Encoder],
+                  opts: ExtractOptions | None = None,
+                  reader_factory: Callable[[Path | str], SlideReader] = open_slide,
+                  device: torch.device | None = None, variant_encoder: str = "phikon",
+                  extra_attrs: dict | None = None) -> dict:
+    opts = opts or ExtractOptions()
+    device = device or pick_device()
+    timings: dict[str, float] = defaultdict(float)
+    t_start = time.perf_counter()
+    reader = reader_factory(slide_path)
+    level = pick_level(reader, TARGET_MPP)
+    lmpp = level_mpp(reader, level)
+    if lmpp > TARGET_MPP * 1.05 and not opts.allow_upsampling:
+        raise ResolutionError(f"{slide_id}: the finest level is {lmpp:.3f} µm/px, coarser than {TARGET_MPP} µm/px; "
+                              "tiles would be upsampled")
+    thumb, mask_mpp = mask_level_image(reader)
+    mask = tissue_mask(thumb)
+    grid = make_grid(reader.level_dimensions[0], reader.mpp0, mask, mask_mpp)
+    n = len(grid)
+    if n == 0:
+        raise NoTissueError(f"{slide_id}: no tissue found")
+    attrs: dict = {
+        "slide_id": slide_id, "mpp0": reader.mpp0, "level": level, "level_mpp": lmpp,
+        "mask_mpp": mask_mpp, "tile_um": TILE_UM, "tile_px": TILE_PX, "n_tiles": n,
+        "phikon_revision": PHIKON_REVISION, "metadata": reader.metadata(), "code_version": __version__,
+        **(extra_attrs or {}),
+    }
+    timings["setup"] = time.perf_counter() - t_start
+
+    mac, mac_error = None, ""
+    if opts.macenko:
+        t = time.perf_counter()
+        try:
+            mac = estimate_slide_macenko(reader, grid, level, slide_id, opts.macenko_sample_tiles)
+            attrs["macenko"] = {"he": mac.he, "max_c": mac.max_c}
+        except StainEstimationError as e:
+            mac_error = str(e)
+            attrs["macenko_error"] = mac_error
+        attrs["macenko_failed"] = mac is None
+        timings["macenko_estimate"] = time.perf_counter() - t
+
+    views = ([HedPerturbation.draw(view_seed(slide_id, v), opts.hed_sigma) for v in range(opts.n_views)]
+             if opts.with_views else [])
+    if views:
+        attrs["hed_views"] = [{"alpha": p.alpha, "beta": p.beta} for p in views]
+
+    var = encoders[variant_encoder]
+    feats = {f"{name}_raw": np.zeros((n, enc.dim), np.float16) for name, enc in encoders.items()}
+    if mac is not None:
+        feats[f"{variant_encoder}_macenko"] = np.zeros((n, var.dim), np.float16)
+    if views:
+        feats[f"{variant_encoder}_hed"] = np.zeros((len(views), n, var.dim), np.float16)
+    jpegs: list[bytes] | None = [b""] * n if opts.keep_jpeg else None
+
+    dataset = RegionTiles(functools.partial(reader_factory, slide_path), grid, level,
+                          reader.level_downsamples[level], opts.region_tiles)
+    loader = DataLoader(dataset, batch_size=4, num_workers=opts.num_workers, collate_fn=collate_regions,
+                        prefetch_factor=4 if opts.num_workers else None)
+    batches = iter(fixed_batches(loader, opts.batch_size))
+    while True:
+        t = time.perf_counter()
+        nxt = next(batches, None)
+        timings["read_wait"] += time.perf_counter() - t
+        if nxt is None:
+            break
+        batch, idx, n_valid = nxt
+        real = idx[:n_valid].numpy()
+        x = batch.to(device)
+        for name, enc in encoders.items():        # .numpy() waits for the GPU, so the timings are honest
+            t = time.perf_counter()
+            feats[f"{name}_raw"][real] = enc(x)[:n_valid].numpy()
+            timings[f"{name}_raw"] += time.perf_counter() - t
+        if mac is not None:
+            t = time.perf_counter()
+            feats[f"{variant_encoder}_macenko"][real] = var(macenko_apply(x, mac))[:n_valid].numpy()
+            timings["macenko"] += time.perf_counter() - t
+        if views:
+            t = time.perf_counter()
+            for v, p in enumerate(views):
+                feats[f"{variant_encoder}_hed"][v, real] = var(p.apply(x))[:n_valid].numpy()
+            timings["hed"] += time.perf_counter() - t
+        if jpegs is not None:
+            t = time.perf_counter()
+            for k, i in enumerate(real):
+                jpegs[i] = encode_jpeg(batch[k])
+            timings["jpeg"] += time.perf_counter() - t
+
+    if opts.macenko and mac is None:              # no normalisation possible: A-mac sees raw features
+        feats[f"{variant_encoder}_macenko"] = feats[f"{variant_encoder}_raw"]
+    seconds = time.perf_counter() - t_start
+    attrs["seconds"] = seconds
+    attrs["timings"] = {k: round(v, 2) for k, v in timings.items()}
+    write_slide(out_path, coords0=grid.coords0, tile_size0=grid.tile_size0, mpp0=reader.mpp0, features=feats,
+                thumbnail=thumb, tissue_mask=mask, attrs=attrs, tiles_jpeg=jpegs)
+    return {"slide_id": slide_id, "n_tiles": n, "seconds": round(seconds, 1),
+            "tiles_per_s": round(n / seconds, 1), "macenko_error": mac_error, "timings": attrs["timings"]}
