@@ -227,10 +227,13 @@ def _fetch_range(url: str, part: Path, start: int, end: int, policy: NetPolicy, 
             outage.failed(e)
 
 
-def download(url: str, dest: Path, *, expected_md5: str | None = None, n_streams: int = 8,
-             chunk: int = 1 << 20, cancel: threading.Event | None = None,
+def download(url: str, dest: Path, *, expected_md5: str | None = None, expected_size: int | None = None,
+             n_streams: int = 8, chunk: int = 1 << 20, cancel: threading.Event | None = None,
              policy: NetPolicy | None = None) -> Path:
     """Download url to dest in n_streams parallel ranges, then check the MD5 (case-insensitive).
+
+    expected_size (the manifest's size) must equal the server's Content-Length; a mismatch raises ValueError
+    before any byte is fetched (not retried: the object is not the one the manifest names).
 
     Retry policy: see the module docstring; `policy` defaults to NetPolicy() from config.py. A range that fails
     for good stops its siblings, whatever its position. An outage of more than policy.max_outage_s raises
@@ -249,6 +252,8 @@ def download(url: str, dest: Path, *, expected_md5: str | None = None, n_streams
     failed = threading.Event()                     # stops sibling ranges when one fails
     stops = (failed,) if cancel is None else (failed, cancel)
     size, _ = _head(url, policy, stops)
+    if expected_size is not None and size != expected_size:
+        raise ValueError(f"{dest.name}: the server has {size} bytes, the manifest {expected_size}")
     part = dest.with_name(dest.name + ".part")
     step = max(1, -(-size // n_streams))
     ranges = [(a, min(size, a + step) - 1) for a in range(0, size, step)]
@@ -287,6 +292,7 @@ class FetchItem:
     url: str
     dest: Path
     md5: str | None
+    size: int | None = None       # bytes, from the manifest: passed on as expected_size
 
 
 class Prefetcher:
@@ -308,8 +314,8 @@ class Prefetcher:
             def submit_next() -> None:
                 item = next(it, None)
                 if item is not None:
-                    window.append((item, ex.submit(self.download_fn, item.url, item.dest,
-                                                   expected_md5=item.md5, cancel=cancel)))
+                    window.append((item, ex.submit(self.download_fn, item.url, item.dest, expected_md5=item.md5,
+                                                   expected_size=item.size, cancel=cancel)))
             try:
                 for _ in range(self.n_ahead):
                     submit_next()

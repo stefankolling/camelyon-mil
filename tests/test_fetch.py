@@ -187,7 +187,7 @@ def test_the_policy_backoff_doubles_up_to_the_cap():
 def test_prefetcher_keeps_order_reports_errors_and_limits_concurrency(tmp_path):
     lock, active, peak = threading.Lock(), [0], [0]
 
-    def fake(url, dest, expected_md5=None, cancel=None):
+    def fake(url, dest, expected_md5=None, expected_size=None, cancel=None):
         with lock:
             active[0] += 1
             peak[0] = max(peak[0], active[0])
@@ -217,7 +217,7 @@ def test_download_stops_on_cancel_and_leaves_nothing(server, tmp_path):
 def test_closing_the_prefetcher_cancels_running_downloads(tmp_path):
     seen_cancel, started = [], []
 
-    def slow(url, dest, expected_md5=None, cancel=None):
+    def slow(url, dest, expected_md5=None, expected_size=None, cancel=None):
         if url == "u0":
             return dest
         started.append(url)
@@ -236,3 +236,24 @@ def test_closing_the_prefetcher_cancels_running_downloads(tmp_path):
     it.close()
     assert time.monotonic() - t0 < 2
     assert set(seen_cancel) == {"u1", "u2"}        # both running downloads saw the signal; u3 never started
+
+
+def test_the_item_size_reaches_expected_size(tmp_path):
+    seen = []
+
+    def fake(url, dest, expected_md5=None, expected_size=None, cancel=None):
+        seen.append((url, expected_md5, expected_size))
+        return dest
+
+    items = [fetch.FetchItem("u0", tmp_path / "0.tif", "m0", 123), fetch.FetchItem("u1", tmp_path / "1.tif", None)]
+    list(fetch.Prefetcher(items, download_fn=fake))
+    assert seen == [("u0", "m0", 123), ("u1", None, None)]
+
+
+def test_download_refuses_a_size_other_than_the_manifests(server, tmp_path, fake_time):
+    with pytest.raises(ValueError, match="manifest"):
+        fetch.download(server.url, tmp_path / "s.tif", expected_size=len(server.payload) + 1)
+    assert server.st.gets == 0 and fake_time.waits == []                 # refused before any byte, not retried
+    assert list(tmp_path.iterdir()) == []
+    out = fetch.download(server.url, tmp_path / "s.tif", expected_md5=server.md5, expected_size=len(server.payload))
+    assert out.read_bytes() == server.payload
