@@ -23,6 +23,8 @@ Every module is tested without the network. Real-slide and model tests are behin
 
 **Dry run (2026-12-19):** every code block of this plan was extracted into a scratch project and run before hand-over: ruff clean, and 74 of 74 tests pass (offline, `tumor_108`, both models, the bucket). A failure during execution therefore points to a changed environment or a typo in transfer, not to the plan's logic: investigate it, do not loosen the test.
 
+**Smoke dry run on `tumor_108` (2026-12-19, same code, 4 workers, MPS):** 10,557 tiles in 235 s with every variant and the JPEGs. Stage seconds: Phikon-v2 raw 33.2 (318 tiles/s), Macenko 33.8, 4 HED views 138.1, ResNet-50 4.7, JPEG 2.5, waiting for readers 22.0. HDF5 404 MB. Task 14 re-measures these on the pilot; a result far below them means something changed.
+
 **Later plans (not in this one):** 2 analysis plan, split, data checks and stamp 1 · 3 MIL training, adaptation, stamp 2 and evaluation · 4 explainability and report · 5 Hugging Face package and demo.
 
 ## Global constraints
