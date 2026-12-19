@@ -72,6 +72,8 @@ def _forward_package_logs(log):
 
 def _encoders():
     from .encoders import PhikonV2, ResNet50Trunc
+    from .extract import code_commit
+    code_commit()                         # stamp the code as it was at start, before the long run
     return {"phikon": PhikonV2(), "resnet50": ResNet50Trunc()}
 
 

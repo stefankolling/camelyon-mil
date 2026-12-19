@@ -35,7 +35,9 @@ def _cos_rows(a, b):
 @pytest.mark.model
 @pytest.mark.data
 def test_phikon_shapes_and_fp16_agreement(real_tiles):
-    f16 = encoders.PhikonV2(dtype=torch.float16)(real_tiles)
+    enc16 = encoders.PhikonV2(dtype=torch.float16)
+    assert enc16.revision == encoders.PHIKON_REVISION        # the commit actually loaded is the pinned one
+    f16 = enc16(real_tiles)
     f32 = encoders.PhikonV2(dtype=torch.float32)(real_tiles)
     assert f16.shape == (len(real_tiles), 1024) and f16.dtype == torch.float32
     assert _cos_rows(f16, f32).min() > 0.999

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import functools
 import io
+import subprocess
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -21,7 +22,6 @@ from .config import (
     JPEG_QUALITY,
     N_AUG_VIEWS,
     NUM_WORKERS,
-    PHIKON_REVISION,
     REGION_TILES,
     TARGET_MPP,
     TILE_PX,
@@ -61,8 +61,31 @@ class ExtractOptions:
 # Every attr extract_slide writes. extra_attrs must not reuse one (tests check the list stays complete).
 CORE_ATTRS = frozenset({
     "slide_id", "level", "level_mpp", "mask_mpp", "tile_um", "tile_px", "n_tiles", "phikon_revision", "metadata",
-    "code_version", "macenko", "macenko_error", "macenko_failed", "hed_views", "seconds", "timings",
+    "code_version", "code_commit", "macenko", "macenko_error", "macenko_failed", "hed_views", "seconds", "timings",
 }) | RESERVED_ATTRS
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]       # src/camelyon_mil/extract.py -> the repository
+
+
+def git_commit(root: Path = _REPO_ROOT) -> str:
+    """HEAD of the repository at root, with "+dirty" if `git status --porcelain` lists anything; else "unknown"."""
+    if not (root / ".git").exists():                  # e.g. installed from a wheel: no repository of our own
+        return "unknown"
+    try:
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True,
+                                  timeout=30).stdout.strip()
+        head, status = git("rev-parse", "HEAD"), git("status", "--porcelain")
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return head + ("+dirty" if status else "")
+
+
+@functools.cache
+def code_commit() -> str:
+    """git_commit() of the running code, computed once per process."""
+    return git_commit()
 
 
 class NoTissueError(RuntimeError):
@@ -116,7 +139,8 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
     attrs: dict = {
         "slide_id": slide_id, "level": level, "level_mpp": lmpp,          # mpp0: set by write_slide
         "mask_mpp": mask_mpp, "tile_um": TILE_UM, "tile_px": TILE_PX, "n_tiles": n,
-        "phikon_revision": PHIKON_REVISION, "metadata": reader.metadata(), "code_version": __version__,
+        "phikon_revision": getattr(encoders.get("phikon"), "revision", "unknown"),   # what was actually loaded
+        "metadata": reader.metadata(), "code_version": __version__, "code_commit": code_commit(),
         **(extra_attrs or {}),
     }
     timings["setup"] = time.perf_counter() - t_start

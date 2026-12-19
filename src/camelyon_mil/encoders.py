@@ -40,6 +40,7 @@ class PhikonV2:
         self.device = device or pick_device()
         self.dtype = dtype
         self.model = AutoModel.from_pretrained(PHIKON_REPO, revision=revision).eval().to(self.device, dtype)
+        self.revision = getattr(self.model.config, "_commit_hash", None) or revision   # the commit actually loaded
 
     @torch.inference_mode()
     def __call__(self, x_uint8: torch.Tensor) -> torch.Tensor:

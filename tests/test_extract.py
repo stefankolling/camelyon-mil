@@ -1,4 +1,6 @@
 import functools
+import re
+import subprocess
 
 import numpy as np
 import pytest
@@ -6,13 +8,14 @@ import torch
 from helpers import synthetic_he
 
 import camelyon_mil
-from camelyon_mil import config, extract, slide, stain, store, tiles
+from camelyon_mil import extract, slide, stain, store, tiles
 
 
 class StubEncoder:
     """Mean and standard deviation per colour channel: cheap, and sensitive to every pixel."""
     name = "stub"
     dim = 6
+    revision = "stub-revision"
 
     def __call__(self, x_uint8):
         x = x_uint8.float().cpu() / 255
@@ -70,7 +73,9 @@ def test_extract_writes_every_variant_with_correct_tile_order(tmp_path, syntheti
         for v, p in enumerate(views):
             assert np.allclose(hed[v, j], StubEncoder()(p.apply(x))[0].numpy(), atol=2e-2), f"view {v}, tile {j}"
     assert attrs["mpp0"] == 4.0 and attrs["level_mpp"] == 4.0 and isinstance(attrs["metadata"], dict)
-    assert attrs["phikon_revision"] == config.PHIKON_REVISION and attrs["code_version"] == camelyon_mil.__version__
+    assert attrs["phikon_revision"] == "stub-revision" and attrs["code_version"] == camelyon_mil.__version__
+    assert re.fullmatch(r"[0-9a-f]{40}(\+dirty)?|unknown", attrs["code_commit"])
+    assert attrs["code_commit"] == extract.code_commit() != "unknown"      # the tests run from the repository
 
 
 def test_a_failed_macenko_estimate_falls_back_to_raw(tmp_path, synthetic, monkeypatch):
@@ -185,3 +190,33 @@ def test_core_attrs_lists_every_attr_extraction_writes(tmp_path, synthetic, monk
                           reader_factory=factory, device=torch.device("cpu"))
     keys |= set(store.read_attrs(tmp_path / "c.h5"))
     assert keys - {"md5"} == extract.CORE_ATTRS
+
+
+def _git(root, *args):
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                   check=True, capture_output=True)
+
+
+def test_git_commit_reads_head_and_marks_a_dirty_tree(tmp_path):
+    assert extract.git_commit(tmp_path) == "unknown"                     # not a repository
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "a.py").write_text("x = 1\n")
+    _git(tmp_path, "add", "a.py")
+    _git(tmp_path, "commit", "-q", "-m", "a")
+    head = subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    assert extract.git_commit(tmp_path) == head
+    (tmp_path / "a.py").write_text("x = 2\n")
+    assert extract.git_commit(tmp_path) == head + "+dirty"
+
+
+def test_an_encoder_without_a_revision_is_recorded_as_unknown(tmp_path, synthetic):
+    _, factory = synthetic
+
+    class NoRevision:
+        name, dim = "stub", 6
+        __call__ = StubEncoder.__call__
+    extract.extract_slide("unused", "tumor_001", tmp_path / "s.h5", {"phikon": NoRevision()}, _opts(),
+                          reader_factory=factory, device=torch.device("cpu"))
+    assert store.read_attrs(tmp_path / "s.h5")["phikon_revision"] == "unknown"
