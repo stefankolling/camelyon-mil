@@ -237,3 +237,25 @@ def test_extract_refuses_pixels_that_are_not_square(tmp_path, mpp0_y, refused):
         assert not out.exists()
     else:
         assert run()["n_tiles"] > 0
+
+
+def test_extract_at_a_real_scanner_resolution(tmp_path):
+    """0.226 µm/px (Utrecht-like), 7 levels, no upsampling allowed: the path production takes."""
+    reader = slide.ArrayReader(synthetic_he(3000, 4000, seed=5), mpp0=0.226, n_levels=7)
+    out = tmp_path / "s.h5"
+    opts = extract.ExtractOptions(num_workers=0, batch_size=16, region_tiles=4)
+    assert not opts.allow_upsampling
+    stats = extract.extract_slide("unused", "tumor_001", out, {"phikon": StubEncoder()}, opts,
+                                  reader_factory=lambda _: reader, device=torch.device("cpu"))
+    n = stats["n_tiles"]
+    attrs = store.read_attrs(out)
+    assert attrs["level"] == 1 and attrs["level_mpp"] == pytest.approx(0.452)
+    coords, t0 = store.read_coords(out)
+    assert t0 == pytest.approx(112 / 0.226) and attrs["mpp0"] == 0.226
+    assert np.array_equal(store.read_coords_um(out), (coords.astype(np.float64) * 0.226).astype(np.float32))
+    assert n > 10
+    raw = store.read_features(out, "phikon_raw")
+    for j in [0, n // 2, n - 1]:
+        ref = tiles.read_tile_direct(reader, *coords[j], t0, 1)
+        want = StubEncoder()(torch.from_numpy(ref.transpose(2, 0, 1).copy())[None])[0].numpy()
+        assert np.allclose(raw[j], want, atol=2e-2), f"tile {j} is out of order"
