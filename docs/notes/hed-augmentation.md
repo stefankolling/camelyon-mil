@@ -7,8 +7,7 @@ data augmentation and stain color normalization in convolutional neural networks
 pathology". Medical Image Analysis 2019;58:101544. arXiv:1902.06543 (v2, 15 Apr 2020), read in full text
 from the arXiv PDF. DOI: 10.1016/j.media.2019.101544.
 
-## Quotes (arXiv v2 PDF, section 3.1 "Stain color augmentation", page 5, and the first paragraph of
-section 3.2 as laid out in the PDF, page 5)
+## Quotes (arXiv v2 PDF, section 3.1 "Stain color augmentation", pages 5 and 6)
 
 Definition (section 3.1, page 5):
 
@@ -19,7 +18,7 @@ Definition (section 3.1, page 5):
 > regular RGB color space. We tested two configurations depending on the observed color variation strength,
 > called HED-light and HED-strong."
 
-Ranges (page 5, the paragraph that begins "During training, we selected the value of the augmentation
+Ranges (section 3.1, page 6, left column, before the heading "3.2. Stain color normalization"; the paragraph that begins "During training, we selected the value of the augmentation
 hyper-parameters randomly within certain ranges"):
 
 > "For HED-light and HED-strong, we used intensity ratios between [−0.05, 0.05] and [−0.2, 0.2],
@@ -31,7 +30,8 @@ So HED-light is [−0.05, 0.05] and HED-strong is [−0.2, 0.2], the same range 
 
 - It gives no formula. There is no `s·α + β`, and nothing says whether the perturbation is multiplicative,
   additive, or both. "Intensity ratios between [−0.05, 0.05]" is a symmetric range around zero, which reads
-  as an additive offset; a ratio would be centred on 1.
+  as an additive offset; a ratio would be centred on 1. The reference code below settles it: the same range is used for both
+  terms, as 1 + U(range) for the multiplier and U(range) for the offset.
 - It does not say whether the perturbed quantity is skimage's normalised `rgb2hed` output or raw optical
   density. It says only "color deconvolution using a fixed matrix". The detailed routine is in Tellez et al.
   2018 (IEEE Trans Med Imaging, "Whole-slide mitosis detection in H&E breast histology using PHH3 as a
@@ -66,18 +66,21 @@ file `digitalpathology/augmenters/color/hedcoloraugmenter.py`). Its `transform` 
 That is our `s' = α·s + β` with α ~ U(1 − σ, 1 + σ) and β ~ U(−σ, σ), in scikit-image's stain units,
 not raw optical density. So "intensity ratios between [−0.05, 0.05]" is σ = 0.05 in these units.
 
-scikit-image changed its HED conversion in 0.17 (old: `-log10(rgb + 2)`; new: `log(max(rgb, 1e-6)) / log(1e-6)`),
+scikit-image changed its HED conversion in 0.18.0 (checked against the v0.17.2 and v0.18.0 sources) (old: `-log10(rgb + 2)`; new: `log(max(rgb, 1e-6)) / log(1e-6)`),
 so the same σ need not mean the same strength. We measured both on 48 random tissue tiles of
 tumor_108 (224 px, 0.5 µm/px), 60 random draws each, as the mean absolute change per pixel in grey levels:
 
-| Implementation | σ | mean |Δ| | 90th percentile |
+| Implementation | σ | mean abs Δ | 90th percentile |
 |---|---|---|---|
-| scikit-image ≤ 0.16 formula (as in 2018–2019) | 0.05 | 35.9 | 58.8 |
+| scikit-image ≤ 0.17 formula (as in 2018–2019) | 0.05 | 35.9 | 58.8 |
 | ours (`HedPerturbation`, current scikit-image units, no clamp) | 0.05 | 36.0 | 60.2 |
-| scikit-image ≤ 0.16 formula, HED-strong | 0.20 | 92.5 | 125.6 |
+| scikit-image ≤ 0.17 formula, HED-strong | 0.20 | 92.5 | 125.6 |
+
+Reproduce with `uv run python docs/notes/hed_strength_check.py` (needs `data/slides/tumor_108.tif`, ~15 s).
 
 Our σ = 0.05 therefore reproduces the strength of HED-light as the authors ran it. If the paper had
-meant raw optical density, the change would be several times weaker. Nothing in the paper or its
+meant raw optical density, β would be about 14 times smaller (scikit-image divides the natural-log optical
+density by ln 10⁻⁶ ≈ −13.8), so the colour change would be far weaker; α is unaffected. Nothing in the paper or its
 group's code supports that reading.
 
 ## Deliberate deviation
