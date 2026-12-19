@@ -1,4 +1,6 @@
+import h5py
 import numpy as np
+import pytest
 
 from camelyon_mil import store
 
@@ -49,3 +51,33 @@ def test_rewriting_replaces_the_file(tmp_path):
     _write(p)
     _write(p)
     assert store.is_complete(p) and not store.tmp_path_for(p).exists()
+
+
+def _write_failing(path):
+    """Fails after every dataset is written: the last attr cannot be serialised."""
+    store.write_slide(path, coords0=np.zeros((1, 2)), tile_size0=1.0, mpp0=0.25,
+                      features={"phikon_raw": np.zeros((1, 1024))}, thumbnail=np.zeros((2, 2, 3), np.uint8),
+                      tissue_mask=np.ones((2, 2), bool), attrs={"bad": object()})
+
+
+def test_a_write_that_fails_midway_leaves_no_final_file(tmp_path):
+    p = tmp_path / "x.h5"
+    with pytest.raises(TypeError):
+        _write_failing(p)
+    assert not p.exists() and store.tmp_path_for(p).exists() and not store.is_complete(p)
+
+
+def test_a_failed_rewrite_keeps_the_previous_complete_file(tmp_path):
+    p = tmp_path / "x.h5"
+    feats = _write(p)
+    with pytest.raises(TypeError):
+        _write_failing(p)
+    assert store.is_complete(p)
+    assert np.allclose(store.read_features(p, "phikon_raw"), feats["phikon_raw"], atol=1e-2)
+
+
+def test_a_file_without_the_marker_is_not_complete(tmp_path):
+    p = tmp_path / "x.h5"
+    with h5py.File(p, "w") as f:
+        f.create_dataset("coords0", data=np.zeros((1, 2), np.int64))
+    assert not store.is_complete(p)
