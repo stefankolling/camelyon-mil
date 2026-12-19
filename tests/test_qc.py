@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 import tifffile
@@ -114,3 +116,40 @@ def test_gallery_shows_raw_when_the_macenko_estimate_fails(monkeypatch):
     monkeypatch.setattr(qc, "estimate_slide_macenko", fail)
     cols = qc.augmentation_columns(_synthetic_reader(), "tumor_999", n_tiles=2)
     assert cols[1][0] == "Macenko failed: raw" and torch.equal(cols[1][1], cols[0][1])
+
+
+def _ellipse(h, w):
+    yy, xx = np.mgrid[0:h, 0:w]
+    return ((xx + 0.5) / w - 0.5) ** 2 / 0.35 ** 2 + ((yy + 0.5) / h - 0.5) ** 2 / 0.3 ** 2 <= 1
+
+
+@pytest.mark.parametrize("scale", [2.0, 0.5])
+def test_tissue_dice_with_the_official_mask_at_another_resolution(tmp_path, scale):
+    """The same tissue drawn at the stored mask's grid and at twice or half its resolution."""
+    _h5(tmp_path / "normal_001.h5", _ellipse(100, 150))
+    official = tmp_path / "normal_001_tissue.tif"
+    tifffile.imwrite(official, _ellipse(int(100 * scale), int(150 * scale)).astype(np.uint8), tile=(16, 16))
+    assert qc.tissue_dice(tmp_path / "normal_001.h5", official) > 0.97
+
+
+def test_an_empty_contact_sheet_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="at least one"):
+        qc.contact_sheet([], tmp_path / "sheet.png")
+    assert not (tmp_path / "sheet.png").exists()
+
+
+def test_the_gallery_shows_every_tile_of_a_small_slide(tmp_path, monkeypatch):
+    reader = slide.ArrayReader(synthetic_he(96, 128, seed=1), mpp0=4.0, n_levels=4)
+    cols = qc.augmentation_columns(reader, "tumor_999", n_tiles=1000)
+    n = len(cols[0][1])
+    assert 0 < n < 1000 and all(len(batch) == n for _, batch in cols)
+    monkeypatch.setattr(qc, "open_slide", lambda path: reader)
+    out = qc.augmentation_sheet(Path("unused"), "tumor_999", tmp_path / "aug.png", n_tiles=1000)
+    with Image.open(out) as im:
+        assert im.size == (6 * 224, 20 + n * 224)
+
+
+def test_the_gallery_refuses_a_slide_without_tissue():
+    blank = slide.ArrayReader(np.full((96, 128, 3), 255, np.uint8), mpp0=4.0, n_levels=4)
+    with pytest.raises(extract.NoTissueError):
+        qc.augmentation_columns(blank, "x")

@@ -131,14 +131,19 @@ def main(argv: list[str] | None = None) -> int:
             if missing := sorted(set(args.only) - {p.stem for p in h5s}):
                 parser.error(f"no complete CAMELYON16 feature file for: {', '.join(missing)}")
             h5s = [p for p in h5s if p.stem in set(args.only)]
-        rows = []
+        if not h5s:
+            print(f"no complete slides in {paths.features / 'c16'}: run `cm extract --set c16` first")
+            return 1
+        rows, skipped = [], []
         for p in h5s:
             official = paths.qc / "official_masks" / f"{p.stem}_tissue.tif"
             try:
                 if not official.exists():
                     download_small(official_mask_key(p.stem), official)
-            except urllib.error.HTTPError as e:
-                print(f"{p.stem}: no official mask ({e.code}), skipped")
+            except OSError as e:                  # HTTPError (e.g. 404), URLError (network), local errors
+                reason = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else repr(e)
+                print(f"{p.stem}: no official mask ({reason}), skipped")
+                skipped.append(p.stem)
                 continue
             rows.append((p.stem, tissue_dice(p, official)))
         (paths.qc / "tissue_dice.csv").parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
             d = [x for _, x in rows]
             print(f"{len(d)} slides: median Dice {statistics.median(d):.3f}, min {min(d):.3f} "
                   f"({min(rows, key=lambda r: r[1])[0]})")
+        if skipped:
+            print(f"skipped {len(skipped)} slides without an official mask: {', '.join(skipped)}")
         print(f"contact sheet: {sheet}")
         return 0
 

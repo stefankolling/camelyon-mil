@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 from scipy import ndimage
 
 from .config import HED_SIGMA, N_AUG_VIEWS, TARGET_MPP, TILE_PX
-from .extract import ExtractOptions, estimate_slide_macenko
+from .extract import ExtractOptions, NoTissueError, estimate_slide_macenko
 from .grid import make_grid
 from .slide import SlideReader, open_slide, pick_level
 from .stain import HedPerturbation, StainEstimationError, macenko_apply, view_seed
@@ -56,6 +56,8 @@ def _grid_sheet(cells: list[Image.Image], cols: int, cell_w: int, cell_h: int) -
 
 
 def contact_sheet(h5_paths: list[Path], out_png: Path, cols: int = 6, cell: int = 320) -> Path:
+    if not h5_paths:
+        raise ValueError("contact_sheet needs at least one feature file")
     cells = []
     for p in h5_paths:
         thumb, mask = read_mask_and_thumbnail(p)
@@ -75,11 +77,14 @@ def contact_sheet(h5_paths: list[Path], out_png: Path, cols: int = 6, cell: int 
 
 def augmentation_columns(reader: SlideReader, slide_id: str, n_tiles: int = 6,
                          seed: int = 0) -> list[tuple[str, torch.Tensor]]:
-    """Random tissue tiles as raw, Macenko and HED views 0–3, from the extraction's own estimate and seeds."""
+    """Random tissue tiles (at most n_tiles, fewer on a small slide) as raw, Macenko and HED views 0–3,
+    from the extraction's own estimate and seeds."""
     level = pick_level(reader, TARGET_MPP)
     thumb, mask_mpp = mask_level_image(reader)
     grid = make_grid(reader.level_dimensions[0], reader.mpp0, tissue_mask(thumb), mask_mpp)
-    ids = np.random.default_rng(seed).choice(len(grid), n_tiles, replace=False)
+    if len(grid) == 0:
+        raise NoTissueError(f"{slide_id}: no tissue found")
+    ids = np.random.default_rng(seed).choice(len(grid), min(n_tiles, len(grid)), replace=False)
     shown = torch.from_numpy(np.stack([
         read_tile_direct(reader, *grid.coords0[i], grid.tile_size0, level).transpose(2, 0, 1) for i in ids]))
     try:
@@ -95,11 +100,12 @@ def augmentation_columns(reader: SlideReader, slide_id: str, n_tiles: int = 6,
 def augmentation_sheet(slide_path: Path, slide_id: str, out_png: Path, n_tiles: int = 6, seed: int = 0) -> Path:
     """Rows: random tissue tiles. Columns: raw, Macenko, HED views 0–3, exactly as extraction computes them."""
     columns = augmentation_columns(open_slide(slide_path), slide_id, n_tiles, seed)
-    sheet = Image.new("RGB", (len(columns) * TILE_PX, 20 + n_tiles * TILE_PX), "white")
+    n_rows = len(columns[0][1])                      # fewer than n_tiles on a small slide
+    sheet = Image.new("RGB", (len(columns) * TILE_PX, 20 + n_rows * TILE_PX), "white")
     draw = ImageDraw.Draw(sheet)
     for c, (label, batch) in enumerate(columns):
         draw.text((c * TILE_PX + 4, 4), label, fill="black")
-        for r in range(n_tiles):
+        for r in range(n_rows):
             sheet.paste(Image.fromarray(batch[r].permute(1, 2, 0).numpy()), (c * TILE_PX, 20 + r * TILE_PX))
     out_png.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_png)

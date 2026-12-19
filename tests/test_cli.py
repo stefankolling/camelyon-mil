@@ -1,9 +1,13 @@
 import logging
+import socket
+import urllib.error
 from pathlib import Path
 
+import numpy as np
 import pytest
+import tifffile
 
-from camelyon_mil import cli, config, extract, manifest, runner
+from camelyon_mil import bucket, cli, config, extract, manifest, runner, store
 
 
 def test_help_exits_cleanly(capsys):
@@ -100,3 +104,36 @@ def test_smoke_stamps_the_benchmark_md5(tmp_path, monkeypatch):
 def test_the_benchmark_md5_literal_lives_only_in_config():
     src = Path(config.__file__).parent
     assert [p.name for p in src.glob("*.py") if config.TUMOR_108_MD5 in p.read_text()] == ["config.py"]
+
+
+def test_qc_tissue_without_complete_slides_says_so(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    assert cli.main(["qc-tissue"]) == 1
+    assert "no complete slides" in capsys.readouterr().out
+    assert not (tmp_path / "data" / "qc" / "contact_sheet_c16.png").exists()
+
+
+def test_qc_tissue_skips_and_reports_slides_whose_mask_download_fails(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    paths = config.project_paths(tmp_path)
+    mask = np.zeros((40, 60), bool)
+    mask[10:30, 10:50] = True
+    for sid in ("normal_001", "normal_002", "normal_003"):
+        store.write_slide(paths.features / "c16" / f"{sid}.h5", coords0=np.zeros((1, 2)), tile_size0=1.0,
+                          mpp0=0.25, features={"phikon_raw": np.zeros((1, 4))},
+                          thumbnail=np.full((40, 60, 3), 200, np.uint8), tissue_mask=mask, attrs={})
+    official = paths.qc / "official_masks" / "normal_001_tissue.tif"
+    official.parent.mkdir(parents=True)
+    tifffile.imwrite(official, mask.astype(np.uint8))
+
+    def fail(key, dest):
+        if "normal_002" in key:
+            raise urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided"))
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(bucket, "download_small", fail)
+    assert cli.main(["qc-tissue"]) == 0
+    out = capsys.readouterr().out
+    assert "1 slides: median Dice 1.000" in out
+    assert "skipped 2 slides without an official mask: normal_002, normal_003" in out
+    assert (paths.qc / "tissue_dice.csv").read_text() == "slide_id,dice\nnormal_001,1.0000\n"
