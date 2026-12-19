@@ -2,17 +2,124 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
+import statistics
+import urllib.error
+from datetime import UTC, datetime
+
+from .config import NUM_WORKERS, project_paths
+
+KEEP = frozenset({"tumor_108"})   # the benchmark slide stays on disk
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="cm", description="CAMELYON MIL pipeline")
-    ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("metadata", help="list the bucket, download the label files, build and check the manifest")
+    ex = sub.add_parser("extract", help="download slides and extract features")
+    ex.add_argument("--set", choices=["c16", "c17"], required=True)
+    ex.add_argument("--pilot", action="store_true", help="20 CAMELYON16 slides: 8 normal, 8 tumour, 4 test")
+    ex.add_argument("--only", nargs="*", default=None)
+    ex.add_argument("--workers", type=int, default=NUM_WORKERS)
+    sub.add_parser("smoke", help="extract data/slides/tumor_108.tif without downloading")
+    qt = sub.add_parser("qc-tissue", help="Dice against the official CAMELYON16 masks, plus a contact sheet")
+    qt.add_argument("--only", nargs="*", default=None)
+    qa = sub.add_parser("qc-augment", help="gallery: raw, Macenko and HED views for one slide")
+    qa.add_argument("slide_id", nargs="?", default="tumor_108")
     return ap
 
 
+def _logger(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def log(msg: str) -> None:
+        line = f"{datetime.now(UTC).isoformat(timespec='seconds')} {msg}"
+        print(line, flush=True)
+        with open(path, "a") as f:
+            f.write(line + "\n")
+    return log
+
+
+def _encoders():
+    from .encoders import PhikonV2, ResNet50Trunc
+    return {"phikon": PhikonV2(), "resnet50": ResNet50Trunc()}
+
+
 def main(argv: list[str] | None = None) -> int:
-    build_parser().parse_args(argv)
-    return 0
+    args = build_parser().parse_args(argv)
+    paths = project_paths()
+
+    if args.cmd == "metadata":
+        from .bucket import fetch_metadata
+        from .manifest import build_and_write
+        fetch_metadata(paths.meta)
+        problems = build_and_write(paths)
+        print("\n".join(problems) if problems else "counts OK")
+        return 1 if problems else 0
+
+    if args.cmd == "extract":
+        from .extract import extract_slide
+        from .manifest import read_records
+        from .runner import pilot_ids, plan_jobs, run_jobs
+        records = read_records(paths.manifest)
+        only = pilot_ids(records) if args.pilot else (set(args.only) if args.only else None)
+        jobs = plan_jobs(records, paths, args.set, only)
+        encoders = _encoders()
+
+        def run_one(job):
+            return extract_slide(job.local_path, job.slide_id, job.out_path, encoders,
+                                 dataclasses.replace(job.options, num_workers=args.workers),
+                                 extra_attrs={"md5": job.md5})
+        log = _logger(paths.logs / f"extract-{args.set}.log")
+        summary = run_jobs(jobs, run_one, paths.logs / f"failures-{args.set}.csv", log=log, keep_ids=KEEP)
+        return 0 if summary.failed == 0 else 1
+
+    if args.cmd == "smoke":
+        from .extract import ExtractOptions, extract_slide
+        out = paths.features / "smoke" / "tumor_108.h5"
+        out.unlink(missing_ok=True)
+        stats = extract_slide(paths.slides / "tumor_108.tif", "tumor_108", out, _encoders(),
+                              ExtractOptions(with_views=True, keep_jpeg=True),
+                              extra_attrs={"md5": "115fc4481e0519fff513f34d975d4397"})
+        print(json.dumps(stats, indent=1))
+        return 0
+
+    if args.cmd == "qc-tissue":
+        from .bucket import download_small
+        from .qc import contact_sheet, official_mask_key, tissue_dice
+        from .store import is_complete
+        h5s = sorted(p for p in (paths.features / "c16").glob("*.h5") if is_complete(p))
+        if args.only:
+            h5s = [p for p in h5s if p.stem in set(args.only)]
+        rows = []
+        for p in h5s:
+            official = paths.qc / "official_masks" / f"{p.stem}_tissue.tif"
+            try:
+                if not official.exists():
+                    download_small(official_mask_key(p.stem), official)
+            except urllib.error.HTTPError as e:
+                print(f"{p.stem}: no official mask ({e.code}), skipped")
+                continue
+            rows.append((p.stem, tissue_dice(p, official)))
+        (paths.qc / "tissue_dice.csv").parent.mkdir(parents=True, exist_ok=True)
+        with open(paths.qc / "tissue_dice.csv", "w") as f:
+            f.write("slide_id,dice\n" + "".join(f"{s},{d:.4f}\n" for s, d in rows))
+        sheet = contact_sheet(h5s, paths.qc / "contact_sheet_c16.png")
+        if rows:
+            d = [x for _, x in rows]
+            print(f"{len(d)} slides: median Dice {statistics.median(d):.3f}, min {min(d):.3f} "
+                  f"({min(rows, key=lambda r: r[1])[0]})")
+        print(f"contact sheet: {sheet}")
+        return 0
+
+    if args.cmd == "qc-augment":
+        from .qc import augmentation_sheet
+        out = augmentation_sheet(paths.slides / f"{args.slide_id}.tif", args.slide_id,
+                                 paths.qc / f"augment_{args.slide_id}.png")
+        print(out)
+        return 0
+    return 2
 
 
 if __name__ == "__main__":
