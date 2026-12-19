@@ -1,7 +1,9 @@
 """Batch extraction over the manifest: prefetch, extract, delete; resumable and failure-tolerant."""
 from __future__ import annotations
 
+import contextlib
 import csv
+import dataclasses
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -10,7 +12,7 @@ from pathlib import Path
 
 from .bucket import object_url
 from .config import Paths
-from .extract import ExtractOptions
+from .extract import ExtractOptions, extract_slide
 from .fetch import FetchItem, Prefetcher
 from .manifest import SlideRecord
 from .store import is_complete
@@ -64,6 +66,12 @@ def _record_failure(path: Path, slide_id: str, stage: str, err: BaseException) -
         w.writerow([slide_id, stage, repr(err)[:500], datetime.now(UTC).isoformat(timespec="seconds")])
 
 
+def extract_job(job: SlideJob, encoders: dict, workers: int, extract_fn: Callable[..., dict] = extract_slide) -> dict:
+    """Extract one downloaded slide. The manifest MD5 goes into the HDF5 attrs."""
+    return extract_fn(job.local_path, job.slide_id, job.out_path, encoders,
+                      dataclasses.replace(job.options, num_workers=workers), extra_attrs={"md5": job.md5})
+
+
 def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failures_csv: Path,
              log: Callable[[str], None] = print,
              prefetch_fn: Callable[[Iterable[FetchItem]], Iterable] = Prefetcher,
@@ -78,25 +86,26 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
     log(f"{len(pending)} to do, {summary.skipped} already complete")
     t0 = time.time()
     items = [FetchItem(j.url, j.local_path, j.md5) for j in pending]
-    for k, (_, result) in enumerate(prefetch_fn(items)):
-        job = pending[k]
-        stage = "download"
-        try:
-            if isinstance(result, BaseException):
-                raise result
-            stage = "extract"
-            stats = extract_fn(job)
-            summary.done += 1
-            per_slide = (time.time() - t0) / (k + 1)
-            eta_h = per_slide * (len(pending) - k - 1) / 3600
-            log(f"[{k + 1}/{len(pending)}] {job.slide_id}: {stats['n_tiles']} tiles, "
-                f"{stats['tiles_per_s']} tiles/s, ETA {eta_h:.1f} h")
-        except Exception as e:  # recorded and skipped; KeyboardInterrupt still stops the run
-            summary.failed += 1
-            _record_failure(failures_csv, job.slide_id, stage, e)
-            log(f"[{k + 1}/{len(pending)}] {job.slide_id}: FAILED at {stage}: {e!r}")
-        finally:
-            if job.slide_id not in keep_ids:
-                job.local_path.unlink(missing_ok=True)
+    with contextlib.closing(iter(prefetch_fn(items))) as fetched:   # an abort cancels running downloads at once
+        for k, (_, result) in enumerate(fetched):
+            job = pending[k]
+            stage = "download"
+            try:
+                if isinstance(result, BaseException):
+                    raise result
+                stage = "extract"
+                stats = extract_fn(job)
+                per_slide = (time.time() - t0) / (k + 1)
+                eta_h = per_slide * (len(pending) - k - 1) / 3600
+                log(f"[{k + 1}/{len(pending)}] {job.slide_id}: {stats['n_tiles']} tiles, "
+                    f"{stats['tiles_per_s']} tiles/s, ETA {eta_h:.1f} h")
+                summary.done += 1
+            except Exception as e:  # recorded and skipped; KeyboardInterrupt still stops the run
+                summary.failed += 1
+                _record_failure(failures_csv, job.slide_id, stage, e)
+                log(f"[{k + 1}/{len(pending)}] {job.slide_id}: FAILED at {stage}: {e!r}")
+            finally:
+                if job.slide_id not in keep_ids:
+                    job.local_path.unlink(missing_ok=True)
     log(f"done {summary.done}, skipped {summary.skipped}, failed {summary.failed}")
     return summary

@@ -7,8 +7,8 @@ from camelyon_mil.config import project_paths
 from camelyon_mil.manifest import SlideRecord
 
 
-def _rec(sid, dataset="c16", subset="train"):
-    return SlideRecord(sid, dataset, subset, 0, sid, f"CAMELYON16/images/{sid}.tif", 1, "m", "")
+def _rec(sid, dataset="c16", subset="train", md5="m"):
+    return SlideRecord(sid, dataset, subset, 0, sid, f"CAMELYON16/images/{sid}.tif", 1, md5, "")
 
 
 def test_plan_jobs_sets_options_by_subset(tmp_path):
@@ -71,3 +71,26 @@ def test_run_jobs_skips_done_records_failures_and_cleans_up(tmp_path):
     assert not (paths.slides / "tumor_001.tif").exists()          # deleted after processing
     assert not (paths.slides / "tumor_003.tif").exists()          # deleted after a failure too
     assert keep.exists()                                          # protected
+
+
+def test_the_manifest_md5_reaches_the_download_check_and_the_hdf5_attrs(tmp_path):
+    (job,) = runner.plan_jobs([_rec("tumor_001", md5="abc123")], project_paths(tmp_path), "c16")
+    assert job.md5 == "abc123"
+    seen = []
+
+    def fake_prefetch(items):
+        for item in items:
+            seen.append(item)
+            yield item, item.dest
+
+    runner.run_jobs([job], lambda j: {"n_tiles": 1, "tiles_per_s": 1.0}, tmp_path / "f.csv", log=lambda m: None,
+                    prefetch_fn=fake_prefetch)
+    assert [i.md5 for i in seen] == ["abc123"]
+    calls = []
+
+    def fake_extract(path, slide_id, out, encoders, opts, extra_attrs=None):
+        calls.append((slide_id, opts.num_workers, opts.with_views, extra_attrs))
+        return {}
+
+    runner.extract_job(job, {}, workers=3, extract_fn=fake_extract)
+    assert calls == [("tumor_001", 3, True, {"md5": "abc123"})]

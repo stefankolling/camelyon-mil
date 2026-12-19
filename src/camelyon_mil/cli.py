@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-import dataclasses
+import functools
 import json
 import statistics
 import urllib.error
@@ -20,11 +20,11 @@ def build_parser() -> argparse.ArgumentParser:
     ex = sub.add_parser("extract", help="download slides and extract features")
     ex.add_argument("--set", choices=["c16", "c17"], required=True)
     ex.add_argument("--pilot", action="store_true", help="20 CAMELYON16 slides: 8 normal, 8 tumour, 4 test")
-    ex.add_argument("--only", nargs="*", default=None)
+    ex.add_argument("--only", nargs="+", default=None)
     ex.add_argument("--workers", type=int, default=NUM_WORKERS)
     sub.add_parser("smoke", help="extract data/slides/tumor_108.tif without downloading")
     qt = sub.add_parser("qc-tissue", help="Dice against the official CAMELYON16 masks, plus a contact sheet")
-    qt.add_argument("--only", nargs="*", default=None)
+    qt.add_argument("--only", nargs="+", default=None)
     qa = sub.add_parser("qc-augment", help="gallery: raw, Macenko and HED views for one slide")
     qa.add_argument("slide_id", nargs="?", default="tumor_108")
     return ap
@@ -59,18 +59,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if problems else 0
 
     if args.cmd == "extract":
-        from .extract import extract_slide
         from .manifest import read_records
-        from .runner import pilot_ids, plan_jobs, run_jobs
+        from .runner import extract_job, pilot_ids, plan_jobs, run_jobs
         records = read_records(paths.manifest)
         only = pilot_ids(records) if args.pilot else (set(args.only) if args.only else None)
         jobs = plan_jobs(records, paths, args.set, only)
         encoders = _encoders()
-
-        def run_one(job):
-            return extract_slide(job.local_path, job.slide_id, job.out_path, encoders,
-                                 dataclasses.replace(job.options, num_workers=args.workers),
-                                 extra_attrs={"md5": job.md5})
+        run_one = functools.partial(extract_job, encoders=encoders, workers=args.workers)
         log = _logger(paths.logs / f"extract-{args.set}.log")
         summary = run_jobs(jobs, run_one, paths.logs / f"failures-{args.set}.csv", log=log, keep_ids=KEEP)
         return 0 if summary.failed == 0 else 1
