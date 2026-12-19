@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import json
+import logging
 import statistics
 import urllib.error
 from datetime import UTC, datetime
@@ -41,6 +43,33 @@ def _logger(path):
     return log
 
 
+class _ForwardHandler(logging.Handler):
+    """Sends the package's log records (e.g. the downloader's outage warnings) to a run's log function."""
+
+    def __init__(self, log):
+        super().__init__(logging.INFO)
+        self._log = log
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self._log(f"{record.levelname.lower()}: {record.getMessage()}")
+        except Exception:
+            self.handleError(record)
+
+
+@contextlib.contextmanager
+def _forward_package_logs(log):
+    logger = logging.getLogger("camelyon_mil")
+    handler, old_level = _ForwardHandler(log), logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+
+
 def _encoders():
     from .encoders import PhikonV2, ResNet50Trunc
     return {"phikon": PhikonV2(), "resnet50": ResNet50Trunc()}
@@ -60,14 +89,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "extract":
         from .manifest import read_records
-        from .runner import extract_job, pilot_ids, plan_jobs, run_jobs
+        from .runner import RunStopped, extract_job, pilot_ids, plan_jobs, run_jobs
         records = read_records(paths.manifest)
         only = pilot_ids(records) if args.pilot else (set(args.only) if args.only else None)
         jobs = plan_jobs(records, paths, args.set, only)
         encoders = _encoders()
         run_one = functools.partial(extract_job, encoders=encoders, workers=args.workers)
         log = _logger(paths.logs / f"extract-{args.set}.log")
-        summary = run_jobs(jobs, run_one, paths.logs / f"failures-{args.set}.csv", log=log, keep_ids=KEEP)
+        with _forward_package_logs(log):
+            try:
+                summary = run_jobs(jobs, run_one, paths.logs / f"failures-{args.set}.csv", log=log, keep_ids=KEEP)
+            except RunStopped:
+                return 3                          # already logged: why, and that the same command resumes
         return 0 if summary.failed == 0 else 1
 
     if args.cmd == "smoke":

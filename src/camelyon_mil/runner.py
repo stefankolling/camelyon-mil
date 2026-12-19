@@ -11,9 +11,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .bucket import object_url
-from .config import Paths
+from .config import MAX_CONSECUTIVE_DOWNLOAD_FAILURES, NET_MAX_OUTAGE_S, Paths
 from .extract import ExtractOptions, extract_slide
-from .fetch import FetchItem, Prefetcher
+from .fetch import FetchItem, NetworkUnavailable, Prefetcher
 from .manifest import SlideRecord
 from .store import is_complete
 
@@ -49,6 +49,11 @@ def pilot_ids(records: list[SlideRecord]) -> set[str]:
     return set(pick)
 
 
+class RunStopped(RuntimeError):
+    """The run stopped on purpose before its end (network down, or repeated download failures).
+    Nothing is lost: the same command resumes it."""
+
+
 @dataclass
 class RunSummary:
     done: int = 0
@@ -75,7 +80,13 @@ def extract_job(job: SlideJob, encoders: dict, workers: int, extract_fn: Callabl
 def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failures_csv: Path,
              log: Callable[[str], None] = print,
              prefetch_fn: Callable[[Iterable[FetchItem]], Iterable] = Prefetcher,
-             keep_ids: frozenset[str] = frozenset()) -> RunSummary:
+             keep_ids: frozenset[str] = frozenset(),
+             max_consecutive_failures: int = MAX_CONSECUTIVE_DOWNLOAD_FAILURES) -> RunSummary:
+    """Download and extract every incomplete job; a failed slide is recorded in failures_csv and skipped.
+
+    Raises RunStopped, after the summary line, when the network is down for longer than the download policy's
+    outage budget (no failure row: the slide is not at fault), or after max_consecutive_failures download
+    failures of any other kind in a row (a full disk or a broken bucket would otherwise fail every slide)."""
     summary = RunSummary()
     pending = []
     for j in jobs:
@@ -86,26 +97,44 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
     log(f"{len(pending)} to do, {summary.skipped} already complete")
     t0 = time.time()
     items = [FetchItem(j.url, j.local_path, j.md5) for j in pending]
+    stop: str | None = None
+    consecutive = 0                                                  # download failures in a row
     with contextlib.closing(iter(prefetch_fn(items))) as fetched:   # an abort cancels running downloads at once
         for k, (_, result) in enumerate(fetched):
             job = pending[k]
+            tag = f"[{k + 1}/{len(pending)}] {job.slide_id}"
+            if isinstance(result, NetworkUnavailable):
+                stop = (f"{tag}: the network has been down for over {NET_MAX_OUTAGE_S / 60:.0f} min ({result}). "
+                        "Stopping the run; nothing is lost, and the same command resumes it.")
+                break
             stage = "download"
             try:
                 if isinstance(result, BaseException):
                     raise result
+                consecutive = 0
                 stage = "extract"
                 stats = extract_fn(job)
                 per_slide = (time.time() - t0) / (k + 1)
                 eta_h = per_slide * (len(pending) - k - 1) / 3600
-                log(f"[{k + 1}/{len(pending)}] {job.slide_id}: {stats['n_tiles']} tiles, "
-                    f"{stats['tiles_per_s']} tiles/s, ETA {eta_h:.1f} h")
+                log(f"{tag}: {stats['n_tiles']} tiles, {stats['tiles_per_s']} tiles/s, ETA {eta_h:.1f} h")
                 summary.done += 1
             except Exception as e:  # recorded and skipped; KeyboardInterrupt still stops the run
                 summary.failed += 1
                 _record_failure(failures_csv, job.slide_id, stage, e)
-                log(f"[{k + 1}/{len(pending)}] {job.slide_id}: FAILED at {stage}: {e!r}")
+                log(f"{tag}: FAILED at {stage}: {e!r}")
+                if stage == "download":
+                    consecutive += 1
+                    if consecutive >= max_consecutive_failures:
+                        stop = (f"{consecutive} downloads failed in a row: stopping the run. Check the disk space "
+                                f"and {failures_csv.name}; the same command resumes the run.")
             finally:
                 if job.slide_id not in keep_ids:
                     job.local_path.unlink(missing_ok=True)
+            if stop:
+                break
+    if stop:
+        log(stop)
     log(f"done {summary.done}, skipped {summary.skipped}, failed {summary.failed}")
+    if stop:
+        raise RunStopped(stop)
     return summary

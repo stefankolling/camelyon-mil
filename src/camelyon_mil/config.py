@@ -19,6 +19,13 @@ N_AUG_VIEWS = 4
 HED_SIGMA = 0.05           # Tellez et al. 2019 "HED-light"; verified in Task 8
 JPEG_QUALITY = 90
 
+# Downloads (fetch.py): a network outage pauses the run instead of failing its slides
+NET_TIMEOUT_S = 60                        # socket timeout per connect and per read
+NET_MAX_OUTAGE_S = 1800                   # give up after 30 min without a single byte
+NET_BACKOFF_BASE_S = 2                    # waits 2, 4, 8, ... s between attempts
+NET_BACKOFF_CAP_S = 60
+MAX_CONSECUTIVE_DOWNLOAD_FAILURES = 3     # other download errors in a row (disk, bucket): stop the run
+
 PHIKON_REPO = "owkin/phikon-v2"
 PHIKON_REVISION = "2ae989a9c40cffaa27f0a6cb29cc94d1d6f9a5fd"
 

@@ -1,8 +1,9 @@
 import csv
 
 import numpy as np
+import pytest
 
-from camelyon_mil import runner, store
+from camelyon_mil import fetch, runner, store
 from camelyon_mil.config import project_paths
 from camelyon_mil.manifest import SlideRecord
 
@@ -94,3 +95,64 @@ def test_the_manifest_md5_reaches_the_download_check_and_the_hdf5_attrs(tmp_path
 
     runner.extract_job(job, {}, workers=3, extract_fn=fake_extract)
     assert calls == [("tumor_001", 3, True, {"md5": "abc123"})]
+
+
+def _scripted_prefetch(results, closed):
+    """A fake prefetcher: results[slide_id] is the exception to report; other slides download fine."""
+    def fake_prefetch(items):
+        try:
+            for item in items:
+                if item.dest.stem in results:
+                    yield item, results[item.dest.stem]
+                    continue
+                item.dest.parent.mkdir(parents=True, exist_ok=True)
+                item.dest.write_bytes(b"slide")
+                yield item, item.dest
+        finally:
+            closed.append(True)
+    return fake_prefetch
+
+
+def _failure_rows(path):
+    with open(path) as f:
+        return [(r["slide_id"], r["stage"]) for r in csv.DictReader(f)]
+
+
+def test_a_network_outage_stops_the_run_without_blaming_the_slide(tmp_path):
+    paths = project_paths(tmp_path)
+    jobs = runner.plan_jobs([_rec(f"tumor_{i:03d}") for i in range(5)], paths, "c16")
+    closed, extracted, logs = [], [], []
+
+    def fake_extract(job):
+        extracted.append(job.slide_id)
+        return {"n_tiles": 1, "tiles_per_s": 1.0}
+
+    prefetch = _scripted_prefetch({"tumor_001": fetch.NetworkUnavailable("no data for 1800 s")}, closed)
+    with pytest.raises(runner.RunStopped):
+        runner.run_jobs(jobs, fake_extract, paths.logs / "failures.csv", log=logs.append, prefetch_fn=prefetch)
+    assert extracted == ["tumor_000"]                      # later slides are never extracted
+    assert not (paths.logs / "failures.csv").exists()      # no failure row: the slide is not at fault
+    assert closed == [True]                                # the prefetcher was closed, cancelling its downloads
+    assert "over 30 min" in logs[-2] and "same command resumes" in logs[-2]
+    assert logs[-1] == "done 1, skipped 0, failed 0"       # the summary line comes before the stop
+
+
+def test_three_download_failures_in_a_row_stop_the_run_and_a_download_resets_the_count(tmp_path):
+    paths = project_paths(tmp_path)
+    jobs = runner.plan_jobs([_rec(f"tumor_{i:03d}") for i in range(8)], paths, "c16")
+    err = OSError("No space left on device")
+    results = {f"tumor_{i:03d}": err for i in (0, 1, 3, 4, 5)}
+    closed, extracted, logs = [], [], []
+
+    def fake_extract(job):
+        extracted.append(job.slide_id)
+        raise ValueError("bad slide")                      # an extract failure; its download still succeeded
+
+    with pytest.raises(runner.RunStopped, match="3 downloads failed in a row"):
+        runner.run_jobs(jobs, fake_extract, paths.logs / "failures.csv", log=logs.append,
+                        prefetch_fn=_scripted_prefetch(results, closed))
+    assert extracted == ["tumor_002"]
+    assert _failure_rows(paths.logs / "failures.csv") == [
+        ("tumor_000", "download"), ("tumor_001", "download"), ("tumor_002", "extract"),
+        ("tumor_003", "download"), ("tumor_004", "download"), ("tumor_005", "download")]
+    assert closed == [True] and logs[-1] == "done 0, skipped 0, failed 6"
