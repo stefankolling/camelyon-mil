@@ -89,10 +89,14 @@ def download_small(key: str, dest: Path, urlopen: Opener = urllib.request.urlope
 
 
 def _write_atomic(dest: Path, data: bytes) -> Path:
+    """Write via `<dest>.part`, renamed into place; a failed write leaves neither dest nor the `.part` behind."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    part.write_bytes(data)
-    part.replace(dest)
+    try:
+        part.write_bytes(data)
+        part.replace(dest)
+    finally:
+        part.unlink(missing_ok=True)
     return dest
 
 

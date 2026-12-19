@@ -1,3 +1,6 @@
+import errno
+from pathlib import Path
+
 import pytest
 from helpers import FakeResp, fake_bucket
 
@@ -78,3 +81,37 @@ def test_image_checksums_keeps_only_image_lines():
 def test_the_real_bucket_lists_the_reference_file():
     keys = dict(bucket.list_objects("CAMELYON16/evaluation/"))
     assert keys["CAMELYON16/evaluation/reference.csv"] == 12182
+
+
+def _failing_write(monkeypatch):
+    """Path.write_bytes writes half of the data, then fails like a full disk."""
+    real = Path.write_bytes
+
+    def half(self, data):
+        real(self, data[:len(data) // 2])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_bytes", half)
+
+
+def test_a_failed_atomic_write_leaves_no_part(tmp_path, monkeypatch):
+    _failing_write(monkeypatch)
+    with pytest.raises(OSError):
+        bucket._write_atomic(tmp_path / "m" / "x_tissue.tif", b"0123456789")
+    assert list((tmp_path / "m").iterdir()) == []
+
+
+def test_a_failed_download_small_leaves_no_part(tmp_path, monkeypatch):
+    dest = tmp_path / "m" / "normal_001_tissue.tif"
+
+    class Dropped(FakeResp):
+        def read(self):
+            raise ConnectionResetError("connection reset by peer")
+
+    with pytest.raises(ConnectionResetError):
+        bucket.download_small("CAMELYON16/masks/normal_001_tissue.tif", dest, lambda url, timeout: Dropped(b""))
+    _failing_write(monkeypatch)
+    with pytest.raises(OSError):
+        bucket.download_small("CAMELYON16/masks/normal_001_tissue.tif", dest,
+                              lambda url, timeout: FakeResp(b"0123456789"))
+    assert list(dest.parent.iterdir()) == []
