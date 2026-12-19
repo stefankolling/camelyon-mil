@@ -1,0 +1,48 @@
+[project]
+name = "camelyon-mil"
+version = "0.1.0"
+description = "Slide-level metastasis detection on CAMELYON16, adapted and validated on CAMELYON17"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "numpy>=2.1",
+  "torch>=2.6",
+  "torchvision>=0.21",
+  "transformers>=4.48",
+  "openslide-python>=1.4",
+  "openslide-bin>=4.0",
+  "h5py>=3.12",
+  "pillow>=11.0",
+  "scikit-image>=0.25",
+  "scipy>=1.14",
+  "tifffile>=2025.1.10",
+  "imagecodecs>=2025.3.30",
+]
+
+[project.scripts]
+cm = "camelyon_mil.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.3", "ruff>=0.9"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/camelyon_mil"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+  "data: needs data/slides/tumor_108.tif",
+  "model: downloads model weights",
+  "network: talks to the CAMELYON bucket",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

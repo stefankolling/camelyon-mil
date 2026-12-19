@@ -1,0 +1,75 @@
+"""Project-wide constants and paths. The values are fixed by the design spec (§3, §4)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+BUCKET_URL = "https://camelyon-dataset.s3.amazonaws.com/"
+
+TILE_UM = 112.0            # physical tile edge, identical on every scanner
+TARGET_MPP = 0.5           # µm per pixel fed to the encoders
+TILE_PX = 224              # = TILE_UM / TARGET_MPP
+MIN_TISSUE_FRACTION = 0.25
+MASK_UM_PER_PX = 16.0      # resolution of the tissue mask
+BATCH_SIZE = 64            # fixed: MPS recompiles for every new input shape
+REGION_TILES = 8           # region edge in tiles, read in one go
+NUM_WORKERS = 4            # benchmark 2026-12-19: more readers were slower
+N_AUG_VIEWS = 4
+HED_SIGMA = 0.05           # Tellez et al. 2019 "HED-light"; verified in Task 8
+JPEG_QUALITY = 90
+
+PHIKON_REPO = "owkin/phikon-v2"
+PHIKON_REVISION = "2ae989a9c40cffaa27f0a6cb29cc94d1d6f9a5fd"
+
+
+@dataclass(frozen=True)
+class Paths:
+    root: Path
+
+    @property
+    def data(self) -> Path:
+        return self.root / "data"
+
+    @property
+    def meta(self) -> Path:
+        return self.data / "meta"
+
+    @property
+    def sealed(self) -> Path:
+        return self.data / "sealed"
+
+    @property
+    def slides(self) -> Path:
+        return self.data / "slides"
+
+    @property
+    def features(self) -> Path:
+        return self.data / "features"
+
+    @property
+    def qc(self) -> Path:
+        return self.data / "qc"
+
+    @property
+    def logs(self) -> Path:
+        return self.data / "logs"
+
+    @property
+    def manifest(self) -> Path:
+        return self.meta / "manifest.csv"
+
+
+def find_root(start: Path | None = None) -> Path:
+    env = os.environ.get("CM_ROOT")
+    if env:
+        return Path(env)
+    here = (start or Path.cwd()).resolve()
+    for p in [here, *here.parents]:
+        if (p / "pyproject.toml").exists():
+            return p
+    raise FileNotFoundError("no pyproject.toml above the current directory; set CM_ROOT")
+
+
+def project_paths(root: Path | None = None) -> Paths:
+    return Paths(root or find_root())
