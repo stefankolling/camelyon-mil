@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 import urllib.request
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -11,6 +12,10 @@ from pathlib import Path
 
 
 class ChecksumError(RuntimeError):
+    pass
+
+
+class DownloadCancelled(RuntimeError):
     pass
 
 
@@ -27,7 +32,8 @@ def _content_length(url: str, timeout: float) -> int:
         return int(r.headers["Content-Length"])
 
 
-def _fetch_range(url: str, part: Path, start: int, end: int, timeout: float, retries: int, chunk: int) -> None:
+def _fetch_range(url: str, part: Path, start: int, end: int, timeout: float, retries: int, chunk: int,
+                 stops: tuple[threading.Event, ...]) -> None:
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
@@ -35,6 +41,8 @@ def _fetch_range(url: str, part: Path, start: int, end: int, timeout: float, ret
                 f.seek(start)
                 got = 0
                 while block := r.read(chunk):
+                    if any(e.is_set() for e in stops):
+                        raise DownloadCancelled(f"{part.name}: cancelled")
                     f.write(block)
                     got += len(block)
             if got != end - start + 1:
@@ -46,9 +54,12 @@ def _fetch_range(url: str, part: Path, start: int, end: int, timeout: float, ret
 
 
 def download(url: str, dest: Path, *, expected_md5: str | None = None, n_streams: int = 8,
-             timeout: float = 300, retries: int = 3, chunk: int = 1 << 20) -> Path:
+             timeout: float = 300, retries: int = 3, chunk: int = 1 << 20,
+             cancel: threading.Event | None = None) -> Path:
     if dest.exists() and (expected_md5 is None or md5_file(dest) == expected_md5):
         return dest
+    if cancel is not None and cancel.is_set():
+        raise DownloadCancelled(dest.name)
     dest.parent.mkdir(parents=True, exist_ok=True)
     size = _content_length(url, timeout)
     part = dest.with_name(dest.name + ".part")
@@ -56,11 +67,17 @@ def download(url: str, dest: Path, *, expected_md5: str | None = None, n_streams
         f.truncate(size)
     step = max(1, -(-size // n_streams))
     ranges = [(a, min(size, a + step) - 1) for a in range(0, size, step)]
+    failed = threading.Event()                     # stops sibling ranges when one fails
+    stops = (failed,) if cancel is None else (failed, cancel)
     try:
         with ThreadPoolExecutor(max_workers=n_streams) as ex:
-            futures = [ex.submit(_fetch_range, url, part, a, b, timeout, retries, chunk) for a, b in ranges]
-            for fut in futures:
-                fut.result()
+            futures = [ex.submit(_fetch_range, url, part, a, b, timeout, retries, chunk, stops) for a, b in ranges]
+            try:
+                for fut in futures:
+                    fut.result()
+            except BaseException:
+                failed.set()
+                raise
         if expected_md5 is not None and (got := md5_file(part)) != expected_md5:
             raise ChecksumError(f"{dest.name}: md5 {got} != {expected_md5}")
         part.replace(dest)
@@ -77,7 +94,10 @@ class FetchItem:
 
 
 class Prefetcher:
-    """Yields (item, path or exception) in input order, with up to n_ahead downloads running."""
+    """Yields (item, path or exception) in input order, with up to n_ahead downloads running.
+
+    Closing or abandoning the iterator cancels running downloads within one chunk.
+    """
 
     def __init__(self, items: Iterable[FetchItem], n_ahead: int = 2,
                  download_fn: Callable[..., Path] = download):
@@ -88,12 +108,13 @@ class Prefetcher:
     def __iter__(self) -> Iterator[tuple[FetchItem, Path | BaseException]]:
         it = iter(self.items)
         window: deque[tuple[FetchItem, Future]] = deque()
+        cancel = threading.Event()
         with ThreadPoolExecutor(max_workers=self.n_ahead) as ex:
             def submit_next() -> None:
                 item = next(it, None)
                 if item is not None:
                     window.append((item, ex.submit(self.download_fn, item.url, item.dest,
-                                                   expected_md5=item.md5)))
+                                                   expected_md5=item.md5, cancel=cancel)))
             try:
                 for _ in range(self.n_ahead):
                     submit_next()
@@ -106,5 +127,6 @@ class Prefetcher:
                     submit_next()
                     yield item, result
             finally:
+                cancel.set()
                 for _, fut in window:
                     fut.cancel()

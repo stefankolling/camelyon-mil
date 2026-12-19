@@ -67,7 +67,7 @@ def test_download_skips_an_existing_good_file(tmp_path):
 def test_prefetcher_keeps_order_reports_errors_and_limits_concurrency(tmp_path):
     lock, active, peak = threading.Lock(), [0], [0]
 
-    def fake(url, dest, expected_md5=None):
+    def fake(url, dest, expected_md5=None, cancel=None):
         with lock:
             active[0] += 1
             peak[0] = max(peak[0], active[0])
@@ -83,4 +83,33 @@ def test_prefetcher_keeps_order_reports_errors_and_limits_concurrency(tmp_path):
     assert [item.url for item, _ in out] == [f"u{i}" for i in range(6)]
     assert isinstance(out[3][1], OSError)
     assert out[0][1] == tmp_path / "0.tif"
-    assert peak[0] <= 2
+    assert peak[0] == 2
+
+
+def test_download_stops_on_cancel_and_leaves_nothing(server, tmp_path):
+    url, _ = server
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(fetch.DownloadCancelled):
+        fetch.download(url, tmp_path / "s.tif", cancel=cancel)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_closing_the_prefetcher_cancels_running_downloads(tmp_path):
+    seen_cancel = []
+
+    def slow(url, dest, expected_md5=None, cancel=None):
+        if url == "u0":
+            return dest
+        while not cancel.is_set():
+            time.sleep(0.01)
+        seen_cancel.append(url)
+        raise fetch.DownloadCancelled(url)
+
+    items = [fetch.FetchItem(f"u{i}", tmp_path / f"{i}.tif", None) for i in range(4)]
+    it = iter(fetch.Prefetcher(items, n_ahead=2, download_fn=slow))
+    assert next(it)[0].url == "u0"
+    t0 = time.monotonic()
+    it.close()
+    assert time.monotonic() - t0 < 2
+    assert seen_cancel                       # the running download saw the signal
