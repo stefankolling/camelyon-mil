@@ -191,6 +191,13 @@ def test_a_failing_head_is_retried(server, tmp_path, fake_time):
     assert server.st.heads == 3 and fake_time.waits == [2, 4]
 
 
+def test_a_503_on_a_range_is_retried(server, tmp_path, fake_time):
+    server.st.fail_gets = 2
+    fetch.download(server.url, tmp_path / "s.tif", expected_md5=server.md5, n_streams=1)
+    assert server.st.gets == 3 and fake_time.waits == [2, 4]
+    assert len(set(server.st.ranges)) == 1                 # nothing arrived, so the retries ask for the same bytes
+
+
 def test_a_dropped_connection_resumes_at_its_offset(server, tmp_path, fake_time):
     server.st.truncate_gets = 2                    # two drops, each after some progress
     fetch.download(server.url, tmp_path / "s.tif", expected_md5=server.md5, n_streams=1)
