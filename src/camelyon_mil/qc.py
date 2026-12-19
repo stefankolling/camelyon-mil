@@ -11,15 +11,16 @@ from PIL import Image, ImageDraw
 from scipy import ndimage
 
 from .config import HED_SIGMA, N_AUG_VIEWS, TARGET_MPP, TILE_PX
-from .extract import estimate_slide_macenko
+from .extract import ExtractOptions, estimate_slide_macenko
 from .grid import make_grid
-from .slide import open_slide, pick_level
-from .stain import HedPerturbation, macenko_apply, view_seed
+from .slide import SlideReader, open_slide, pick_level
+from .stain import HedPerturbation, StainEstimationError, macenko_apply, view_seed
 from .store import read_mask_and_thumbnail
 from .tiles import read_tile_direct
 from .tissue import mask_level_image, tissue_mask
 
 _LABEL_H = 18
+_OUTLINE = (0, 170, 0)  # green: a red outline disappears into eosin pink
 
 
 def official_mask_key(slide_id: str) -> str:
@@ -58,13 +59,13 @@ def contact_sheet(h5_paths: list[Path], out_png: Path, cols: int = 6, cell: int 
     cells = []
     for p in h5_paths:
         thumb, mask = read_mask_and_thumbnail(p)
-        arr = np.asarray(Image.fromarray(thumb).convert("RGB")).copy()
-        edge = mask & ~ndimage.binary_erosion(mask, iterations=2)
-        arr[edge] = (255, 0, 0)
-        im = Image.fromarray(arr)
-        im.thumbnail((cell, cell))
+        im = Image.fromarray(thumb).convert("RGB")
+        im.thumbnail((cell, cell))                   # shrink first, so the outline stays one crisp pixel wide
+        small = np.asarray(Image.fromarray(mask).resize(im.size, Image.NEAREST))
+        arr = np.asarray(im).copy()
+        arr[small & ~ndimage.binary_erosion(small)] = _OUTLINE
         canvas = Image.new("RGB", (cell, cell + _LABEL_H), "white")
-        canvas.paste(im, (0, _LABEL_H))
+        canvas.paste(Image.fromarray(arr), (0, _LABEL_H))
         ImageDraw.Draw(canvas).text((4, 2), p.stem, fill="black")
         cells.append(canvas)
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -72,21 +73,28 @@ def contact_sheet(h5_paths: list[Path], out_png: Path, cols: int = 6, cell: int 
     return out_png
 
 
-def augmentation_sheet(slide_path: Path, slide_id: str, out_png: Path, n_tiles: int = 6, seed: int = 0) -> Path:
-    """Rows: random tissue tiles. Columns: raw, Macenko, HED views 0–3, exactly as extraction computes them."""
-    reader = open_slide(slide_path)
+def augmentation_columns(reader: SlideReader, slide_id: str, n_tiles: int = 6,
+                         seed: int = 0) -> list[tuple[str, torch.Tensor]]:
+    """Random tissue tiles as raw, Macenko and HED views 0–3, from the extraction's own estimate and seeds."""
     level = pick_level(reader, TARGET_MPP)
     thumb, mask_mpp = mask_level_image(reader)
     grid = make_grid(reader.level_dimensions[0], reader.mpp0, tissue_mask(thumb), mask_mpp)
-    rng = np.random.default_rng(seed)
-
-    ids = rng.choice(len(grid), n_tiles, replace=False)
+    ids = np.random.default_rng(seed).choice(len(grid), n_tiles, replace=False)
     shown = torch.from_numpy(np.stack([
         read_tile_direct(reader, *grid.coords0[i], grid.tile_size0, level).transpose(2, 0, 1) for i in ids]))
-    params = estimate_slide_macenko(reader, grid, level, slide_id)
-    columns = [("raw", shown), ("Macenko", macenko_apply(shown, params))]
+    try:
+        params = estimate_slide_macenko(reader, grid, level, slide_id, ExtractOptions().macenko_sample_tiles)
+        columns = [("raw", shown), ("Macenko", macenko_apply(shown, params))]
+    except StainEstimationError:                     # extraction stores the raw features in this case
+        columns = [("raw", shown), ("Macenko failed: raw", shown)]
     columns += [(f"HED view {v}", HedPerturbation.draw(view_seed(slide_id, v), HED_SIGMA).apply(shown))
                 for v in range(N_AUG_VIEWS)]
+    return columns
+
+
+def augmentation_sheet(slide_path: Path, slide_id: str, out_png: Path, n_tiles: int = 6, seed: int = 0) -> Path:
+    """Rows: random tissue tiles. Columns: raw, Macenko, HED views 0–3, exactly as extraction computes them."""
+    columns = augmentation_columns(open_slide(slide_path), slide_id, n_tiles, seed)
     sheet = Image.new("RGB", (len(columns) * TILE_PX, 20 + n_tiles * TILE_PX), "white")
     draw = ImageDraw.Draw(sheet)
     for c, (label, batch) in enumerate(columns):

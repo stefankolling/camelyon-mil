@@ -1,9 +1,11 @@
 import numpy as np
 import pytest
 import tifffile
+import torch
+from helpers import synthetic_he
 from PIL import Image
 
-from camelyon_mil import qc, store
+from camelyon_mil import extract, qc, slide, stain, store
 
 
 def test_dice_basic_cases():
@@ -49,7 +51,8 @@ def test_contact_sheet_lays_out_cells(tmp_path):
     for i in range(3):
         _h5(tmp_path / f"s{i}.h5", np.eye(40, 60, dtype=bool))
     out = qc.contact_sheet(sorted(tmp_path.glob("*.h5")), tmp_path / "sheet.png", cols=2, cell=100)
-    assert Image.open(out).size == (200, 2 * 118)
+    with Image.open(out) as im:
+        assert im.size == (200, 2 * 118)
 
 
 def test_official_mask_key():
@@ -59,4 +62,55 @@ def test_official_mask_key():
 @pytest.mark.data
 def test_augmentation_sheet_on_tumor_108(tumor_108, tmp_path):
     out = qc.augmentation_sheet(tumor_108, "tumor_108", tmp_path / "aug.png", n_tiles=2)
-    assert Image.open(out).size == (6 * 224, 20 + 2 * 224)
+    with Image.open(out) as im:
+        assert im.size == (6 * 224, 20 + 2 * 224)
+
+
+class _MeanEncoder:
+    name = "mean"
+    dim = 3
+
+    def __call__(self, x_uint8):
+        return x_uint8.float().cpu().mean(dim=(2, 3))
+
+
+def _synthetic_reader():
+    return slide.ArrayReader(synthetic_he(384, 576, seed=3), mpp0=4.0, n_levels=4)
+
+
+def test_contact_sheet_outline_survives_the_shrink(tmp_path):
+    p = tmp_path / "big.h5"
+    mask = np.zeros((1600, 2000), bool)
+    mask[400:1200, 500:1500] = True
+    store.write_slide(p, coords0=np.zeros((1, 2)), tile_size0=1.0, mpp0=0.25,
+                      features={"phikon_raw": np.zeros((1, 1024))}, thumbnail=np.full((1600, 2000, 3), 230, np.uint8),
+                      tissue_mask=mask, attrs={})
+    out = qc.contact_sheet([p], tmp_path / "sheet.png", cols=1)
+    with Image.open(out) as im:
+        px = np.asarray(im.convert("RGB"))
+    assert (px == qc._OUTLINE).all(-1).sum() > 400        # a crisp one-pixel line around a 160 × 128 px box
+
+
+def test_gallery_shows_the_colours_extraction_stores(tmp_path):
+    reader = _synthetic_reader()
+    out = tmp_path / "s.h5"
+    opts = extract.ExtractOptions(num_workers=0, batch_size=16, region_tiles=4, with_views=True, allow_upsampling=True)
+    extract.extract_slide("unused", "tumor_999", out, {"phikon": _MeanEncoder()}, opts,
+                          reader_factory=lambda _: reader, device=torch.device("cpu"))
+    attrs = store.read_attrs(out)
+    cols = dict(qc.augmentation_columns(reader, "tumor_999", n_tiles=3))
+    raw = cols["raw"]
+    params = stain.MacenkoParams(he=np.asarray(attrs["macenko"]["he"]), max_c=np.asarray(attrs["macenko"]["max_c"]))
+    assert (cols["Macenko"].int() - stain.macenko_apply(raw, params).int()).abs().max() <= 1
+    for v, p in enumerate(attrs["hed_views"]):
+        assert torch.equal(cols[f"HED view {v}"], stain.HedPerturbation(tuple(p["alpha"]), tuple(p["beta"])).apply(raw))
+    assert torch.equal(dict(qc.augmentation_columns(reader, "tumor_999", n_tiles=3))["raw"], raw)  # same seed
+
+
+def test_gallery_shows_raw_when_the_macenko_estimate_fails(monkeypatch):
+    def fail(*args, **kwargs):
+        raise stain.StainEstimationError("only 12 stained pixels")
+
+    monkeypatch.setattr(qc, "estimate_slide_macenko", fail)
+    cols = qc.augmentation_columns(_synthetic_reader(), "tumor_999", n_tiles=2)
+    assert cols[1][0] == "Macenko failed: raw" and torch.equal(cols[1][1], cols[0][1])
