@@ -1,0 +1,10 @@
+# Data, features, models and environments stay out of git
+data/
+runs/
+release/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
