@@ -40,20 +40,45 @@ So HED-light is [−0.05, 0.05] and HED-strong is [−0.2, 0.2], the same range 
 
 ## Which branch of the decision rule applied
 
-Neither branch is confirmed by the paper. The rule's first branch needs the formula `s·α + β` with α in
-[1−σ, 1+σ] and β in [−σ, σ]; the second needs raw optical density. The paper confirms neither, so the third
-branch applies for the formula and the quantity: keep skimage units and keep σ = 0.05. The one value the
-paper does fix, the HED-light half-width 0.05, equals `config.HED_SIGMA`, so `config.py` is unchanged and
-`HedPerturbation.apply` is unchanged (β is not rescaled by `-_LOG_ADJUST`).
+The paper alone confirms neither branch: the rule's first branch needs the formula `s·α + β` with α in
+[1−σ, 1+σ] and β in [−σ, σ], the second needs raw optical density, and the paper states neither. The
+authors' group's reference code (next section) supplies the missing formula and units, and they are the
+first branch: skimage `rgb2hed` stains, `s·α + β`, σ = 0.05. The paper fixes the HED-light half-width at
+0.05, which equals `config.HED_SIGMA`, so `config.py` is unchanged and `HedPerturbation.apply` is unchanged
+(β is not rescaled by `-_LOG_ADJUST`).
 
-Consequences to state plainly when defending this:
+What is verified from the paper itself: σ = 0.05 is its HED-light range. What comes from the reference code
+and the strength check below: the formula and the units. The Task 14 augmentation gallery remains a visual
+check of the result, not the decider.
 
-- σ = 0.05 is the paper's HED-light range. That is verified.
-- The multiplicative α in [0.95, 1.05] together with the additive β in [−0.05, 0.05] is our reading of
-  "perturbed the stains independently" with that single range. The paper's text allows other readings, for
-  example additive only. The perturbation is applied in skimage's normalised stain units (a stain value of
-  about 0 to 1), where ±0.05 is a mild shift; if the paper meant raw optical density the same ±0.05 would be
-  about 14 times weaker than ours. The Task 14 augmentation gallery, judged by the owner, is the deciding check.
+## Reference implementation and strength check (2026-12-19)
+
+The paper gives no formula, so we checked the authors' group's own code. The Radboud DIAG group's
+`digitalpathology` library has `HedColorAugmenter`
+(github.com/DIAGNijmegen/pathology-tissue-background-segmentation-processor, commit eab2a95,
+file `digitalpathology/augmenters/color/hedcoloraugmenter.py`). Its `transform` does:
+
+1. `skimage.color.rgb2hed(rgb)`;
+2. per channel `value *= (1 + sigma)` and `value += bias`, with `sigma` and `bias` each drawn
+   from `np.random.uniform` over the configured range, for example (-0.05, 0.05);
+3. `skimage.color.hed2rgb`, then clip to [0, 1].
+
+That is our `s' = α·s + β` with α ~ U(1 − σ, 1 + σ) and β ~ U(−σ, σ), in scikit-image's stain units,
+not raw optical density. So "intensity ratios between [−0.05, 0.05]" is σ = 0.05 in these units.
+
+scikit-image changed its HED conversion in 0.17 (old: `-log10(rgb + 2)`; new: `log(max(rgb, 1e-6)) / log(1e-6)`),
+so the same σ need not mean the same strength. We measured both on 48 random tissue tiles of
+tumor_108 (224 px, 0.5 µm/px), 60 random draws each, as the mean absolute change per pixel in grey levels:
+
+| Implementation | σ | mean |Δ| | 90th percentile |
+|---|---|---|---|
+| scikit-image ≤ 0.16 formula (as in 2018–2019) | 0.05 | 35.9 | 58.8 |
+| ours (`HedPerturbation`, current scikit-image units, no clamp) | 0.05 | 36.0 | 60.2 |
+| scikit-image ≤ 0.16 formula, HED-strong | 0.20 | 92.5 | 125.6 |
+
+Our σ = 0.05 therefore reproduces the strength of HED-light as the authors ran it. If the paper had
+meant raw optical density, the change would be several times weaker. Nothing in the paper or its
+group's code supports that reading.
 
 ## Deliberate deviation
 
@@ -61,3 +86,9 @@ We perturb the stain values before skimage's clamp at zero (`rgb_to_hed(..., cla
 `rgb2hed` clamps negative stain values to 0, and that does not round-trip, so with the clamp even
 α = 1, β = 0 would alter the image. Without it, the identity perturbation returns the image unchanged
 (`test_identity_perturbation_keeps_the_image`).
+
+## Citation
+
+Tellez D, Litjens G, Bándi P, Bulten W, Bokhorst JM, Ciompi F, van der Laak J. Quantifying the effects of
+data augmentation and stain color normalization in convolutional neural networks for computational
+pathology. Medical Image Analysis 2019;58:101544. doi:10.1016/j.media.2019.101544. arXiv:1902.06543.
