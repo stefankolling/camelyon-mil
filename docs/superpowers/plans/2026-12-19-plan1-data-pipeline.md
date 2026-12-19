@@ -2271,6 +2271,7 @@ git commit -m "feat(store): atomic per-slide HDF5 with completion marker" -m "Co
   - `ExtractOptions(with_views=False, keep_jpeg=False, macenko=True, batch_size=BATCH_SIZE, region_tiles=REGION_TILES, num_workers=NUM_WORKERS, n_views=N_AUG_VIEWS, hed_sigma=HED_SIGMA, macenko_sample_tiles=64)` (a frozen dataclass)
   - `NoTissueError`
   - `encode_jpeg(tile_chw_uint8, quality=JPEG_QUALITY) -> bytes`
+  - `estimate_slide_macenko(reader, grid, level, slide_id, n_sample=64) -> MacenkoParams` (raises `StainEstimationError`); Task 12's gallery reuses it
   - `extract_slide(slide_path, slide_id, out_path, encoders: dict[str, Encoder], opts: ExtractOptions | None = None, reader_factory=open_slide, device=None, variant_encoder="phikon", extra_attrs: dict | None = None) -> dict` with the keys `slide_id, n_tiles, seconds, tiles_per_s, macenko_error, timings`. `timings` holds seconds per stage: `setup`, `macenko_estimate`, `read_wait`, `<name>_raw` per encoder, `macenko`, `hed`, `jpeg`.
 - Output features: `<name>_raw` for every encoder; `phikon_macenko`; `phikon_hed` with shape `(n_views, N, dim)` if `with_views`. If the Macenko estimate fails for a slide, `phikon_macenko` holds a copy of `phikon_raw`, and the attrs say `macenko_failed: true` plus `macenko_error`. That way every slide has every feature set, and the A-mac arm handles the failure as "no normalisation" without a special case.
 - Attrs include `md5` (via `extra_attrs`, from the manifest), `mpp0`, scanner metadata, the Phikon-v2 revision and the code version.
@@ -2417,9 +2418,17 @@ from .config import (
     TILE_UM,
 )
 from .encoders import Encoder, pick_device
-from .grid import make_grid
+from .grid import TileGrid, make_grid
 from .slide import SlideReader, level_mpp, open_slide, pick_level
-from .stain import HedPerturbation, StainEstimationError, macenko_apply, macenko_estimate, sample_pixels, view_seed
+from .stain import (
+    HedPerturbation,
+    MacenkoParams,
+    StainEstimationError,
+    macenko_apply,
+    macenko_estimate,
+    sample_pixels,
+    view_seed,
+)
 from .store import write_slide
 from .tiles import RegionTiles, collate_regions, fixed_batches, read_tile_direct
 from .tissue import mask_level_image, tissue_mask
@@ -2448,8 +2457,10 @@ def encode_jpeg(tile_chw_uint8: torch.Tensor, quality: int = JPEG_QUALITY) -> by
     return buf.getvalue()
 
 
-def _estimate_macenko(reader, grid, level, slide_id: str, n_sample: int):
-    """Stain vectors from a fixed random sample of the slide's tissue tiles (seeded by the slide ID)."""
+def estimate_slide_macenko(reader: SlideReader, grid: TileGrid, level: int, slide_id: str,
+                           n_sample: int = 64) -> MacenkoParams:
+    """Stain vectors from a fixed random sample of the slide's tissue tiles (seeded by the slide ID).
+    Raises StainEstimationError. Used by extraction and by the QC gallery, so both show the same colours."""
     rng = np.random.default_rng(view_seed(slide_id, -1))
     pick = rng.choice(len(grid), min(len(grid), n_sample), replace=False)
     sample = np.stack([read_tile_direct(reader, *grid.coords0[i], grid.tile_size0, level).transpose(2, 0, 1)
@@ -2486,7 +2497,7 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
     if opts.macenko:
         t = time.perf_counter()
         try:
-            mac = _estimate_macenko(reader, grid, level, slide_id, opts.macenko_sample_tiles)
+            mac = estimate_slide_macenko(reader, grid, level, slide_id, opts.macenko_sample_tiles)
             attrs["macenko"] = {"he": mac.he, "max_c": mac.max_c}
         except StainEstimationError as e:
             mac_error = str(e)
@@ -2571,7 +2582,7 @@ git commit -m "feat(extract): per-slide extraction of raw, Macenko and HED-view 
 - Create: `src/camelyon_mil/qc.py`, `tests/test_qc.py`
 
 **Interfaces:**
-- Consumes: `store.read_mask_and_thumbnail`, plus the slide, tissue, grid, tiles and stain functions.
+- Consumes: `store.read_mask_and_thumbnail`, `extract.estimate_slide_macenko` (so the gallery shows the Macenko colours of the extraction itself), plus the slide, tissue, grid, tiles and stain functions.
 - Produces:
   - `official_mask_key(slide_id) -> str` (`CAMELYON16/background_tissue/<id>_tissue.tif`)
   - `load_official_mask(path, shape) -> bool array of shape (rows, cols)`
@@ -2668,9 +2679,10 @@ from PIL import Image, ImageDraw
 from scipy import ndimage
 
 from .config import HED_SIGMA, N_AUG_VIEWS, TARGET_MPP, TILE_PX
+from .extract import estimate_slide_macenko
 from .grid import make_grid
 from .slide import open_slide, pick_level
-from .stain import HedPerturbation, macenko_apply, macenko_estimate, sample_pixels, view_seed
+from .stain import HedPerturbation, macenko_apply, view_seed
 from .store import read_mask_and_thumbnail
 from .tiles import read_tile_direct
 from .tissue import mask_level_image, tissue_mask
@@ -2736,12 +2748,10 @@ def augmentation_sheet(slide_path: Path, slide_id: str, out_png: Path, n_tiles: 
     grid = make_grid(reader.level_dimensions[0], reader.mpp0, tissue_mask(thumb), mask_mpp)
     rng = np.random.default_rng(seed)
 
-    def read(ids):
-        return np.stack([read_tile_direct(reader, *grid.coords0[i], grid.tile_size0, level).transpose(2, 0, 1)
-                         for i in ids])
-
-    shown = torch.from_numpy(read(rng.choice(len(grid), n_tiles, replace=False)))
-    params = macenko_estimate(sample_pixels(read(rng.choice(len(grid), min(64, len(grid)), replace=False))))
+    ids = rng.choice(len(grid), n_tiles, replace=False)
+    shown = torch.from_numpy(np.stack([
+        read_tile_direct(reader, *grid.coords0[i], grid.tile_size0, level).transpose(2, 0, 1) for i in ids]))
+    params = estimate_slide_macenko(reader, grid, level, slide_id)
     columns = [("raw", shown), ("Macenko", macenko_apply(shown, params))]
     columns += [(f"HED view {v}", HedPerturbation.draw(view_seed(slide_id, v), HED_SIGMA).apply(shown))
                 for v in range(N_AUG_VIEWS)]
