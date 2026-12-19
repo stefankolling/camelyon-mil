@@ -66,6 +66,11 @@ class RegionTiles(Dataset):
     def __len__(self) -> int:
         return len(self.regions)
 
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state["_reader"] = None      # an open slide handle cannot cross into a worker; each worker opens its own
+        return state
+
     def __getitem__(self, i: int) -> tuple[torch.Tensor, torch.Tensor]:
         if self._reader is None:
             self._reader = self.factory()

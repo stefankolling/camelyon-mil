@@ -1,9 +1,11 @@
 import functools
+import pickle
 
 import numpy as np
 import pytest
 import torch
 from scipy.ndimage import gaussian_filter
+from torch.utils.data import DataLoader
 
 from camelyon_mil import grid, slide, tiles, tissue
 
@@ -57,6 +59,30 @@ def test_region_tiles_match_the_direct_reader(setup):
     assert batch.shape[1:] == (3, 224, 224) and batch.dtype == torch.uint8
 
 
+def test_region_tiles_pickle_without_the_open_reader(setup):
+    reader, g, level, factory = setup
+    ds = tiles.RegionTiles(factory, g, level, reader.level_downsamples[level], region_tiles=3)
+    ds[0]                                            # opens the reader in this process
+    clone = pickle.loads(pickle.dumps(ds))
+    assert clone._reader is None
+    assert torch.equal(clone[0][1], ds[0][1])
+
+
+def test_region_tiles_work_in_spawned_workers():
+    img = _smooth_image(1500, 2000, seed=1)
+    mpp0 = 0.226
+    reader = _array_factory(img, mpp0)
+    g = grid.make_grid(reader.level_dimensions[0], mpp0, np.ones((10, 10), bool), mask_mpp=mpp0 * 200)
+    level = slide.pick_level(reader, 0.5)
+    ds = tiles.RegionTiles(functools.partial(_array_factory, img, mpp0), g, level,
+                           reader.level_downsamples[level], region_tiles=2)
+    ds[0]                                            # a reader already open in the parent must not break spawning
+    loader = DataLoader(ds, batch_size=2, num_workers=2, collate_fn=tiles.collate_regions,
+                        multiprocessing_context="spawn")
+    seen = torch.cat([idx for _, idx in loader])
+    assert len(g) == 12 and sorted(seen.tolist()) == list(range(len(g)))
+
+
 def test_fixed_batches_pads_only_the_last_batch():
     chunks = [(torch.full((n, 3, 2, 2), v, dtype=torch.uint8), torch.arange(s, s + n))
               for v, s, n in [(1, 0, 5), (2, 5, 70), (3, 75, 3)]]
@@ -65,6 +91,8 @@ def test_fixed_batches_pads_only_the_last_batch():
     assert [b[2] for b in out] == [64, 14]
     assert torch.equal(out[1][1][:14], torch.arange(64, 78))
     assert (out[1][1][14:] == 64).all()          # padding repeats the first element
+    assert (out[0][0][:5] == 1).all() and (out[0][0][5:] == 2).all()      # tiles travel with their indices
+    assert (out[1][0][:11] == 2).all() and (out[1][0][11:14] == 3).all()
 
 
 def test_fixed_batches_handles_an_exact_multiple():
