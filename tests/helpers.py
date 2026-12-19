@@ -1,7 +1,14 @@
-"""Synthetic slides and a fake bucket for tests."""
+"""Synthetic slides, a fake bucket and a local Range-capable HTTP server for tests."""
+import contextlib
+import http.server
+import threading
+import time
 import urllib.parse
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import tifffile
 from scipy.ndimage import gaussian_filter
 
 from camelyon_mil import config
@@ -55,3 +62,151 @@ def fake_bucket(keys, payloads):
             return FakeResp(_page([k for k in keys if k.startswith(prefix)]))
         return FakeResp(payloads[urllib.parse.unquote(url.removeprefix(config.BUCKET_URL))])
     return fake
+
+
+def write_pyramid_tiff(path, img: np.ndarray, mpp0: float, levels: int = 4, tile: int = 256,
+                       bigtiff: bool = True):
+    """A tiled JPEG pyramid with 2× steps that OpenSlide reads as "generic-tiff", at mpp0 µm/px."""
+    from PIL import Image
+
+    with tifffile.TiffWriter(path, bigtiff=bigtiff) as tw:
+        level = img
+        for k in range(levels):
+            tw.write(level, tile=(tile, tile), compression="jpeg", photometric="rgb",
+                     resolution=(1e4 / (mpp0 * 2 ** k), 1e4 / (mpp0 * 2 ** k)), resolutionunit="CENTIMETER",
+                     subfiletype=0 if k == 0 else 1)
+            level = np.asarray(Image.fromarray(level).resize((level.shape[1] // 2, level.shape[0] // 2), Image.BOX))
+    return path
+
+
+class RangeHandler(http.server.BaseHTTPRequestHandler):
+    """Serves `source` (bytes, or a file streamed from disk) with Range support. `st` holds the test's knobs and
+    what the server saw: see serve()."""
+    source: bytes | Path
+    st: SimpleNamespace
+
+    def log_message(self, *args):
+        pass
+
+    def _size(self) -> int:
+        return len(self.source) if isinstance(self.source, bytes) else self.source.stat().st_size
+
+    def _chunks(self, a: int, n: int):
+        if isinstance(self.source, bytes):
+            for i in range(a, a + n, self.st.write_chunk):
+                yield self.source[i:min(i + self.st.write_chunk, a + n)]
+            return
+        with open(self.source, "rb") as f:
+            f.seek(a)
+            while n > 0 and (block := f.read(min(self.st.write_chunk, n))):
+                n -= len(block)
+                yield block
+
+    def do_HEAD(self):
+        st = self.st
+        with st.lock:
+            st.heads += 1
+            n = st.heads
+        if n <= st.fail_heads:
+            self.send_error(503)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(self._size()))
+        if st.etag is not None:
+            self.send_header("ETag", st.etag)
+        self.end_headers()
+
+    def do_GET(self):
+        st = self.st
+        rng = self.headers.get("Range")
+        with st.lock:
+            st.ranges.append(rng)
+            st.if_match.append(self.headers.get("If-Match"))
+            st.gets += 1
+            n = st.gets
+            st.active += 1
+            fail_next = st.fail_next_gets > 0
+            if fail_next:
+                st.fail_next_gets -= 1
+        try:
+            self._get(st, rng, n, fail_next)
+        finally:
+            with st.lock:
+                st.active -= 1
+
+    def _get(self, st, rng, n, fail_next):
+        if n <= st.fail_gets or fail_next:
+            self.send_error(503)
+            return
+        want = self.headers.get("If-Match")
+        if want is not None and want != st.etag:
+            self.send_error(412)                   # the object changed since its ETag was read
+            return
+        size = self._size()
+        a, b = (int(v) for v in rng.removeprefix("bytes=").split("-"))
+        if st.not_found(a, b):
+            self.send_error(404)
+            return
+        if st.ignore_range:
+            a, b = 0, size - 1
+            self.send_response(200)
+        else:
+            b = min(b, size - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+        n_bytes = b - a + 1
+        self.send_header("Content-Length", str(n_bytes))
+        self.end_headers()
+        if n <= st.truncate_gets:
+            n_bytes //= 2                          # then the connection closes: a dropped link
+        try:
+            for block in self._chunks(a, n_bytes):
+                if st.slow_s:
+                    time.sleep(st.slow_s)
+                self.wfile.write(block)
+                with st.lock:
+                    st.served += len(block)
+        except (BrokenPipeError, ConnectionResetError):
+            pass                                   # the client stopped reading
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 64       # the default backlog of 5 resets some of 8 simultaneous connects
+
+
+@contextlib.contextmanager
+def serve(source: bytes | Path, name: str = "slide.tif", **knobs):
+    """A local HTTP server for `source`, yielding (url, state). The knobs, all settable mid-test on `state`:
+    - fail_heads / fail_gets: the first N HEADs / GETs (counted from the start) are answered 503;
+    - fail_next_gets: the next N GETs are answered 503;
+    - truncate_gets: the first N GETs send half their bytes, then close;
+    - ignore_range: answer 200 with the whole object; not_found(a, b): answer 404;
+    - slow_s: sleep before each written block of write_chunk bytes;
+    - etag: sent on HEAD (None: no ETag); a GET whose If-Match differs is answered 412.
+    What it saw: heads, gets, ranges (the Range headers), if_match, served (bytes), active (handlers running)."""
+    st = SimpleNamespace(lock=threading.Lock(), heads=0, gets=0, ranges=[], if_match=[], served=0, active=0,
+                         fail_heads=0, fail_gets=0, fail_next_gets=0, truncate_gets=0, ignore_range=False,
+                         not_found=lambda a, b: False, slow_s=0.0, write_chunk=1 << 16, etag=None)
+    for k, v in knobs.items():
+        if not hasattr(st, k):
+            raise TypeError(f"unknown server knob {k!r}")
+        setattr(st, k, v)
+    handler = type("H", (RangeHandler,), {"source": source, "st": st})
+    srv = _Server(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_port}/{name}", st
+    finally:
+        deadline = time.monotonic() + 5
+        while st.active and time.monotonic() < deadline:   # let slow handlers notice the closed connection
+            time.sleep(0.01)
+        srv.shutdown()
+        srv.server_close()
+        thread.join(5)
+
+
+def serve_file(path, etag: str | None = '"etag-1"', **knobs):
+    """serve() for a file on disk, streamed (so it works for a 2 GB slide), with an ETag by default."""
+    path = Path(path)
+    return serve(path, name=path.name, etag=etag, **knobs)
