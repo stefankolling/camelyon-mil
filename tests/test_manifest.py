@@ -1,6 +1,10 @@
 import csv
+import os
+from pathlib import Path
 
-from camelyon_mil import manifest
+from helpers import fake_bucket
+
+from camelyon_mil import bucket, manifest
 from camelyon_mil.config import project_paths
 
 
@@ -38,6 +42,7 @@ def test_build_seals_test_labels_and_separates_c17_labels(tmp_path):
     assert by_id["normal_001"].label == "negative" and by_id["normal_001"].subset == "train"
     assert by_id["tumor_001"].md5 == "bb" and by_id["tumor_001"].size == 20 and by_id["tumor_001"].center == 1
     assert by_id["test_001"].subset == "test" and by_id["test_001"].label == ""
+    assert all(r.label == "" for r in records if r.subset == "test")
     assert sealed == [{"slide_id": "test_001", "class": "macro", "center": "1"}]
     node = by_id["patient_000_node_2"]
     assert (node.dataset, node.subset, node.patient_id, node.label, node.md5) == (
@@ -89,8 +94,9 @@ def test_build_and_write_creates_the_three_files(tmp_path):
     listing, reference, stages, c16, c17 = _fixture_files(tmp_path / "src")
     raw = paths.meta / "raw"
     raw.mkdir(parents=True)
+    (paths.sealed / "raw").mkdir(parents=True)
     (paths.meta / "bucket.csv").write_text(listing.read_text())
-    (raw / "CAMELYON16_evaluation_reference.csv").write_text(reference.read_text())
+    (paths.sealed / "raw" / "CAMELYON16_evaluation_reference.csv").write_text(reference.read_text())
     (raw / "CAMELYON17_stages.csv").write_text(stages.read_text())
     (raw / "CAMELYON16_checksums.md5").write_text(c16.read_text())
     (raw / "CAMELYON17_checksums.md5").write_text(c17.read_text())
@@ -101,3 +107,58 @@ def test_build_and_write_creates_the_three_files(tmp_path):
         assert next(csv.DictReader(f))["slide_id"] == "test_001"
     assert (paths.meta / "c17_labels.csv").exists()
     assert "macro" not in paths.manifest.read_text()  # no test label leaks into the manifest
+
+
+TEST_CLASS = "macro_sealed_sentinel"     # the fixture's test label: it must not reach data/meta/
+
+
+def test_no_test_label_reaches_meta(tmp_path):
+    """fetch_metadata, then build_and_write, on a fake bucket with annotation, mask and evaluation keys."""
+    paths = project_paths(tmp_path)
+    keys = (["CAMELYON16/images/normal_001.tif", "CAMELYON16/images/tumor_001.tif", "CAMELYON16/images/test_001.tif",
+             "CAMELYON16/annotations/tumor_001.xml", "CAMELYON16/annotations/test_001.xml",
+             "CAMELYON16/masks/tumor_001_mask.tif", "CAMELYON16/masks/test_001_mask.tif",
+             "CAMELYON16/background_tissue/test_001_tissue.tif", "CAMELYON16/evaluation/reference.csv",
+             "CAMELYON17/annotations/patient_000_node_2.xml"]
+            + [f"CAMELYON17/images/patient_000_node_{i}.tif" for i in range(5)])
+    c16_md5 = ("aa *images/normal_001.tif\nbb *images/tumor_001.tif\ncc *images/test_001.tif\n"
+               "dd *annotations/test_001.xml\nee *masks/test_001_mask.tif\nff *evaluation/reference.csv\n")
+    payloads = {
+        "CAMELYON16/README.md": b"readme", "CAMELYON17/README.md": b"readme",
+        "CAMELYON16/checksums.md5": c16_md5.encode(),
+        "CAMELYON16/evaluation/reference.csv": ("image,type,class,center\nnormal_001.tif,normal,negative,0\n"
+                                                f"tumor_001.tif,tumor,micro,1\ntest_001.tif,tumor,{TEST_CLASS},1\n"
+                                                ).encode(),
+        "CAMELYON17/checksums.md5": "".join(f"e{i} *images/patient_000_node_{i}.tif\n" for i in range(5)).encode()
+        + b"f0 *annotations/patient_000_node_2.xml\n",
+        "CAMELYON17/stages.csv": ("patient,stage,center\npatient_000.zip,pN1mi,3\n"
+                                  + "".join(f"patient_000_node_{i}.tif,{'micro' if i == 2 else 'negative'},3\n"
+                                            for i in range(5))).encode(),
+    }
+    stale = paths.meta / "raw" / "CAMELYON16_evaluation_reference.csv"   # left by a run before the seal
+    stale.parent.mkdir(parents=True)
+    stale.write_text(f"test_001.tif,tumor,{TEST_CLASS},1\n")
+    os.chmod(stale, 0)                                    # unreadable: deleting it must not read it
+    bucket.fetch_metadata(paths, fake_bucket(keys, payloads))
+    manifest.build_and_write(paths)
+
+    assert not stale.exists()
+    records = manifest.read_records(paths.manifest)
+    assert {r.slide_id for r in records if r.subset == "test"} == {"test_001"}
+    assert all(r.label == "" for r in records if r.subset == "test")
+    with open(paths.sealed / "c16_test_labels.csv") as f:
+        assert list(csv.DictReader(f)) == [{"slide_id": "test_001", "class": TEST_CLASS, "center": "1"}]
+    files = [f for f in paths.meta.rglob("*") if f.is_file()]
+    assert {f.name for f in files} >= {"bucket.csv", "manifest.csv", "c17_labels.csv", "CAMELYON16_checksums.md5"}
+    for f in files:
+        text = f.read_text()
+        assert TEST_CLASS not in text, f
+        for leak in ("annotations/", "masks/", "evaluation/"):
+            assert leak not in text, (f, leak)
+    assert not [f for f in files if "evaluation" in f.name]
+
+
+def test_only_config_bucket_and_manifest_mention_sealed():
+    src = Path(manifest.__file__).parent
+    assert {p.name for p in src.glob("*.py") if "sealed" in p.read_text().lower()} == {
+        "config.py", "bucket.py", "manifest.py"}

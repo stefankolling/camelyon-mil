@@ -1,4 +1,9 @@
-"""Read the public CAMELYON bucket: the object listing and the small metadata files."""
+"""Read the public CAMELYON bucket: the object listing and the small metadata files.
+
+The test labels are sealed on disk. data/meta/ holds only what the pipeline may see before the evaluation:
+the `*/images/*` part of the listing, the checksums of the images, the READMEs and CAMELYON17's stages.csv.
+The full listing (whose annotations/test_*.xml keys show which test slides are positive), the full checksum
+files and CAMELYON16's evaluation/reference.csv go to data/sealed/ only."""
 from __future__ import annotations
 
 import csv
@@ -8,7 +13,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
-from .config import BUCKET_URL
+from .config import BUCKET_URL, Paths
 
 _NS = {"s": "http://s3.amazonaws.com/doc/2006-03-01/"}
 
@@ -20,6 +25,9 @@ METADATA_KEYS: tuple[str, ...] = (
     "CAMELYON17/checksums.md5",
     "CAMELYON17/stages.csv",
 )
+
+SEALED_KEYS = frozenset({"CAMELYON16/evaluation/reference.csv"})                   # sealed/raw only
+CHECKSUM_KEYS = frozenset({"CAMELYON16/checksums.md5", "CAMELYON17/checksums.md5"})  # full copy sealed
 
 Opener = Callable[..., object]
 
@@ -55,24 +63,53 @@ def write_listing(path: Path, rows: Iterable[tuple[str, int]]) -> int:
     return n
 
 
+def is_image_key(key: str) -> bool:
+    parts = key.split("/")
+    return len(parts) >= 3 and parts[1] == "images"
+
+
+def image_checksums(text: str) -> str:
+    """Only the `images/...` lines of a checksums.md5 file."""
+    keep = []
+    for line in text.splitlines():
+        parts = line.split(maxsplit=1)
+        if len(parts) == 2 and parts[1].strip().lstrip("*").startswith("images/"):
+            keep.append(line)
+    return "".join(f"{line}\n" for line in keep)
+
+
 def local_name(key: str) -> str:
     return key.replace("/", "_")
 
 
 def download_small(key: str, dest: Path, urlopen: Opener = urllib.request.urlopen) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
     with urlopen(object_url(key), timeout=120) as resp:
         data = resp.read()
+    return _write_atomic(dest, data)
+
+
+def _write_atomic(dest: Path, data: bytes) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     part.write_bytes(data)
     part.replace(dest)
     return dest
 
 
-def fetch_metadata(meta_dir: Path, urlopen: Opener = urllib.request.urlopen) -> Path:
-    listing = meta_dir / "bucket.csv"
+def fetch_metadata(paths: Paths, urlopen: Opener = urllib.request.urlopen) -> Path:
+    """The listing and the metadata files, split into meta/ (open) and sealed/ (test labels). Returns
+    meta/bucket.csv."""
     rows = [row for prefix in ("CAMELYON16/", "CAMELYON17/") for row in list_objects(prefix, urlopen)]
-    write_listing(listing, rows)
+    write_listing(paths.sealed / "bucket_full.csv", rows)
+    listing = paths.meta / "bucket.csv"
+    write_listing(listing, [(key, size) for key, size in rows if is_image_key(key)])
     for key in METADATA_KEYS:
-        download_small(key, meta_dir / "raw" / local_name(key), urlopen)
+        name = local_name(key)
+        if key in SEALED_KEYS:
+            download_small(key, paths.sealed / "raw" / name, urlopen)
+        elif key in CHECKSUM_KEYS:
+            full = download_small(key, paths.sealed / "raw" / name, urlopen)
+            _write_atomic(paths.meta / "raw" / name, image_checksums(full.read_text()).encode())
+        else:
+            download_small(key, paths.meta / "raw" / name, urlopen)
     return listing

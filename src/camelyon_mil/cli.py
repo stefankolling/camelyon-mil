@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "metadata":
         from .bucket import fetch_metadata
         from .manifest import build_and_write
-        fetch_metadata(paths.meta)
+        fetch_metadata(paths)
         problems = build_and_write(paths)
         print("\n".join(problems) if problems else "counts OK")
         return 1 if problems else 0

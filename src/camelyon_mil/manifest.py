@@ -1,8 +1,8 @@
 """One table of all slides, built from the bucket listing and the official label files.
 
-Test labels never enter the manifest. CAMELYON16 test labels go to data/sealed/ (read only by
-the evaluation, plan 3). CAMELYON17 labels go to data/meta/c17_labels.csv (read only by the
-patient split, plan 2)."""
+Test labels never enter the manifest or data/meta/. The CAMELYON16 reference file is read from
+data/sealed/raw/, and the test labels are written to data/sealed/ (read only by the evaluation, plan 3).
+CAMELYON17 labels go to data/meta/c17_labels.csv (read only by the patient split, plan 2)."""
 from __future__ import annotations
 
 import csv
@@ -132,9 +132,13 @@ def check_counts(records: list[SlideRecord], c17_labels: list[dict[str, str]]) -
     return problems
 
 
+STALE_REFERENCE = "CAMELYON16_evaluation_reference.csv"   # lived in meta/raw/ before the seal
+
+
 def build_and_write(paths: Paths) -> list[str]:
     raw = paths.meta / "raw"
-    records, sealed, c17 = build(paths.meta / "bucket.csv", raw / "CAMELYON16_evaluation_reference.csv",
+    (raw / STALE_REFERENCE).unlink(missing_ok=True)       # a stale unsealed copy: deleted, never read
+    records, sealed, c17 = build(paths.meta / "bucket.csv", paths.sealed / "raw" / STALE_REFERENCE,
                                  raw / "CAMELYON17_stages.csv", raw / "CAMELYON16_checksums.md5",
                                  raw / "CAMELYON17_checksums.md5")
     write_records(paths.manifest, records)
