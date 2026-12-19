@@ -39,7 +39,7 @@ from .stain import (
     sample_pixels,
     view_seed,
 )
-from .store import write_slide
+from .store import RESERVED_ATTRS, write_slide
 from .tiles import RegionTiles, collate_regions, fixed_batches, read_tile_direct
 from .tissue import mask_level_image, tissue_mask
 
@@ -56,6 +56,13 @@ class ExtractOptions:
     hed_sigma: float = HED_SIGMA
     macenko_sample_tiles: int = 64
     allow_upsampling: bool = False  # tests only: their synthetic slides are deliberately coarse
+
+
+# Every attr extract_slide writes. extra_attrs must not reuse one (tests check the list stays complete).
+CORE_ATTRS = frozenset({
+    "slide_id", "level", "level_mpp", "mask_mpp", "tile_um", "tile_px", "n_tiles", "phikon_revision", "metadata",
+    "code_version", "macenko", "macenko_error", "macenko_failed", "hed_views", "seconds", "timings",
+}) | RESERVED_ATTRS
 
 
 class NoTissueError(RuntimeError):
@@ -89,6 +96,8 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
                   device: torch.device | None = None, variant_encoder: str = "phikon",
                   extra_attrs: dict | None = None) -> dict:
     opts = opts or ExtractOptions()
+    if clash := CORE_ATTRS & set(extra_attrs or {}):
+        raise ValueError(f"{slide_id}: extra_attrs reuse core attrs {sorted(clash)}")
     device = device or pick_device()
     timings: dict[str, float] = defaultdict(float)
     t_start = time.perf_counter()
@@ -105,7 +114,7 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
     if n == 0:
         raise NoTissueError(f"{slide_id}: no tissue found")
     attrs: dict = {
-        "slide_id": slide_id, "mpp0": reader.mpp0, "level": level, "level_mpp": lmpp,
+        "slide_id": slide_id, "level": level, "level_mpp": lmpp,          # mpp0: set by write_slide
         "mask_mpp": mask_mpp, "tile_um": TILE_UM, "tile_px": TILE_PX, "n_tiles": n,
         "phikon_revision": PHIKON_REVISION, "metadata": reader.metadata(), "code_version": __version__,
         **(extra_attrs or {}),
@@ -136,6 +145,7 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
     if views:
         feats[f"{variant_encoder}_hed"] = np.zeros((len(views), n, var.dim), np.float16)
     jpegs: list[bytes] | None = [b""] * n if opts.keep_jpeg else None
+    written = np.zeros(n, bool)                   # every row must be filled before the file is written
 
     dataset = RegionTiles(functools.partial(reader_factory, slide_path), grid, level,
                           reader.level_downsamples[level], opts.region_tiles)
@@ -150,6 +160,7 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
             break
         batch, idx, n_valid = nxt
         real = idx[:n_valid].numpy()
+        written[real] = True
         x = batch.to(device)
         for name, enc in encoders.items():        # .numpy() waits for the GPU, so the timings are honest
             t = time.perf_counter()
@@ -170,6 +181,8 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
                 jpegs[i] = encode_jpeg(batch[k])
             timings["jpeg"] += time.perf_counter() - t
 
+    if not written.all():
+        raise RuntimeError(f"{slide_id}: {int((~written).sum())} of {n} tiles were never encoded")
     if opts.macenko and mac is None:              # no normalisation possible: A-mac sees raw features
         feats[f"{variant_encoder}_macenko"] = feats[f"{variant_encoder}_raw"]
     seconds = time.perf_counter() - t_start

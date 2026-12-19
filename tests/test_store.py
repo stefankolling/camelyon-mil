@@ -81,3 +81,27 @@ def test_a_file_without_the_marker_is_not_complete(tmp_path):
     with h5py.File(p, "w") as f:
         f.create_dataset("coords0", data=np.zeros((1, 2), np.int64))
     assert not store.is_complete(p)
+
+
+def _write_bad(path, **kw):
+    args = dict(coords0=np.zeros((3, 2)), tile_size0=1.0, mpp0=0.25, features={"phikon_raw": np.zeros((3, 4))},
+                thumbnail=np.zeros((2, 2, 3), np.uint8), tissue_mask=np.ones((2, 2), bool), attrs={})
+    store.write_slide(path, **{**args, **kw})
+
+
+@pytest.mark.parametrize("kw, match", [
+    ({"features": {"phikon_raw": np.zeros((2, 4))}}, "tile axis"),
+    ({"features": {"phikon_hed": np.zeros((4, 2, 4))}}, "tile axis"),
+    ({"features": {"phikon_raw": np.zeros(3)}}, "tile axis"),
+    ({"tiles_jpeg": [b"a", b"b"]}, "2 JPEG tiles for 3"),
+    ({"features": {"phikon_raw": np.full((3, 4), 1e5)}}, "non-finite"),     # overflows fp16
+    ({"features": {"phikon_raw": np.array([[0, 0, 0, np.nan]] * 3)}}, "non-finite"),
+    ({"attrs": {"complete": True}}, "reserved"),
+    ({"attrs": {"mpp0": 0.5}}, "reserved"),
+    ({"attrs": {"tile_size0": 2.0}}, "reserved"),
+])
+def test_write_slide_refuses_a_broken_file_before_writing(tmp_path, kw, match):
+    p = tmp_path / "x.h5"
+    with pytest.raises(ValueError, match=match):
+        _write_bad(p, **kw)
+    assert list(tmp_path.iterdir()) == []

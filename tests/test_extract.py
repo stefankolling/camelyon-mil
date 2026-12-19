@@ -147,3 +147,41 @@ def test_extract_refuses_a_slide_coarser_than_the_encoder_input(tmp_path, synthe
 def test_encode_jpeg_returns_a_jpeg():
     tile = torch.zeros((3, 224, 224), dtype=torch.uint8)
     assert extract.encode_jpeg(tile)[:2] == b"\xff\xd8"
+
+
+def test_a_tile_that_was_never_encoded_stops_the_write(tmp_path, synthetic, monkeypatch):
+    _, factory = synthetic
+    real = extract.fixed_batches
+    monkeypatch.setattr(extract, "fixed_batches", lambda loader, bs: iter(list(real(loader, bs))[:-1]))
+    out = tmp_path / "s.h5"
+    with pytest.raises(RuntimeError, match="never encoded"):
+        extract.extract_slide("unused", "tumor_001", out, {"phikon": StubEncoder()}, _opts(),
+                              reader_factory=factory, device=torch.device("cpu"))
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("key", ["n_tiles", "mpp0", "macenko"])
+def test_extra_attrs_may_not_reuse_a_core_attr(tmp_path, synthetic, key):
+    _, factory = synthetic
+    with pytest.raises(ValueError, match="core attrs"):
+        extract.extract_slide("unused", "tumor_001", tmp_path / "s.h5", {"phikon": StubEncoder()}, _opts(),
+                              reader_factory=factory, device=torch.device("cpu"), extra_attrs={key: 1})
+    assert not (tmp_path / "s.h5").exists()
+
+
+def test_core_attrs_lists_every_attr_extraction_writes(tmp_path, synthetic, monkeypatch):
+    _, factory = synthetic
+    keys = set()
+    for name, opts in (("a.h5", _opts(with_views=True, keep_jpeg=True)), ("b.h5", _opts())):
+        extract.extract_slide("unused", "tumor_001", tmp_path / name, {"phikon": StubEncoder()}, opts,
+                              reader_factory=factory, device=torch.device("cpu"), extra_attrs={"md5": "m"})
+        keys |= set(store.read_attrs(tmp_path / name))
+
+    def fail(*args, **kwargs):
+        raise extract.StainEstimationError("x")
+
+    monkeypatch.setattr(extract, "macenko_estimate", fail)
+    extract.extract_slide("unused", "tumor_001", tmp_path / "c.h5", {"phikon": StubEncoder()}, _opts(),
+                          reader_factory=factory, device=torch.device("cpu"))
+    keys |= set(store.read_attrs(tmp_path / "c.h5"))
+    assert keys - {"md5"} == extract.CORE_ATTRS

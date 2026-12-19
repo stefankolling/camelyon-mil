@@ -21,9 +21,37 @@ def _json_default(o):
     raise TypeError(f"not JSON-serialisable: {type(o)}")
 
 
+RESERVED_ATTRS = frozenset({"complete", "mpp0", "tile_size0"})   # written by write_slide itself
+
+
+def _check_slide(coords0: np.ndarray, features: dict[str, np.ndarray], attrs: dict,
+                 tiles_jpeg: list[bytes] | None) -> dict[str, np.ndarray]:
+    """The file's invariants; returns the features cast to fp16. Raises ValueError before anything is written."""
+    if coords0.ndim != 2 or coords0.shape[1] != 2:
+        raise ValueError(f"coords0 must be (N, 2), got {coords0.shape}")
+    n = len(coords0)
+    if clash := RESERVED_ATTRS & set(attrs):
+        raise ValueError(f"attrs use reserved keys {sorted(clash)}")
+    if tiles_jpeg is not None and len(tiles_jpeg) != n:
+        raise ValueError(f"{len(tiles_jpeg)} JPEG tiles for {n} coordinates")
+    out = {}
+    for name, arr in features.items():
+        with np.errstate(over="ignore"):
+            a = np.asarray(arr, np.float16)
+        if a.ndim not in (2, 3) or a.shape[-2] != n:       # (N, D), or (views, N, D)
+            raise ValueError(f"feature {name}: shape {a.shape} does not have {n} tiles on its tile axis")
+        if not np.isfinite(a).all():
+            raise ValueError(f"feature {name}: {int((~np.isfinite(a)).sum())} non-finite values after the fp16 cast")
+        out[name] = a
+    return out
+
+
 def write_slide(path: Path, *, coords0: np.ndarray, tile_size0: float, mpp0: float,
                 features: dict[str, np.ndarray], thumbnail: np.ndarray, tissue_mask: np.ndarray, attrs: dict,
                 tiles_jpeg: list[bytes] | None = None) -> None:
+    """Every feature has one row per coordinate (axis -2), as has tiles_jpeg; features are finite in fp16."""
+    coords0 = np.asarray(coords0)
+    features = _check_slide(coords0, features, attrs, tiles_jpeg)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = tmp_path_for(path)
     with h5py.File(tmp, "w") as f:
@@ -31,7 +59,7 @@ def write_slide(path: Path, *, coords0: np.ndarray, tile_size0: float, mpp0: flo
         f.create_dataset("coords_um", data=(np.asarray(coords0, np.float64) * mpp0).astype(np.float32))
         g = f.create_group("features")
         for name, arr in features.items():
-            g.create_dataset(name, data=np.asarray(arr, np.float16), chunks=True, compression="lzf")
+            g.create_dataset(name, data=arr, chunks=True, compression="lzf")
         f.create_dataset("thumbnail", data=thumbnail, compression="lzf")
         f.create_dataset("tissue_mask", data=np.asarray(tissue_mask, bool), compression="lzf")
         if tiles_jpeg is not None:
