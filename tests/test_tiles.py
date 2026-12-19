@@ -111,3 +111,40 @@ def test_region_tiles_match_direct_reads_on_tumor_108(tumor_108):
     batch, idx = ds[len(ds) // 2]
     for k in range(min(5, len(idx))):
         _assert_same_tile(batch[k], tiles.read_tile_direct(r, *g.coords0[idx[k]], g.tile_size0, level), f"tile {k}")
+
+
+class _Recording:
+    """A reader that records every read_region call."""
+
+    def __init__(self, reader):
+        self.reader, self.calls = reader, []
+        self.level_downsamples, self.level_dimensions = reader.level_downsamples, reader.level_dimensions
+
+    def read_region(self, x0, y0, level, w, h):
+        self.calls.append((x0, y0, level, w, h))
+        return self.reader.read_region(x0, y0, level, w, h)
+
+
+def test_level_boxes_are_the_boxes_the_items_read_without_a_reader(setup):
+    reader, g, level, factory = setup
+    rec = _Recording(reader)
+    ds = tiles.RegionTiles(lambda: rec, g, level, reader.level_downsamples[level], region_tiles=3)
+    boxes = ds.level_boxes()
+    assert rec.calls == [] and ds._reader is None                 # no reader opened
+    for i in range(len(ds)):
+        ds[i]
+    f = reader.level_downsamples[level]
+    assert rec.calls == [(int(round(lx * f)), int(round(ly * f)), level, w, h) for lx, ly, w, h in boxes]
+    spawned = tiles.RegionTiles(factory, g, level, f, region_tiles=3)      # as a spawned worker receives it
+    assert pickle.loads(pickle.dumps(spawned)).level_boxes() == boxes
+
+
+def test_a_single_tile_read_lies_inside_its_regions_box(setup):
+    """The Macenko sample reads single tiles with read_tile_direct: inside the region boxes the fetcher fetched."""
+    reader, g, level, _ = setup
+    ds = tiles.RegionTiles(lambda: reader, g, level, reader.level_downsamples[level], region_tiles=3)
+    f = reader.level_downsamples[level]
+    for (lx, ly, w, h), idx in zip(ds.level_boxes(), ds.regions, strict=True):
+        for j in idx:
+            tx, ty, tw, th = tiles._box(*(g.coords0[j] / f), g.tile_size0 / f, g.tile_size0 / f)
+            assert lx <= tx and ly <= ty and tx + tw <= lx + w and ty + th <= ly + h

@@ -99,6 +99,38 @@ class ResolutionError(ValueError):
     pass
 
 
+@dataclass(frozen=True, eq=False)   # compared by identity: it holds arrays
+class SlidePlan:
+    level: int              # the extraction level
+    level_mpp: float
+    thumb: np.ndarray       # the tissue-mask level, RGB
+    mask_mpp: float
+    mask: np.ndarray
+    grid: TileGrid
+
+
+def plan_slide(reader: SlideReader, allow_upsampling: bool = False, slide_id: str = "slide") -> SlidePlan:
+    """Level, tissue mask and tile grid of a slide: everything extraction decides before it reads a tile.
+
+    Raises ResolutionError (pixels not square, or the finest level coarser than TARGET_MPP unless allow_upsampling),
+    tissue.MaskLevelError (no level coarse enough for the mask) and NoTissueError (an empty grid). Shared by
+    extract_slide and the sparse fetcher (sparse.py), so the tiles fetched are the tiles extraction reads."""
+    if abs(reader.mpp0 - reader.mpp0_y) / reader.mpp0 > MAX_PIXEL_ANISOTROPY:
+        raise ResolutionError(f"{slide_id}: pixels are not square ({reader.mpp0:.4f} × {reader.mpp0_y:.4f} µm); "
+                              "the 112 µm grid assumes they are")
+    level = pick_level(reader, TARGET_MPP)
+    lmpp = level_mpp(reader, level)
+    if lmpp > TARGET_MPP * 1.05 and not allow_upsampling:
+        raise ResolutionError(f"{slide_id}: the finest level is {lmpp:.3f} µm/px, coarser than {TARGET_MPP} µm/px; "
+                              "tiles would be upsampled")
+    thumb, mask_mpp = mask_level_image(reader)
+    mask = tissue_mask(thumb)
+    grid = make_grid(reader.level_dimensions[0], reader.mpp0, mask, mask_mpp)
+    if len(grid) == 0:
+        raise NoTissueError(f"{slide_id}: no tissue found")
+    return SlidePlan(level, lmpp, thumb, mask_mpp, mask, grid)
+
+
 def encode_jpeg(tile_chw_uint8: torch.Tensor, quality: int = JPEG_QUALITY) -> bytes:
     buf = io.BytesIO()
     Image.fromarray(tile_chw_uint8.permute(1, 2, 0).numpy()).save(buf, "JPEG", quality=quality)
@@ -128,20 +160,10 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
     timings: dict[str, float] = defaultdict(float)
     t_start = time.perf_counter()
     reader = reader_factory(slide_path)
-    if abs(reader.mpp0 - reader.mpp0_y) / reader.mpp0 > MAX_PIXEL_ANISOTROPY:
-        raise ResolutionError(f"{slide_id}: pixels are not square ({reader.mpp0:.4f} × {reader.mpp0_y:.4f} µm); "
-                              "the 112 µm grid assumes they are")
-    level = pick_level(reader, TARGET_MPP)
-    lmpp = level_mpp(reader, level)
-    if lmpp > TARGET_MPP * 1.05 and not opts.allow_upsampling:
-        raise ResolutionError(f"{slide_id}: the finest level is {lmpp:.3f} µm/px, coarser than {TARGET_MPP} µm/px; "
-                              "tiles would be upsampled")
-    thumb, mask_mpp = mask_level_image(reader)
-    mask = tissue_mask(thumb)
-    grid = make_grid(reader.level_dimensions[0], reader.mpp0, mask, mask_mpp)
+    plan = plan_slide(reader, opts.allow_upsampling, slide_id)
+    level, lmpp, thumb, mask_mpp, mask, grid = (plan.level, plan.level_mpp, plan.thumb, plan.mask_mpp, plan.mask,
+                                                plan.grid)
     n = len(grid)
-    if n == 0:
-        raise NoTissueError(f"{slide_id}: no tissue found")
     attrs: dict = {
         "slide_id": slide_id, "level": level, "level_mpp": lmpp,          # mpp0: set by write_slide
         "mask_mpp": mask_mpp, "tile_um": TILE_UM, "tile_px": TILE_PX, "n_tiles": n,

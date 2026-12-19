@@ -259,3 +259,20 @@ def test_extract_at_a_real_scanner_resolution(tmp_path):
         ref = tiles.read_tile_direct(reader, *coords[j], t0, 1)
         want = StubEncoder()(torch.from_numpy(ref.transpose(2, 0, 1).copy())[None])[0].numpy()
         assert np.allclose(raw[j], want, atol=2e-2), f"tile {j} is out of order"
+
+
+def test_plan_slide_is_what_extraction_decides(tmp_path, synthetic):
+    _, factory = synthetic
+    out = tmp_path / "s.h5"
+    extract.extract_slide("unused", "tumor_001", out, {"phikon": StubEncoder()}, _opts(), reader_factory=factory,
+                          device=torch.device("cpu"))
+    plan = extract.plan_slide(factory(None), allow_upsampling=True)
+    attrs = store.read_attrs(out)
+    assert (plan.level, plan.level_mpp, plan.mask_mpp) == (attrs["level"], attrs["level_mpp"], attrs["mask_mpp"])
+    assert np.array_equal(store.read_coords(out)[0], plan.grid.coords0)
+    thumb, mask = store.read_mask_and_thumbnail(out)
+    assert np.array_equal(thumb, plan.thumb) and np.array_equal(mask, plan.mask)
+    with pytest.raises(extract.ResolutionError):
+        extract.plan_slide(factory(None))                         # 4 µm/px without upsampling
+    with pytest.raises(extract.NoTissueError):
+        extract.plan_slide(slide.ArrayReader(np.full((256, 256, 3), 255, np.uint8), mpp0=0.25))
