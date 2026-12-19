@@ -72,3 +72,33 @@ def test_grid_on_tumor_108_is_plausible(tumor_108):
     g = grid.make_grid(r.level_dimensions[0], r.mpp0, tissue.tissue_mask(thumb), mask_mpp)
     # benchmark: 12,961 tiles of 101 µm, so about 10,600 tiles of 112 µm
     assert 8_000 < len(g) < 14_000
+
+
+class _BigLevels:
+    """A slide whose coarsest level is still huge. read_region records its calls."""
+    def __init__(self, w, h):
+        self.mpp0 = 16.0
+        self.mpp0_y = 16.0
+        self.level_downsamples = (1.0,)
+        self.level_dimensions = ((w, h),)
+        self.reads = 0
+
+    def read_region(self, x0, y0, level, w, h):
+        self.reads += 1
+        return np.zeros((1, 1, 3), np.uint8)
+
+
+def test_mask_level_image_refuses_a_level_over_200_megapixels():
+    big = _BigLevels(20_001, 10_000)
+    with pytest.raises(ValueError, match="over 200 M px"):
+        tissue.mask_level_image(big)
+    assert big.reads == 0
+    ok = _BigLevels(20_000, 10_000)
+    tissue.mask_level_image(ok)
+    assert ok.reads == 1
+
+
+def test_tile_grids_compare_by_identity():
+    g = grid.TileGrid(np.zeros((3, 2), np.int64), 4.0)
+    assert g == g and g != grid.TileGrid(g.coords0.copy(), 4.0)   # no "truth value of an array" error
+    assert hash(g) == hash(g)

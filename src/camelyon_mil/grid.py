@@ -8,7 +8,7 @@ import numpy as np
 from .config import MIN_TISSUE_FRACTION, TILE_UM
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)   # compared by identity: == on the array field would be ambiguous
 class TileGrid:
     coords0: np.ndarray   # (N, 2) int64: top-left (x, y) in level-0 pixels
     tile_size0: float     # tile edge in level-0 pixels (= TILE_UM / mpp0)
