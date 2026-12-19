@@ -298,7 +298,7 @@ git commit -m "feat: project scaffold, constants and paths" -m "Co-Authored-By: 
   - `write_listing(path, rows) -> int`
   - `local_name(key) -> str` (replaces `/` with `_`)
   - `download_small(key, dest, urlopen=...) -> Path`
-  - `fetch_metadata(meta_dir, urlopen=...) -> Path`, which writes `meta_dir/bucket.csv` and `meta_dir/raw/<local_name(key)>`
+  - `fetch_metadata(meta_dir, urlopen=...) -> Path`, which writes `meta_dir/bucket.csv` and `meta_dir/raw/<local_name(key)>` (superseded by the seal: `fetch_metadata(paths)` writes the reference file, the full checksum files and the full listing to `data/sealed/` only; see Task 3)
 
 - [ ] **Step 1: Write the failing tests `tests/test_bucket.py`**
 
@@ -481,7 +481,7 @@ git commit -m "feat(bucket): list the CAMELYON bucket and fetch metadata files" 
 - Create: `src/camelyon_mil/manifest.py`, `tests/test_manifest.py`
 
 **Interfaces:**
-- Consumes: `config.Paths`; the raw files written by `bucket.fetch_metadata`, as `raw/CAMELYON16_evaluation_reference.csv`, `raw/CAMELYON17_stages.csv`, `raw/CAMELYON16_checksums.md5` and `raw/CAMELYON17_checksums.md5`.
+- Consumes: `config.Paths`; the raw files written by `bucket.fetch_metadata`: `meta/raw/CAMELYON17_stages.csv`, `meta/raw/CAMELYON16_checksums.md5` and `meta/raw/CAMELYON17_checksums.md5` (the image lines only), and the CAMELYON16 reference file `sealed/raw/CAMELYON16_evaluation_reference.csv`. Since the seal (final fix wave, 2026-12-19) the reference file, the full checksum files and the full bucket listing (`sealed/bucket_full.csv`) live only in `data/sealed/`; `meta/` keeps the image keys only.
 - Produces:
   - `SlideRecord` (frozen dataclass) with the fields `slide_id: str, dataset: str ("c16"|"c17"), subset: str ("train"|"test"|"labelled"), center: int, patient_id: str, key: str, size: int, md5: str, label: str`. `label` is set only for CAMELYON16 training slides (`negative|micro|macro`) and is `""` otherwise.
   - `parse_checksums(text) -> dict[str, str]`
@@ -3220,3 +3220,15 @@ mkdir -p data/logs && nohup caffeinate -i uv run cm extract --set c16 > data/log
 ```
 
 The run resumes after any interruption: run the same command again, and complete slides are skipped. Check `data/logs/failures-c16.csv` when it ends. CAMELYON17 (`cm extract --set c17`) starts later, during Plan 3 (spec §9, evening 3), and needs its own go from the owner.
+
+---
+
+## Addendum: Task 15 — sparse range fetch (owner decision 2026-12-19)
+
+After the failed pilot (the network in the neighbour's flat gives 2–6 MB/s with drops), the owner adopted spec decision 8's named fallback. `cm extract` now fetches only the bytes extraction reads, by default (`--fetch range`); `--fetch whole` keeps the MD5-checked whole downloads.
+- `sparse.fetch_sparse` fetches the TIFF metadata, the tissue-mask level and every coarser level whole, and the extraction-level tiles that the region reads touch. It writes them at their original offsets into a sparse local file of the full size, so OpenSlide decodes the same tiles as from the whole file.
+- The planning is shared with extraction: `extract.plan_slide`, `tissue.mask_level` and `RegionTiles.level_boxes`.
+- Integrity: TLS, 206 with a checked `Content-Range` and exact length per range, `If-Match` on the ETag, and every used tile JPEG-decoded. The published MD5 is no longer checked, so each feature file records `fetch`, `md5_verified`, `bytes_fetched`, `fetch_fraction` and `etag`.
+- tumor_108: 14.2 % of the file (305 MB in 267 requests). All 333 regions are bit-identical to the whole file, and the mask and Macenko estimate are identical.
+- A layout the fetch does not handle (tifffile or OpenSlide cannot read it, another vendor, an unmappable level) falls back to the whole file, MD5-checked.
+- Details, the integrity argument and the measurements: `docs/notes/range-reads.md`.
