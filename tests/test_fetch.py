@@ -78,6 +78,10 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
             pass                                   # the client stopped reading
 
 
+class _Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 64       # the default backlog of 5 resets some of 8 simultaneous connects
+
+
 @pytest.fixture
 def server():
     payload = os.urandom(3_000_017)
@@ -85,7 +89,7 @@ def server():
                          fail_heads=0, fail_gets=0, truncate_gets=0, ignore_range=False,
                          not_found=lambda a, b: False, slow_s=0.0, write_chunk=1 << 16)
     handler = type("H", (RangeHandler,), {"payload": payload, "st": st})
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    srv = _Server(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     yield SimpleNamespace(url=f"http://127.0.0.1:{srv.server_port}/slide.tif", payload=payload, st=st,
                           md5=hashlib.md5(payload).hexdigest())
