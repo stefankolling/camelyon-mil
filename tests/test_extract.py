@@ -5,7 +5,8 @@ import pytest
 import torch
 from helpers import synthetic_he
 
-from camelyon_mil import extract, slide, store, tiles
+import camelyon_mil
+from camelyon_mil import config, extract, slide, stain, store, tiles
 
 
 class StubEncoder:
@@ -41,6 +42,7 @@ def test_extract_writes_every_variant_with_correct_tile_order(tmp_path, syntheti
     assert store.is_complete(out)
     n = stats["n_tiles"]
     assert n > 20 and stats["macenko_error"] == ""
+    assert n % 16 != 0                               # the padded last batch is exercised
     assert {"phikon_raw", "macenko", "hed", "jpeg", "read_wait"} <= set(stats["timings"])
     assert set(store.feature_names(out)) == {"phikon_raw", "phikon_macenko", "phikon_hed"}
     assert store.read_features(out, "phikon_hed").shape == (4, n, 6)
@@ -59,6 +61,16 @@ def test_extract_writes_every_variant_with_correct_tile_order(tmp_path, syntheti
     assert attrs["n_tiles"] == n and len(attrs["hed_views"]) == 4 and "macenko" in attrs
     assert attrs["md5"] == "abc" and attrs["macenko_failed"] is False
     assert np.allclose(store.read_coords_um(out), coords * 4.0)
+    params = stain.MacenkoParams(he=np.asarray(attrs["macenko"]["he"]), max_c=np.asarray(attrs["macenko"]["max_c"]))
+    views = [stain.HedPerturbation(tuple(v["alpha"]), tuple(v["beta"])) for v in attrs["hed_views"]]
+    mac_rows = store.read_features(out, "phikon_macenko")
+    for j in [0, n // 2, n - 1]:                     # the variants follow the same tile order as the raw features
+        x = torch.from_numpy(tiles.read_tile_direct(reader, *coords[j], t0, level).transpose(2, 0, 1).copy())[None]
+        assert np.allclose(mac_rows[j], StubEncoder()(stain.macenko_apply(x, params))[0].numpy(), atol=2e-2)
+        for v, p in enumerate(views):
+            assert np.allclose(hed[v, j], StubEncoder()(p.apply(x))[0].numpy(), atol=2e-2), f"view {v}, tile {j}"
+    assert attrs["mpp0"] == 4.0 and attrs["level_mpp"] == 4.0 and isinstance(attrs["metadata"], dict)
+    assert attrs["phikon_revision"] == config.PHIKON_REVISION and attrs["code_version"] == camelyon_mil.__version__
 
 
 def test_a_failed_macenko_estimate_falls_back_to_raw(tmp_path, synthetic, monkeypatch):
@@ -74,6 +86,35 @@ def test_a_failed_macenko_estimate_falls_back_to_raw(tmp_path, synthetic, monkey
     assert stats["macenko_error"] == "only 12 stained pixels"
     assert np.array_equal(store.read_features(out, "phikon_macenko"), store.read_features(out, "phikon_raw"))
     assert store.read_attrs(out)["macenko_failed"] is True
+
+
+def test_views_and_the_macenko_sample_are_seeded_by_the_slide_id(tmp_path, synthetic):
+    _, factory = synthetic
+
+    def run(slide_id, name):
+        out = tmp_path / name
+        extract.extract_slide("unused", slide_id, out, {"phikon": StubEncoder()}, _opts(with_views=True),
+                              reader_factory=factory, device=torch.device("cpu"))
+        return store.read_features(out, "phikon_hed"), store.read_attrs(out)
+
+    h1, a1 = run("tumor_001", "a.h5")
+    h2, a2 = run("tumor_001", "b.h5")
+    _, a3 = run("tumor_002", "c.h5")
+    assert np.array_equal(h1, h2) and a1["hed_views"] == a2["hed_views"] and a1["macenko"] == a2["macenko"]
+    assert a1["hed_views"] != a3["hed_views"]
+
+
+def test_spawned_workers_give_the_same_features(tmp_path, synthetic):
+    _, factory = synthetic
+    outs = []
+    for workers in (0, 2):
+        out = tmp_path / f"w{workers}.h5"
+        opts = extract.ExtractOptions(num_workers=workers, batch_size=16, region_tiles=4, allow_upsampling=True)
+        extract.extract_slide("unused", "tumor_001", out, {"phikon": StubEncoder()}, opts,
+                              reader_factory=factory, device=torch.device("cpu"))
+        outs.append(out)
+    for name in ("phikon_raw", "phikon_macenko"):
+        assert np.array_equal(store.read_features(outs[0], name), store.read_features(outs[1], name))
 
 
 def test_extract_without_views_or_jpeg(tmp_path, synthetic):
