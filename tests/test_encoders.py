@@ -14,6 +14,38 @@ def test_imagenet_normalise_matches_the_formula():
     assert torch.allclose(y[0, :, 0, 0], want)
 
 
+def test_imagenet_normalise_computes_in_fp32_and_casts_once():
+    x = torch.randint(0, 256, (2, 3, 8, 8), dtype=torch.uint8)
+    y16 = encoders.imagenet_normalise(x, torch.float16)
+    assert y16.dtype == torch.float16
+    assert torch.equal(y16, encoders.imagenet_normalise(x, torch.float32).half())
+    with pytest.raises(ValueError, match="uint8"):
+        encoders.imagenet_normalise(x.float(), torch.float32)
+
+
+@pytest.mark.parametrize("x", [
+    torch.zeros((2, 3, 224, 224)),                          # float, not uint8
+    torch.zeros((2, 3, 112, 112), dtype=torch.uint8),       # wrong tile size
+    torch.zeros((3, 224, 224), dtype=torch.uint8),          # no batch axis
+    torch.zeros((2, 224, 224, 3), dtype=torch.uint8),       # channels last
+])
+@pytest.mark.parametrize("cls", [encoders.PhikonV2, encoders.ResNet50Trunc])
+def test_the_encoders_refuse_anything_but_uint8_tiles_of_224(cls, x):
+    enc = cls.__new__(cls)                                  # no weights: the check comes first
+    enc.device, enc.dtype = torch.device("cpu"), torch.float32
+    with pytest.raises(ValueError, match="uint8 tiles of shape"):
+        enc(x)
+
+
+def test_check_input_accepts_a_batch_of_tiles():
+    encoders.check_input(torch.zeros((5, 3, 224, 224), dtype=torch.uint8))
+
+
+def test_the_default_dtype_is_fp16_on_mps_and_fp32_on_cpu():
+    assert encoders.default_dtype(torch.device("mps")) == torch.float16
+    assert encoders.default_dtype(torch.device("cpu")) == torch.float32
+
+
 @pytest.fixture(scope="module")
 def real_tiles():
     from conftest import TUMOR_108
@@ -67,3 +99,9 @@ def test_resnet50_trunc_shapes_and_fp16_agreement(real_tiles):
     assert f16.shape == (len(real_tiles), 1024)
     assert _cos_rows(f16, f32).min() > 0.999
     assert np.isfinite(f16.numpy()).all()
+
+
+@pytest.mark.model
+def test_resnet50_trunc_defaults_to_fp32_on_cpu():
+    enc = encoders.ResNet50Trunc(device=torch.device("cpu"))
+    assert enc.dtype == torch.float32 and next(enc.net.parameters()).dtype == torch.float32
