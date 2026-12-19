@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from PIL import Image
 
 from camelyon_mil import slide
 
@@ -20,6 +21,10 @@ class FakeLevels:
 ])
 def test_pick_level(mpp0, target, want):
     assert slide.pick_level(FakeLevels(mpp0), target) == want
+
+
+def test_pick_level_falls_back_to_level0_when_every_level_is_too_coarse():
+    assert slide.pick_level(FakeLevels(1.0), 0.5) == 0
 
 
 def test_array_reader_builds_a_two_times_pyramid():
@@ -45,3 +50,30 @@ def test_openslide_reader_on_tumor_108(tumor_108):
     assert r.metadata()["manufacturer"] == "Hamamatsu"
     region = r.read_region(60_000, 50_000, 1, 300, 200)
     assert region.shape == (200, 300, 3) and region.dtype == np.uint8
+
+
+@pytest.mark.data
+def test_openslide_origin_is_in_level0_pixels(tumor_108):
+    """A level-1 read and a level-0 read at the same origin must show the same tissue."""
+    r = slide.open_slide(tumor_108)
+    lvl = 6
+    thumb = r.read_region(0, 0, lvl, *r.level_dimensions[lvl])
+    sat = thumb.max(axis=2).astype(int) - thumb.min(axis=2)
+    ty, tx = np.unravel_index(np.argmax(sat), sat.shape)          # the most stained spot: never blank
+    x0, y0 = int(tx * r.level_downsamples[lvl]), int(ty * r.level_downsamples[lvl])
+    ds = r.level_downsamples[1]
+    coarse = r.read_region(x0, y0, 1, 64, 64)
+    fine = r.read_region(x0, y0, 0, int(64 * ds), int(64 * ds))
+    down = np.asarray(Image.fromarray(fine).resize((64, 64), Image.BOX))
+    assert coarse.std() > 20
+    assert np.abs(down.astype(int) - coarse.astype(int)).mean() < 10
+
+
+@pytest.mark.data
+def test_openslide_pads_outside_the_slide_with_white(tumor_108):
+    r = slide.open_slide(tumor_108)
+    w0, h0 = r.level_dimensions[0]
+    ds = r.level_downsamples[1]
+    out = r.read_region(int(w0 - 50 * ds), int(h0 - 50 * ds), 1, 100, 100)
+    assert out.shape == (100, 100, 3)
+    assert (out[:, 52:] == 255).all() and (out[52:, :] == 255).all()
