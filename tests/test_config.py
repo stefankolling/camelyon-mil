@@ -25,3 +25,10 @@ def test_find_root_walks_up_to_pyproject(tmp_path, monkeypatch):
 def test_find_root_prefers_env(tmp_path, monkeypatch):
     monkeypatch.setenv("CM_ROOT", str(tmp_path))
     assert config.find_root(Path("/")) == tmp_path
+
+
+def test_find_root_resolves_cm_root(tmp_path, monkeypatch):
+    (tmp_path / "sub").mkdir()
+    monkeypatch.chdir(tmp_path / "sub")
+    monkeypatch.setenv("CM_ROOT", "../sub/..")
+    assert config.find_root() == tmp_path.resolve()

@@ -30,6 +30,9 @@ class SlideJob:
 
 def plan_jobs(records: list[SlideRecord], paths: Paths, dataset: str,
               only: set[str] | None = None) -> list[SlideJob]:
+    """One job per slide of `dataset`, sorted by ID; `only` restricts them and must name known slides."""
+    if only and (unknown := sorted(set(only) - {r.slide_id for r in records if r.dataset == dataset})):
+        raise ValueError(f"unknown {dataset} slide IDs: {', '.join(unknown)}")
     jobs = []
     for r in sorted(records, key=lambda r: r.slide_id):
         if r.dataset != dataset or (only and r.slide_id not in only):
@@ -71,6 +74,30 @@ def _record_failure(path: Path, slide_id: str, stage: str, err: BaseException) -
         w.writerow([slide_id, stage, repr(err)[:500], datetime.now(UTC).isoformat(timespec="seconds")])
 
 
+def _prune_failures(path: Path, jobs: list[SlideJob]) -> None:
+    """Rewrite the failures CSV: the latest row per slide, without the slides whose features are now complete.
+    Rows of slides outside `jobs` (e.g. a run with --only) are kept: their state is not checked here."""
+    if not path.exists():
+        return
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    latest: dict[str, dict[str, str]] = {}
+    for r in rows:                                  # in file order, so the last row per slide is its latest
+        latest.pop(r["slide_id"], None)
+        latest[r["slide_id"]] = r
+    out_paths = {j.slide_id: j.out_path for j in jobs}
+    keep = [r for sid, r in latest.items() if not (sid in out_paths and is_complete(out_paths[sid]))]
+    if not keep:
+        path.unlink()
+        return
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["slide_id", "stage", "error", "time"])
+        w.writeheader()
+        w.writerows(keep)
+    tmp.replace(path)
+
+
 def extract_job(job: SlideJob, encoders: dict, workers: int, extract_fn: Callable[..., dict] = extract_slide) -> dict:
     """Extract one downloaded slide. The manifest MD5 goes into the HDF5 attrs."""
     return extract_fn(job.local_path, job.slide_id, job.out_path, encoders,
@@ -88,6 +115,7 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
     outage budget (no failure row: the slide is not at fault), or after max_consecutive_failures download
     failures of any other kind in a row (a full disk or a broken bucket would otherwise fail every slide)."""
     summary = RunSummary()
+    _prune_failures(failures_csv, jobs)
     pending = []
     for j in jobs:
         if is_complete(j.out_path):
@@ -127,9 +155,9 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
                     if consecutive >= max_consecutive_failures:
                         stop = (f"{consecutive} downloads failed in a row: stopping the run. Check the disk space "
                                 f"and {failures_csv.name}; the same command resumes the run.")
-            finally:
-                if job.slide_id not in keep_ids:
-                    job.local_path.unlink(missing_ok=True)
+            # Reached only after a success or an Exception: on Ctrl-C the downloaded slide stays for the rerun.
+            if job.slide_id not in keep_ids:
+                job.local_path.unlink(missing_ok=True)
             if stop:
                 break
     if stop:

@@ -156,3 +156,55 @@ def test_three_download_failures_in_a_row_stop_the_run_and_a_download_resets_the
         ("tumor_000", "download"), ("tumor_001", "download"), ("tumor_002", "extract"),
         ("tumor_003", "download"), ("tumor_004", "download"), ("tumor_005", "download")]
     assert closed == [True] and logs[-1] == "done 0, skipped 0, failed 6"
+
+
+def test_plan_jobs_lists_unknown_only_ids(tmp_path):
+    recs = [_rec("tumor_001"), _rec("patient_000_node_0", "c17", "labelled")]
+    with pytest.raises(ValueError, match="unknown c16 slide IDs: patient_000_node_0, tumor_999"):
+        runner.plan_jobs(recs, project_paths(tmp_path), "c16", {"tumor_001", "tumor_999", "patient_000_node_0"})
+
+
+def test_the_failures_csv_keeps_the_latest_row_of_each_slide_still_incomplete(tmp_path):
+    paths = project_paths(tmp_path)
+    jobs = runner.plan_jobs([_rec(f"tumor_{i:03d}") for i in range(3)], paths, "c16")
+    for j in jobs:
+        _complete(j.out_path)
+    jobs[0].out_path.unlink()                                    # tumor_000 is still incomplete
+    csv_path = paths.logs / "failures.csv"
+    csv_path.parent.mkdir(parents=True)
+    csv_path.write_text("slide_id,stage,error,time\n"
+                        "tumor_000,download,old,t1\ntumor_001,extract,fixed since,t2\n"
+                        "normal_005,download,not in this run,t3\ntumor_000,extract,new,t4\n")
+    runner.run_jobs(jobs, lambda j: {"n_tiles": 1, "tiles_per_s": 1.0}, csv_path, log=lambda m: None,
+                    prefetch_fn=lambda items: ((i, RuntimeError("offline")) for i in items))
+    with open(csv_path) as f:
+        rows = [(r["slide_id"], r["error"]) for r in csv.DictReader(f)]
+    assert rows[:2] == [("normal_005", "not in this run"), ("tumor_000", "new")]   # pruned at the start
+    assert rows[2][0] == "tumor_000" and "offline" in rows[2][1]                 # this run's failure
+
+
+def test_the_failures_csv_is_removed_when_nothing_is_left(tmp_path):
+    paths = project_paths(tmp_path)
+    (job,) = runner.plan_jobs([_rec("tumor_001")], paths, "c16")
+    _complete(job.out_path)
+    csv_path = paths.logs / "failures.csv"
+    csv_path.parent.mkdir(parents=True)
+    csv_path.write_text("slide_id,stage,error,time\ntumor_001,extract,fixed since,t\n")
+    runner.run_jobs([job], lambda j: {}, csv_path, log=lambda m: None, prefetch_fn=lambda items: (i for i in items))
+    assert not csv_path.exists()
+
+
+def test_ctrl_c_keeps_the_downloaded_slide_and_an_exception_deletes_it(tmp_path):
+    paths = project_paths(tmp_path)
+    jobs = runner.plan_jobs([_rec("tumor_001"), _rec("tumor_002")], paths, "c16")
+    closed = []
+
+    def extract(job):
+        raise ValueError("bad slide") if job.slide_id == "tumor_001" else KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_jobs(jobs, extract, paths.logs / "f.csv", log=lambda m: None,
+                        prefetch_fn=_scripted_prefetch({}, closed))
+    assert not jobs[0].local_path.exists()                        # failed with an Exception: deleted
+    assert jobs[1].local_path.read_bytes() == b"slide"            # interrupted: kept for the rerun
+    assert closed == [True]

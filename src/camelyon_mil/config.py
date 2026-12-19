@@ -26,6 +26,8 @@ NET_BACKOFF_BASE_S = 2                    # waits 2, 4, 8, ... s between attempt
 NET_BACKOFF_CAP_S = 60
 MAX_CONSECUTIVE_DOWNLOAD_FAILURES = 3     # other download errors in a row (disk, bucket): stop the run
 
+TUMOR_108_MD5 = "115fc4481e0519fff513f34d975d4397"   # the benchmark slide, kept on disk for `cm smoke`
+
 PHIKON_REPO = "owkin/phikon-v2"
 PHIKON_REVISION = "2ae989a9c40cffaa27f0a6cb29cc94d1d6f9a5fd"
 
@@ -70,7 +72,7 @@ class Paths:
 def find_root(start: Path | None = None) -> Path:
     env = os.environ.get("CM_ROOT")
     if env:
-        return Path(env)
+        return Path(env).expanduser().resolve()
     here = (start or Path.cwd()).resolve()
     for p in [here, *here.parents]:
         if (p / "pyproject.toml").exists():

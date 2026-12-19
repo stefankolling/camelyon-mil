@@ -10,7 +10,7 @@ import statistics
 import urllib.error
 from datetime import UTC, datetime
 
-from .config import NUM_WORKERS, project_paths
+from .config import NUM_WORKERS, TUMOR_108_MD5, project_paths
 
 KEEP = frozenset({"tumor_108"})   # the benchmark slide stays on disk
 
@@ -21,8 +21,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("metadata", help="list the bucket, download the label files, build and check the manifest")
     ex = sub.add_parser("extract", help="download slides and extract features")
     ex.add_argument("--set", choices=["c16", "c17"], required=True)
-    ex.add_argument("--pilot", action="store_true", help="20 CAMELYON16 slides: 8 normal, 8 tumour, 4 test")
-    ex.add_argument("--only", nargs="+", default=None)
+    pick = ex.add_mutually_exclusive_group()
+    pick.add_argument("--pilot", action="store_true", help="20 CAMELYON16 slides: 8 normal, 8 tumour, 4 test")
+    pick.add_argument("--only", nargs="+", default=None)
     ex.add_argument("--workers", type=int, default=NUM_WORKERS)
     sub.add_parser("smoke", help="extract data/slides/tumor_108.tif without downloading")
     qt = sub.add_parser("qc-tissue", help="Dice against the official CAMELYON16 masks, plus a contact sheet")
@@ -78,7 +79,10 @@ def _encoders():
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd == "extract" and args.pilot and args.set != "c16":
+        parser.error("--pilot picks CAMELYON16 slides: use it with --set c16")
     paths = project_paths()
 
     if args.cmd == "metadata":
@@ -94,7 +98,10 @@ def main(argv: list[str] | None = None) -> int:
         from .runner import RunStopped, extract_job, pilot_ids, plan_jobs, run_jobs
         records = read_records(paths.manifest)
         only = pilot_ids(records) if args.pilot else (set(args.only) if args.only else None)
-        jobs = plan_jobs(records, paths, args.set, only)
+        try:
+            jobs = plan_jobs(records, paths, args.set, only)
+        except ValueError as e:                   # unknown --only IDs
+            parser.error(str(e))
         encoders = _encoders()
         run_one = functools.partial(extract_job, encoders=encoders, workers=args.workers)
         log = _logger(paths.logs / f"extract-{args.set}.log")
@@ -111,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
         out.unlink(missing_ok=True)
         stats = extract_slide(paths.slides / "tumor_108.tif", "tumor_108", out, _encoders(),
                               ExtractOptions(with_views=True, keep_jpeg=True),
-                              extra_attrs={"md5": "115fc4481e0519fff513f34d975d4397"})
+                              extra_attrs={"md5": TUMOR_108_MD5})
         print(json.dumps(stats, indent=1))
         return 0
 
@@ -121,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
         from .store import is_complete
         h5s = sorted(p for p in (paths.features / "c16").glob("*.h5") if is_complete(p))
         if args.only:
+            if missing := sorted(set(args.only) - {p.stem for p in h5s}):
+                parser.error(f"no complete CAMELYON16 feature file for: {', '.join(missing)}")
             h5s = [p for p in h5s if p.stem in set(args.only)]
         rows = []
         for p in h5s:
