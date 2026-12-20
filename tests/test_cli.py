@@ -1,3 +1,4 @@
+import csv
 import functools
 import logging
 import socket
@@ -162,3 +163,61 @@ def test_runs_fetch_through_fetch_slide_by_default():
     assert isinstance(runner.PREFETCH, functools.partial) and runner.PREFETCH.func is fetch.Prefetcher
     assert runner.PREFETCH.keywords == {"download_fn": sparse.fetch_slide}
     assert runner.run_jobs.__defaults__[1] is runner.PREFETCH
+
+
+def _feature_file(path, mask, coords=((0, 0),), mask_method=config.MASK_METHOD):
+    store.write_slide(path, coords0=np.asarray(coords, np.int64).reshape(-1, 2), tile_size0=224.0, mpp0=0.5,
+                      features={"phikon_raw": np.zeros((len(coords), 4))},
+                      thumbnail=np.full(mask.shape + (3,), 200, np.uint8), tissue_mask=mask,
+                      attrs={"mask_mpp": 16.0, "mask_method": mask_method})
+
+
+def _annotation(x0, y0, x1, y1):
+    """An ASAP file with one tumour rectangle, given in level-0 pixels."""
+    pts = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+    coords = "".join(f'<Coordinate Order="{k}" X="{x}" Y="{y}" />' for k, (x, y) in enumerate(pts))
+    return (f'<?xml version="1.0"?><ASAP_Annotations><Annotations><Annotation Name="A" Type="Polygon" '
+            f'PartOfGroup="Tumor"><Coordinates>{coords}</Coordinates></Annotation></Annotations>'
+            '<AnnotationGroups /></ASAP_Annotations>').encode()
+
+
+def test_qc_tumour_reads_only_train_tumour_annotations_and_reports_the_missed_lesions(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    paths = config.project_paths(tmp_path)
+    c16 = paths.features / "c16"
+    mask = np.ones((40, 60), bool)
+    for sid in ("normal_001", "test_001", "tumor_001", "tumor_002", "tumor_003"):
+        _feature_file(c16 / f"{sid}.h5", mask, mask_method=None if sid == "tumor_002" else config.MASK_METHOD)
+    (c16 / "tumor_004.h5.tmp").write_bytes(b"incomplete")
+    requested = []
+
+    def fake_download(key, dest):
+        requested.append(key)
+        if key.endswith("tumor_003.xml"):
+            raise urllib.error.HTTPError(key, 404, "Not Found", None, None)
+        payload = _annotation(10, 10, 200, 200) if "tumor_001" in key else _annotation(1000, 600, 1400, 1000)
+        return bucket._write_atomic(dest, payload)
+
+    monkeypatch.setattr(bucket, "download_small", fake_download)
+    assert cli.main(["qc-tumour"]) == 0
+    assert requested == [f"CAMELYON16/annotations/tumor_00{i}.xml" for i in (1, 2, 3)]   # never test_ or normal_
+    assert sorted(p.name for p in (paths.qc / "annotations").iterdir()) == ["tumor_001.xml", "tumor_002.xml"]
+    out = capsys.readouterr().out
+    assert "tumor_003: no annotation file (HTTP 404), skipped" in out
+    assert "2 slides, 2 lesions: 1 missed (tumor_002: 1); min 0.0 % of the tumour area in tiles (tumor_002)" in out
+    with open(paths.qc / "tumour_coverage.csv") as f:
+        rows = list(csv.DictReader(f))
+    assert [(r["slide_id"], r["mask_method"], r["lesions"], r["lesions_missed"]) for r in rows] == [
+        ("tumor_001", "clam_sat8_med7", "1", "0"), ("tumor_002", "none", "1", "1")]
+    assert float(rows[0]["pct_in_tiles"]) == 100.0 and float(rows[1]["pct_in_mask"]) == 100.0
+    requested.clear()
+    assert cli.main(["qc-tumour"]) == 0                       # the annotations on disk are reused
+    assert requested == ["CAMELYON16/annotations/tumor_003.xml"]
+
+
+def test_qc_tumour_without_train_tumour_slides_says_so(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    _feature_file(config.project_paths(tmp_path).features / "c16" / "test_001.h5", np.ones((4, 4), bool))
+    monkeypatch.setattr(bucket, "download_small", lambda key, dest: pytest.fail(f"requested {key}"))
+    assert cli.main(["qc-tumour"]) == 1
+    assert "no complete CAMELYON16 train tumour slides" in capsys.readouterr().out

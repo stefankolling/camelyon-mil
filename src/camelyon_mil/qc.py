@@ -1,7 +1,11 @@
-"""Quality checks: tissue masks against the official CAMELYON16 masks, contact sheets, stain galleries."""
+"""Quality checks: tissue masks against the official CAMELYON16 masks, the annotated tumour of the CAMELYON16 train
+slides against the tissue mask and the kept tiles, contact sheets, stain galleries."""
 from __future__ import annotations
 
 import math
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +19,7 @@ from .extract import ExtractOptions, NoTissueError, estimate_slide_macenko
 from .grid import make_grid
 from .slide import SlideReader, open_slide, pick_level
 from .stain import HedPerturbation, StainEstimationError, macenko_apply, view_seed
-from .store import read_mask_and_thumbnail
+from .store import read_attrs, read_coords, read_mask_and_thumbnail
 from .tiles import read_tile_direct
 from .tissue import mask_level_image, tissue_mask
 
@@ -46,6 +50,149 @@ def tissue_dice(h5_path: Path, official_mask_path: Path) -> float:
     _, mask = read_mask_and_thumbnail(h5_path)
     return dice(mask, load_official_mask(official_mask_path, mask.shape))
 
+
+
+# ---------------------------------------------------------------- tumour coverage (CAMELYON16 train annotations)
+
+TUMOUR_GROUPS = frozenset({"Tumor", "_0", "_1"})         # CAMELYON16's ASAP annotation groups
+EXCLUSION_GROUPS = frozenset({"Exclusion", "_2"})        # normal tissue inside an annotated tumour: subtracted
+RASTER_FACTOR = 4                                        # the annotations are rasterised at mask resolution × 4
+_TRAIN_TUMOUR_ID = re.compile(r"tumor_\d{3}")
+
+
+class AnnotationRefused(ValueError):
+    """An annotation of a slide other than a CAMELYON16 train tumour slide was asked for. This module reads no
+    hidden label: tests/test_manifest.py allows only config, bucket and manifest to name their directory."""
+
+
+def is_train_tumour(slide_id: str) -> bool:
+    return _TRAIN_TUMOUR_ID.fullmatch(slide_id) is not None
+
+
+def _require_train_tumour(slide_id: str) -> str:
+    """The sealing rule: only the train tumour slides' annotations (tumor_NNN) are ever requested, read or stored.
+    The test_* annotations would reveal which CAMELYON16 test slides hold tumour, i.e. the test labels, which stay
+    hidden until the evaluation."""
+    if not is_train_tumour(slide_id):
+        raise AnnotationRefused(f"{slide_id!r}: only the annotations of CAMELYON16 train tumour slides (tumor_NNN) "
+                                "are used; the test annotations would reveal the hidden test labels")
+    return slide_id
+
+
+def annotation_key(slide_id: str) -> str:
+    """The bucket key of a train tumour slide's annotation; refuses any other slide (AnnotationRefused)."""
+    return f"CAMELYON16/annotations/{_require_train_tumour(slide_id)}.xml"
+
+
+@dataclass(frozen=True)
+class Annotation:
+    tumour: list[np.ndarray]      # one (K, 2) array of level-0 (x, y) pixels per annotated lesion
+    exclusion: list[np.ndarray]   # the same, for the areas subtracted from the tumour
+
+
+def read_annotation(path: Path) -> Annotation:
+    """An ASAP annotation file (CAMELYON16): groups Tumor, _0 and _1 are tumour, Exclusion and _2 are subtracted;
+    any other group raises ValueError. The file must be named after a train tumour slide (AnnotationRefused,
+    raised before it is opened)."""
+    _require_train_tumour(Path(path).stem)
+    tumour, exclusion = [], []
+    for a in ET.parse(path).getroot().iter("Annotation"):
+        group = a.get("PartOfGroup")
+        pts = np.array([(float(c.get("X")), float(c.get("Y"))) for c in a.iter("Coordinate")], float).reshape(-1, 2)
+        if group in TUMOUR_GROUPS:
+            tumour.append(pts)
+        elif group in EXCLUSION_GROUPS:
+            exclusion.append(pts)
+        else:
+            raise ValueError(f"{Path(path).name}: unknown annotation group {group!r}")
+    return Annotation(tumour, exclusion)
+
+
+@dataclass(frozen=True)
+class TumourCoverage:
+    slide_id: str
+    mask_method: str          # the feature file's tissue mask ("none": recorded none, i.e. the Otsu mask)
+    lesions: int              # annotated tumour regions
+    tumour_mm2: float         # annotated tumour area, exclusions subtracted
+    pct_in_mask: float        # % of that area inside the tissue mask (nan without tumour area)
+    pct_in_tiles: float       # % inside the kept tiles
+    lesions_missed: int       # lesions that no kept tile touches
+
+
+def _window(pts: np.ndarray, w: int, h: int) -> tuple[int, int, int, int]:
+    """(x0, y0, x1, y1): the raster pixels around points given in raster pixels, with a margin for the pixels a
+    polygon's edge fills, clipped to w × h."""
+    if not len(pts):
+        return 0, 0, 0, 0
+    lo, hi = np.floor(pts.min(0)) - 1, np.ceil(pts.max(0)) + 2
+    return (int(np.clip(lo[0], 0, w)), int(np.clip(lo[1], 0, h)), int(np.clip(hi[0], 0, w)),
+            int(np.clip(hi[1], 0, h)))
+
+
+def _raster(polygons: list[np.ndarray], size: tuple[int, int], origin: tuple[int, int],
+            minus: list[np.ndarray] = ()) -> np.ndarray:
+    """The polygons (raster pixels) filled into a (cols, rows) image whose top-left pixel is origin, then `minus`
+    cleared. A single point fills its pixel."""
+    im = Image.new("1", size)
+    draw = ImageDraw.Draw(im)
+    for value, polys in ((1, polygons), (0, minus)):
+        for p in polys:
+            q = [(x - origin[0], y - origin[1]) for x, y in p]
+            if len(q) == 1:
+                draw.point(q, fill=value)
+            elif q:
+                draw.polygon(q, fill=value)
+    return np.asarray(im)
+
+
+def tumour_coverage(ann: Annotation, mask: np.ndarray, mask_mpp: float, coords0: np.ndarray, tile_size0: float,
+                    mpp0: float, factor: int = RASTER_FACTOR) -> tuple[int, float, float, float, int]:
+    """(lesions, tumour mm², % in mask, % in tiles, lesions missed) of the annotation against a tissue mask (at
+    mask_mpp µm/px) and the kept tiles (level-0 top-left corners coords0, edge tile_size0 level-0 px).
+
+    The tumour (exclusions subtracted) is rasterised at factor × the mask resolution, over the window its lesions
+    span. A raster pixel is in a tile if it overlaps the tile at all; a lesion is missed if none of its tumour pixels
+    is in a tile."""
+    scale = mpp0 / mask_mpp * factor                       # raster pixels per level-0 pixel
+    h, w = mask.shape[0] * factor, mask.shape[1] * factor
+    tumour_px = [p * scale for p in ann.tumour]
+    exclusion_px = [p * scale for p in ann.exclusion]
+    n = len(tumour_px)
+    x0, y0, x1, y1 = _window(np.concatenate(tumour_px) if n else np.zeros((0, 2)), w, h)
+    if x1 <= x0 or y1 <= y0:
+        return n, 0.0, math.nan, math.nan, 0
+    tumour = _raster(tumour_px, (x1 - x0, y1 - y0), (x0, y0), exclusion_px)
+    tiles = np.zeros_like(tumour)
+    for tx, ty in np.asarray(coords0, float).reshape(-1, 2):
+        c0, c1 = math.floor(tx * scale) - x0, math.ceil((tx + tile_size0) * scale) - x0
+        r0, r1 = math.floor(ty * scale) - y0, math.ceil((ty + tile_size0) * scale) - y0
+        if c1 > 0 and r1 > 0 and c0 < tiles.shape[1] and r0 < tiles.shape[0]:
+            tiles[max(r0, 0):r1, max(c0, 0):c1] = True
+    missed = 0
+    for p in tumour_px:
+        a0, b0, a1, b1 = _window(p, w, h)
+        a0, b0, a1, b1 = max(a0, x0) - x0, max(b0, y0) - y0, min(a1, x1) - x0, min(b1, y1) - y0
+        if a1 <= a0 or b1 <= b0:
+            continue
+        lesion = _raster([p], (a1 - a0, b1 - b0), (x0 + a0, y0 + b0)) & tumour[b0:b1, a0:a1]
+        missed += bool(lesion.any() and not (lesion & tiles[b0:b1, a0:a1]).any())
+    rr, cc = np.nonzero(tumour)
+    area = len(rr)
+    if not area:
+        return n, 0.0, math.nan, math.nan, missed
+    in_mask = int(mask[(rr + y0) // factor, (cc + x0) // factor].sum())
+    in_tiles = int(tiles[rr, cc].sum())
+    return n, area * (mask_mpp / factor / 1000) ** 2, 100.0 * in_mask / area, 100.0 * in_tiles / area, missed
+
+
+def slide_tumour_coverage(h5_path: Path, annotation_path: Path, factor: int = RASTER_FACTOR) -> TumourCoverage:
+    """tumour_coverage of a feature file's stored tissue mask and kept tiles, against the slide's annotation."""
+    _, mask = read_mask_and_thumbnail(h5_path)
+    attrs = read_attrs(h5_path)
+    coords0, tile_size0 = read_coords(h5_path)
+    n, mm2, in_mask, in_tiles, missed = tumour_coverage(read_annotation(annotation_path), mask, attrs["mask_mpp"],
+                                                        coords0, tile_size0, attrs["mpp0"], factor)
+    return TumourCoverage(Path(h5_path).stem, attrs.get("mask_method") or "none", n, mm2, in_mask, in_tiles, missed)
 
 def _grid_sheet(cells: list[Image.Image], cols: int, cell_w: int, cell_h: int) -> Image.Image:
     rows = math.ceil(len(cells) / cols)

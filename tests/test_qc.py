@@ -153,3 +153,96 @@ def test_the_gallery_refuses_a_slide_without_tissue():
     blank = slide.ArrayReader(np.full((96, 128, 3), 255, np.uint8), mpp0=4.0, n_levels=4)
     with pytest.raises(extract.NoTissueError):
         qc.augmentation_columns(blank, "x")
+
+
+# ---------------------------------------------------------------- tumour coverage (CAMELYON16 train annotations)
+
+
+def _box(x0, y0, x1, y1, mpp0=0.5):
+    """A rectangle given in µm, as level-0 pixel coordinates."""
+    return [(x / mpp0, y / mpp0) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+
+
+def _asap_xml(path, annotations):
+    """An ASAP annotation file as CAMELYON16 ships them: (PartOfGroup, [(x, y), ...]) per annotation."""
+    body = "".join(
+        f'<Annotation Name="Annotation {i}" Type="Polygon" PartOfGroup="{group}" Color="#F4FA58"><Coordinates>'
+        + "".join(f'<Coordinate Order="{k}" X="{x}" Y="{y}" />' for k, (x, y) in enumerate(pts))
+        + "</Coordinates></Annotation>" for i, (group, pts) in enumerate(annotations))
+    path.write_text(f'<?xml version="1.0"?><ASAP_Annotations><Annotations>{body}</Annotations>'
+                    '<AnnotationGroups><Group Name="_0" PartOfGroup="None" Color="#64FE2E"><Attributes /></Group>'
+                    '</AnnotationGroups></ASAP_Annotations>')
+    return path
+
+
+def _coverage_slide(tmp_path, mask_method="clam_sat8_med7"):
+    """A 2400 × 1600 µm slide at 0.5 µm/px, its mask at 16 µm/px: tissue left of x = 1600 µm, kept tiles (112 µm)
+    over x < 1120 µm and y < 672 µm. Three lesions: A inside both, with a hole excluded; B outside both, partly
+    excluded; C in the mask, a corner of it in the tiles."""
+    mask = np.zeros((100, 150), bool)
+    mask[:, :100] = True
+    coords = np.array([(i * 224, j * 224) for j in range(6) for i in range(10)], np.int64)
+    h5 = tmp_path / "tumor_001.h5"
+    store.write_slide(h5, coords0=coords, tile_size0=224.0, mpp0=0.5, features={"phikon_raw": np.zeros((60, 4))},
+                      thumbnail=np.zeros((100, 150, 3), np.uint8), tissue_mask=mask,
+                      attrs={"slide_id": "tumor_001", "mask_mpp": 16.0, "mask_method": mask_method})
+    xml = _asap_xml(tmp_path / "tumor_001.xml", [
+        ("Tumor", _box(100, 100, 600, 600)),           # A: 250,000 µm²
+        ("_0", _box(1800, 900, 2300, 1400)),           # B: 250,000 µm²
+        ("_1", _box(900, 400, 1400, 900)),             # C: 250,000 µm², 220 × 272 µm of it in the tiles
+        ("_2", _box(200, 200, 400, 400)),              # 40,000 µm² excluded from A
+        ("Exclusion", _box(1800, 900, 1900, 1000)),    # 10,000 µm² excluded from B
+    ])
+    return h5, xml
+
+
+def test_tumour_coverage_counts_area_in_the_mask_and_tiles_and_the_lesions_no_tile_touches(tmp_path):
+    h5, xml = _coverage_slide(tmp_path)
+    cov = qc.slide_tumour_coverage(h5, xml)
+    total = 210_000 + 240_000 + 250_000                                          # µm², exclusions subtracted
+    assert (cov.slide_id, cov.mask_method, cov.lesions, cov.lesions_missed) == ("tumor_001", "clam_sat8_med7", 3, 1)
+    assert cov.tumour_mm2 == pytest.approx(total / 1e6, rel=0.03)
+    assert cov.pct_in_mask == pytest.approx(100 * (210_000 + 250_000) / total, abs=1.0)
+    assert cov.pct_in_tiles == pytest.approx(100 * (210_000 + 220 * 272) / total, abs=1.0)
+
+
+def test_tumour_coverage_of_a_file_without_a_mask_method_says_none(tmp_path):
+    h5, xml = _coverage_slide(tmp_path, mask_method=None)
+    assert qc.slide_tumour_coverage(h5, xml).mask_method == "none"
+
+
+def test_a_lesion_one_tile_touches_is_not_missed(tmp_path):
+    h5, _ = _coverage_slide(tmp_path)
+    xml = _asap_xml(tmp_path / "tumor_001.xml", [("Tumor", _box(1110, 660, 1500, 1000))])  # a 10 × 12 µm corner
+    cov = qc.slide_tumour_coverage(h5, xml)
+    assert cov.lesions == 1 and cov.lesions_missed == 0 and 0 < cov.pct_in_tiles < 1
+
+
+def test_annotation_groups_follow_camelyon16(tmp_path):
+    xml = _asap_xml(tmp_path / "tumor_002.xml", [("Tumor", _box(0, 0, 1, 1)), ("_0", _box(0, 0, 2, 2)),
+                                                 ("_1", _box(0, 0, 3, 3)), ("Exclusion", _box(0, 0, 4, 4)),
+                                                 ("_2", _box(0, 0, 5, 5))])
+    ann = qc.read_annotation(xml)
+    assert [p[2, 0] for p in ann.tumour] == [2, 4, 6] and [p[2, 0] for p in ann.exclusion] == [8, 10]
+    _asap_xml(xml, [("Metastasis", _box(0, 0, 1, 1))])
+    with pytest.raises(ValueError, match="unknown annotation group 'Metastasis'"):
+        qc.read_annotation(xml)
+
+
+@pytest.mark.parametrize("slide_id", ["test_001", "normal_001", "Tumor_001", "tumor_001/../test_001", "tumor_",
+                                      "patient_000_node_0"])
+def test_annotations_of_anything_but_a_train_tumour_slide_are_refused(tmp_path, slide_id):
+    """Sealed: the test_* annotations would reveal which test slides hold tumour."""
+    assert not qc.is_train_tumour(slide_id)
+    with pytest.raises(qc.AnnotationRefused, match="would reveal the hidden test labels"):
+        qc.annotation_key(slide_id)
+    tmp_path.joinpath("x").mkdir()
+    path = tmp_path / "x" / f"{slide_id.replace('/', '_')}.xml"
+    _asap_xml(path, [("Tumor", _box(0, 0, 1, 1))])          # refused before it is opened
+    with pytest.raises(qc.AnnotationRefused):
+        qc.read_annotation(path)
+
+
+def test_the_annotation_key_of_a_train_tumour_slide():
+    assert qc.is_train_tumour("tumor_111")
+    assert qc.annotation_key("tumor_004") == "CAMELYON16/annotations/tumor_004.xml"

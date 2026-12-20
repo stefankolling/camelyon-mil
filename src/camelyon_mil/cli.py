@@ -6,6 +6,7 @@ import contextlib
 import functools
 import json
 import logging
+import math
 import statistics
 import urllib.error
 from datetime import UTC, datetime
@@ -31,6 +32,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("smoke", help="extract data/slides/tumor_108.tif without downloading")
     qt = sub.add_parser("qc-tissue", help="Dice against the official CAMELYON16 masks, plus a contact sheet")
     qt.add_argument("--only", nargs="+", default=None)
+    sub.add_parser("qc-tumour", help="annotated tumour of the CAMELYON16 train slides inside the tissue mask and "
+                                     "the kept tiles (never a test annotation)")
     qa = sub.add_parser("qc-augment", help="gallery: raw, Macenko and HED views for one slide")
     qa.add_argument("slide_id", nargs="?", default="tumor_108")
     return ap
@@ -79,6 +82,58 @@ def _encoders():
     from .extract import code_commit
     code_commit()                         # stamp the code as it was at start, before the long run
     return {"phikon": PhikonV2(), "resnet50": ResNet50Trunc()}
+
+
+def _download_reason(e: OSError) -> str:
+    return f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else repr(e)
+
+
+def _qc_tumour(paths) -> int:
+    """`cm qc-tumour`: tumour coverage of the complete CAMELYON16 train tumour slides (docs/notes/tissue-mask.md).
+    Only tumor_NNN annotations are requested or read: qc.annotation_key and qc.read_annotation refuse any other."""
+    from .bucket import download_small
+    from .qc import annotation_key, is_train_tumour, slide_tumour_coverage
+    from .store import is_complete
+    h5s = sorted(p for p in (paths.features / "c16").glob("*.h5") if is_train_tumour(p.stem) and is_complete(p))
+    if not h5s:
+        print(f"no complete CAMELYON16 train tumour slides in {paths.features / 'c16'}: run `cm extract --set c16` "
+              "first")
+        return 1
+    rows, skipped = [], []
+    for p in h5s:
+        xml = paths.qc / "annotations" / f"{p.stem}.xml"
+        try:
+            if not xml.exists():
+                download_small(annotation_key(p.stem), xml)
+        except OSError as e:                      # HTTPError (e.g. 404), URLError (network), local errors
+            print(f"{p.stem}: no annotation file ({_download_reason(e)}), skipped")
+            skipped.append(p.stem)
+            continue
+        rows.append(slide_tumour_coverage(p, xml))
+    out = paths.qc / "tumour_coverage.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w") as f:
+        f.write("slide_id,mask_method,lesions,tumour_mm2,pct_in_mask,pct_in_tiles,lesions_missed\n")
+        f.writelines(f"{r.slide_id},{r.mask_method},{r.lesions},{r.tumour_mm2:.4f},{r.pct_in_mask:.2f},"
+                     f"{r.pct_in_tiles:.2f},{r.lesions_missed}\n" for r in rows)
+    print(f"{'slide':10} {'mask method':15} {'lesions':>7} {'tumour mm²':>10} {'% in mask':>9} {'% in tiles':>10} "
+          f"{'missed':>6}")
+    for r in rows:
+        print(f"{r.slide_id:10} {r.mask_method:15} {r.lesions:7d} {r.tumour_mm2:10.3f} {r.pct_in_mask:9.1f} "
+              f"{r.pct_in_tiles:10.1f} {r.lesions_missed:6d}")
+    if rows:
+        missed = [(r.slide_id, r.lesions_missed) for r in rows if r.lesions_missed]
+        with_area = [r for r in rows if not math.isnan(r.pct_in_tiles)]
+        line = (f"{len(rows)} slides, {sum(r.lesions for r in rows)} lesions: {sum(k for _, k in missed)} missed"
+                + (f" ({', '.join(f'{s}: {k}' for s, k in missed)})" if missed else ""))
+        if with_area:
+            worst = min(with_area, key=lambda r: r.pct_in_tiles)
+            line += f"; min {worst.pct_in_tiles:.1f} % of the tumour area in tiles ({worst.slide_id})"
+        print(line)
+    if skipped:
+        print(f"skipped {len(skipped)} slides without an annotation file: {', '.join(skipped)}")
+    print(f"table: {out}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -148,8 +203,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not official.exists():
                     download_small(official_mask_key(p.stem), official)
             except OSError as e:                  # HTTPError (e.g. 404), URLError (network), local errors
-                reason = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else repr(e)
-                print(f"{p.stem}: no official mask ({reason}), skipped")
+                print(f"{p.stem}: no official mask ({_download_reason(e)}), skipped")
                 skipped.append(p.stem)
                 continue
             rows.append((p.stem, tissue_dice(p, official)))
@@ -165,6 +219,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"skipped {len(skipped)} slides without an official mask: {', '.join(skipped)}")
         print(f"contact sheet: {sheet}")
         return 0
+
+    if args.cmd == "qc-tumour":
+        return _qc_tumour(paths)
 
     if args.cmd == "qc-augment":
         from .qc import augmentation_sheet
