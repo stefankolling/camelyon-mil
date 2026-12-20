@@ -1,14 +1,15 @@
 # Range reads: fetching only the bytes extraction reads
 
 Owner decision 2026-12-19, after the failed pilot (spec decision 8, which named this as the fallback). Code:
-`src/camelyon_mil/sparse.py`. Tests: `tests/test_sparse.py`.
+`src/camelyon_mil/sparse.py` (the fetch) and `src/camelyon_mil/tifflayout.py` (the TIFF layout). Tests:
+`tests/test_sparse.py` and `tests/test_tifflayout.py`.
 
 ## Why
 
 The router is in the neighbour's flat. The link gives 2–6 MB/s, with drops. The first pilot failed when the
-network dropped for several minutes. Whole files would take a long
-time: CAMELYON16 is 753 GB and CAMELYON17 is 1,461 GB, so CAMELYON16 alone needs 1.5–3 days, and the downloads
-would saturate the neighbour's line all that time.
+network dropped for several minutes. Whole files would take a long time: CAMELYON16 is 753 GB and CAMELYON17 is
+1,461 GB, so CAMELYON16 alone needs 1.5–3 days, and the downloads would saturate the neighbour's line all that
+time.
 
 Extraction does not read most of a slide. It reads the tissue at one level, about 0.5 µm/px, and a small,
 coarse level for the tissue mask. It never reads level 0, the largest level (about 69 % of tumor_108's bytes),
@@ -32,6 +33,15 @@ For each slide, in this order:
    `RegionTiles.__getitem__`. Each box selects the JPEG tiles it overlaps, with one pixel of slack on every
    side. The ranges are sorted by offset, merged across gaps of up to 64 KiB and split into runs of at most
    8 MiB. They are then fetched over 8 parallel streams.
+4. **The rest of every tile that is only partly there.** The 1 MiB metadata blocks of step 1 cut through tile
+   data at their edges. A partly present tile is the one thing that could go wrong silently: OpenSlide decodes
+   it without an error, with wrong pixels (`tests/test_tifflayout.py` shows it on a tile cut in half). So every
+   tile of every tiled page that the copy holds in part is completed: on tumor_108, 12 tiles (2 on each of
+   pages 0–5, 153,593 bytes in 12 requests).
+
+The invariant of the finished copy: **every tile of every tiled page is either complete, all its bytes as on
+the server, or entirely absent, all zeros.** The tests check it tile by tile against the source, on the
+synthetic pyramids, on slides extraction refuses, and on tumor_108.
 
 The Macenko sample reads single grid tiles with `read_tile_direct`. Each of those boxes lies inside its
 region's box, so it needs nothing extra.
@@ -44,7 +54,10 @@ store: tumor_108's copy takes 0.32 GB of disk for 2.15 GB of logical size. OpenS
 original, finds the same IFDs, and decodes exactly the same JPEG tiles. `extract_slide` runs on it unchanged.
 
 The copy is written as `<slide>.tif.part` and renamed to `<slide>.tif` only once complete. A sidecar
-`<slide>.tif.fetch.json` records how it was fetched. The runner deletes the sidecar together with the slide.
+`<slide>.tif.fetch.json` records how it was fetched: for a sparse copy the size, ETag, bytes and requests, the
+tiles completed per page, and the `region_tiles` and `allow_upsampling` it was planned for. The runner passes
+those two from each job's extraction options, and `extract_job` refuses a copy planned for others
+(`FetchPlanMismatch`). The runner deletes the sidecar together with the slide.
 
 ### Two corrections to the first design
 
@@ -75,14 +88,18 @@ bytes that are deliberately not fetched. Integrity rests on these checks instead
 - **The object cannot change mid-fetch.** The HEAD gives the ETag. Every range request carries
   `If-Match: <ETag>`, and S3 answers 412 if the object has changed. A 412 is not retried: the slide fails
   and its partial copy is deleted.
-- **Every tile used is decoded.** Every tile that extraction uses is JPEG-decoded by OpenSlide. A tile that
-  was not fetched reads as zeros, and OpenSlide raises `Not a JPEG file: starts with 0x00 0x00` rather than
-  returning blank pixels. A planning mistake therefore fails the slide loudly, at stage "extract"; it cannot
-  silently change features.
+- **Every tile is complete or absent, and an absent tile cannot be decoded.** Every tile that extraction
+  uses is JPEG-decoded by OpenSlide. By the invariant above, a tile is either all there or all zeros, and an
+  all-zero tile is not a JPEG stream: OpenSlide raises `Not a JPEG file: starts with 0x00 0x00` rather than
+  returning blank pixels. A tile the planning missed therefore fails the slide loudly, at stage "extract"; it
+  cannot silently change features. (Without step 4 this would not hold: a tile cut by a metadata block decodes
+  silently.)
 
 What is lost: nobody checks that the bytes are the *published* file. Each feature file records this. The HDF5
-attrs get `fetch = "range"`, `md5_verified = false`, `bytes_fetched`, `fetch_fraction` and the `etag`. The
-`md5` attr stays: it names the published file the slide came from.
+attrs get `fetch = "range"`, `md5_verified = false`, `bytes_fetched`, `fetch_fraction` and the `etag` (none if
+the server sent none). The `md5` attr stays: it names the published file the slide came from. A whole download
+records `fetch = "whole"` and `md5_verified = true` only when `download()` checked the MD5. A slide without a
+readable sidecar claims nothing: `fetch = "unknown"`, `md5_verified = false`.
 
 ## Equivalence: the proof is in the tests
 
@@ -95,9 +112,11 @@ attrs get `fetch = "range"`, `md5_verified = false`, `bytes_fetched`, `fetch_fra
   - byte-identical `extract_slide` output (stub encoder, Macenko and HED views and JPEG tiles included),
     in-process and with 2 spawned DataLoader workers.
 
-  Reading a tile that was not fetched raises `OpenSlideError`. No byte is fetched twice.
+  Every tile is complete or absent, and partial tiles were completed. Reading a tile that was not fetched
+  raises `OpenSlideError`. No byte is fetched twice.
 - **tumor_108** (the `data` test, served locally): 333 of 333 regions are bit-identical to the whole file.
-  The mask level image is identical, and `estimate_slide_macenko` gives exactly the same stain vectors.
+  The mask level image is identical, and `estimate_slide_macenko` gives exactly the same stain vectors. Every
+  one of the 69,524 tiles on the 9 pages is complete (4,427) or absent (65,097).
 - **The real bucket** (the `network` test): `remote_layout` of the S3 object equals the local file's layout.
   It fetched 7.8 MB in 8 ranges, and every fetched byte equals the local file's.
 
@@ -110,22 +129,24 @@ attrs get `fetch = "range"`, `md5_verified = false`, `bytes_fetched`, `fetch_fra
 | Mask level (level 6, 14.48 µm/px), whole page / with the coarser levels 7–8 | 715,661 / 944,600 |
 | Extraction level (level 1, 0.45 µm/px): 3,863 tiles of 333 region boxes | 294,646,808 |
 | The same after merging gaps ≤ 64 KiB: 259 requests | 297,287,104 |
-| **Fetched in all: 267 requests** | **305,125,278 (14.2 % of the file)** |
+| The rest of the 12 tiles the metadata blocks cut (2 on each of pages 0–5): 12 requests | 153,593 |
+| **Fetched in all: 279 requests** | **305,278,871 (14.2 % of the file)** |
 
-The copy takes 0.32 GB on disk. Against the local test server, the fetch took 0.7 s; the whole `data` test,
-including the bit-for-bit comparison of all 333 regions, about 30 s. Over S3, a range costs about 0.6–0.7 s of latency on a
-fresh connection; urllib does not keep connections alive. 267 requests over 8 streams therefore cost about
-20 s per slide, plus the transfer: 300 MB at 2–6 MB/s takes 50–150 s. The prefetcher runs this while the
-previous slide is extracted, which takes 100–240 s.
+The copy takes 0.32 GB on disk. Against the local test server, the fetch took 0.6 s; the whole `data` test,
+including the bit-for-bit comparison of all 333 regions and of every tile, about 33 s. Over S3, a range costs
+about 0.6–0.7 s of latency on a fresh connection; urllib does not keep connections alive. 279 requests over 8
+streams therefore cost about 20 s per slide, plus the transfer: 300 MB at 2–6 MB/s takes 50–150 s. The
+prefetcher runs this while the previous slide is extracted, which takes 100–240 s.
 
 ## The fallback
 
 A slide whose layout the sparse fetch does not handle is downloaded whole instead, with its MD5 checked. Its
-sidecar records `fetch = "whole"`, `md5_verified = true` and the reason (`fallback_reason`). It falls back
-when:
+sidecar records `fetch = "whole"`, `md5_verified = true` and the reason (`fallback_reason`), which a later reuse
+of the file keeps. It falls back when:
 
-- tifffile cannot parse the file;
-- OpenSlide cannot open the metadata-only copy;
+- tifffile cannot parse the file, or its tile data reach past the end of the file;
+- OpenSlide cannot open the metadata-only copy, or raises while it plans the slide from the fetched bytes
+  (a mask-level tile it cannot decode, say);
 - OpenSlide reads the slide as a vendor other than "generic-tiff" or "philips", whose tile reads might not
   follow a simple grid;
 - a level does not map to exactly one tiled page;
@@ -137,5 +158,11 @@ over what it has, and `extract_slide` raises the same error on the copy. The run
 "extract". This matters because the runner stops a run after 3 download failures in a row: three blank
 slides must not stop it.
 
-`cm extract --fetch whole` switches the sparse fetch off and downloads every slide whole, MD5-checked, as
-before.
+A network error during the parse is never taken for a layout problem. That includes one that tifffile catches:
+tifffile 2026.12 catches an `OSError` (and `NetworkUnavailable` is one) while it walks the IFD chain, logs
+"invalid offset to page N" and returns fewer pages. The stream keeps the error and the fetch raises it.
+
+Kept slides (`tumor_108`, which stays on disk for `cm smoke`, `cm qc-augment` and the data tests) are always
+downloaded whole, MD5-checked. `cm extract --fetch whole` switches the sparse fetch off and downloads every slide
+whole, MD5-checked, as before. A sparse copy left at a slide's path by an earlier range run is deleted first,
+never reused as the whole file.

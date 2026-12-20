@@ -3226,9 +3226,10 @@ The run resumes after any interruption: run the same command again, and complete
 ## Addendum: Task 15 — sparse range fetch (owner decision 2026-12-19)
 
 After the failed pilot (the network in the neighbour's flat gives 2–6 MB/s with drops), the owner adopted spec decision 8's named fallback. `cm extract` now fetches only the bytes extraction reads, by default (`--fetch range`); `--fetch whole` keeps the MD5-checked whole downloads.
-- `sparse.fetch_sparse` fetches the TIFF metadata, the tissue-mask level and every coarser level whole, and the extraction-level tiles that the region reads touch. It writes them at their original offsets into a sparse local file of the full size, so OpenSlide decodes the same tiles as from the whole file.
+- `sparse.fetch_sparse` fetches the TIFF metadata, the tissue-mask level and every coarser level whole, and the extraction-level tiles that the region reads touch. It then completes every tile the metadata blocks cut into, so each tile is complete or entirely absent. It writes the bytes at their original offsets into a sparse local file of the full size, so OpenSlide decodes the same tiles as from the whole file. The layout code is in `tifflayout.py`.
 - The planning is shared with extraction: `extract.plan_slide`, `tissue.mask_level` and `RegionTiles.level_boxes`.
-- Integrity: TLS, 206 with a checked `Content-Range` and exact length per range, `If-Match` on the ETag, and every used tile JPEG-decoded. The published MD5 is no longer checked, so each feature file records `fetch`, `md5_verified`, `bytes_fetched`, `fetch_fraction` and `etag`.
-- tumor_108: 14.2 % of the file (305 MB in 267 requests). All 333 regions are bit-identical to the whole file, and the mask and Macenko estimate are identical.
-- A layout the fetch does not handle (tifffile or OpenSlide cannot read it, another vendor, an unmappable level) falls back to the whole file, MD5-checked.
+- Integrity: TLS, 206 with a checked `Content-Range` and exact length per range, `If-Match` on the ETag, and every used tile JPEG-decoded (an absent tile cannot be). The published MD5 is no longer checked, so each feature file records `fetch`, `md5_verified`, `bytes_fetched`, `fetch_fraction` and `etag`.
+- tumor_108: 14.2 % of the file (305 MB in 279 requests, 12 of them completing cut tiles). All 333 regions are bit-identical to the whole file, and the mask and Macenko estimate are identical.
+- The runner fetches kept slides (tumor_108) whole and passes each job's `region_tiles` and `allow_upsampling` to the fetch.
+- A layout the fetch does not handle (tifffile or OpenSlide cannot read or plan it, another vendor, an unmappable level) falls back to the whole file, MD5-checked.
 - Details, the integrity argument and the measurements: `docs/notes/range-reads.md`.
