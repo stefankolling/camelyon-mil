@@ -113,6 +113,7 @@ def test_glass_just_below_the_threshold_is_excluded_and_tissue_just_above_it_kep
     mask = tissue.tissue_mask(img)
     assert not mask[:, :60].any() and mask[10:50, 70:110].mean() > 0.97
 
+
 def test_grid_tile_size_follows_micrometres():
     mask = np.ones((10, 10), bool)
     g = grid.make_grid((4480, 4480), mpp0=0.25, mask=mask, mask_mpp=112.0)

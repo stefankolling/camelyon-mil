@@ -68,9 +68,15 @@ SUPERSEDED = "superseded"     # features/<set>/superseded/: files made with an e
 
 
 def superseded_path(out_path: Path, mask_method: str | None) -> Path:
-    """features/<set>/superseded/<id>.<its mask method, or "unknown">.h5: where a file made with another mask goes."""
+    """features/<set>/superseded/<id>.<its mask method, or "unknown">.h5: where a file made with another mask goes.
+    Never an existing file: a slide superseded again with the same method gets <id>.<method>.2.h5, .3, ..."""
     tag = re.sub(r"[^A-Za-z0-9_.-]", "_", mask_method) if mask_method else "unknown"
-    return out_path.parent / SUPERSEDED / f"{out_path.stem}.{tag}.h5"
+    stem = out_path.parent / SUPERSEDED / f"{out_path.stem}.{tag}"
+    path, k = stem.with_name(stem.name + ".h5"), 1
+    while path.exists():
+        k += 1
+        path = stem.with_name(f"{stem.name}.{k}.h5")
+    return path
 
 
 class RunStopped(RuntimeError):

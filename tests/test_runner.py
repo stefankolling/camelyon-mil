@@ -133,6 +133,29 @@ def test_a_mask_covering_most_of_the_image_gets_a_warning(tmp_path):
     assert warnings == ["[2/2] tumor_002: warning: the tissue mask covers 75 % of the mask-level image (over 60 %): "
                         "check that glass was not taken for tissue (cm qc-tissue precision, the contact sheet)"]
 
+
+def test_a_slide_superseded_twice_with_the_same_method_keeps_both_old_files(tmp_path):
+    paths = project_paths(tmp_path)
+    (job,) = runner.plan_jobs([_rec("tumor_001")], paths, "c16")
+    superseded = paths.features / "c16" / "superseded"
+    logs = []
+
+    def fail(job):
+        raise ValueError("bad slide")                             # so the slide is left without a current file
+
+    for n_tiles in (1, 2):                                        # two different files made with the same old mask
+        store.write_slide(job.out_path, coords0=np.zeros((n_tiles, 2)), tile_size0=1.0, mpp0=0.25,
+                          features={"phikon_raw": np.zeros((n_tiles, 2))}, thumbnail=np.zeros((2, 2, 3), np.uint8),
+                          tissue_mask=np.ones((2, 2), bool), attrs={"mask_method": "otsu_floor05"})
+        runner.run_jobs([job], fail, paths.logs / "f.csv", log=logs.append, prefetch_fn=_scripted_prefetch({}, []))
+    assert sorted(p.name for p in superseded.iterdir()) == ["tumor_001.otsu_floor05.2.h5", "tumor_001.otsu_floor05.h5"]
+    assert [len(store.read_coords(superseded / name)[0]) for name in
+            ("tumor_001.otsu_floor05.h5", "tumor_001.otsu_floor05.2.h5")] == [1, 2]    # neither overwritten
+    assert [m.rsplit("the old file is now ", 1)[1] for m in logs if "the old file is now" in m] == [
+        "superseded/tumor_001.otsu_floor05.h5", "superseded/tumor_001.otsu_floor05.2.h5"]
+    assert not job.out_path.exists()
+
+
 def test_the_manifest_md5_and_size_reach_the_download_check_and_the_hdf5_attrs(tmp_path):
     (job,) = runner.plan_jobs([_rec("tumor_001", md5="abc123", size=2_149_030_366)], project_paths(tmp_path), "c16")
     assert job.md5 == "abc123" and job.size == 2_149_030_366
