@@ -12,12 +12,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .bucket import object_url
-from .config import MAX_CONSECUTIVE_DOWNLOAD_FAILURES, NET_MAX_OUTAGE_S, Paths
+from .config import MASK_METHOD, MAX_CONSECUTIVE_DOWNLOAD_FAILURES, NET_MAX_OUTAGE_S, Paths
 from .extract import ExtractOptions, extract_slide
 from .fetch import FetchItem, NetworkUnavailable, Prefetcher
 from .manifest import SlideRecord
 from .sparse import fetch_attrs, fetch_slide, sidecar_path
-from .store import is_complete
+from .store import is_complete, read_attrs
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,13 @@ def pilot_ids(records: list[SlideRecord]) -> set[str]:
     return set(pick)
 
 
+def is_done(path: Path) -> bool:
+    """The feature file is complete and was made with the current tissue mask (config.MASK_METHOD). run_jobs extracts
+    a file made with another mask, or recording none (the pilot's, from before the mask method was recorded), again:
+    one run's features never mix two masks."""
+    return is_complete(path) and read_attrs(path).get("mask_method") == MASK_METHOD
+
+
 class RunStopped(RuntimeError):
     """The run stopped on purpose before its end (network down, or repeated download failures).
     Nothing is lost: the same command resumes it."""
@@ -78,7 +85,7 @@ def _record_failure(path: Path, slide_id: str, stage: str, err: BaseException) -
 
 
 def _prune_failures(path: Path, jobs: list[SlideJob]) -> None:
-    """Rewrite the failures CSV: the latest row per slide, without the slides whose features are now complete.
+    """Rewrite the failures CSV: the latest row per slide, without the slides now done (is_done).
     Rows of slides outside `jobs` (e.g. a run with --only) are kept: their state is not checked here."""
     if not path.exists():
         return
@@ -89,7 +96,7 @@ def _prune_failures(path: Path, jobs: list[SlideJob]) -> None:
         latest.pop(r["slide_id"], None)
         latest[r["slide_id"]] = r
     out_paths = {j.slide_id: j.out_path for j in jobs}
-    keep = [r for sid, r in latest.items() if not (sid in out_paths and is_complete(out_paths[sid]))]
+    keep = [r for sid, r in latest.items() if not (sid in out_paths and is_done(out_paths[sid]))]
     if not keep:
         path.unlink()
         return
@@ -130,7 +137,8 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
              keep_ids: frozenset[str] = frozenset(),
              max_consecutive_failures: int = MAX_CONSECUTIVE_DOWNLOAD_FAILURES,
              fetch_mode: str = "range") -> RunSummary:
-    """Download and extract every incomplete job; a failed slide is recorded in failures_csv and skipped.
+    """Download and extract every job not done (is_done); a failed slide is recorded in failures_csv and skipped.
+    A complete feature file made with another tissue mask is extracted again, and write_slide replaces it atomically.
 
     fetch_mode "range" fetches a sparse copy of each slide, "whole" the whole file (fetch_options); a slide in
     keep_ids is always fetched whole and stays on disk.
@@ -140,13 +148,19 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
     failures of any other kind in a row (a full disk or a broken bucket would otherwise fail every slide)."""
     summary = RunSummary()
     _prune_failures(failures_csv, jobs)
-    pending = []
+    pending, remask = [], 0
     for j in jobs:
         if is_complete(j.out_path):
-            summary.skipped += 1
-        else:
-            pending.append(j)
-    log(f"{len(pending)} to do, {summary.skipped} already complete")
+            method = read_attrs(j.out_path).get("mask_method")
+            if method == MASK_METHOD:
+                summary.skipped += 1
+                continue
+            log(f"{j.slide_id}: extracted again: its tissue mask method changed from {method or 'none recorded'} "
+                f"to {MASK_METHOD}")
+            remask += 1
+        pending.append(j)
+    log(f"{len(pending)} to do" + (f" ({remask} of them for the new tissue mask)" if remask else "")
+        + f", {summary.skipped} already complete")
     t0 = time.time()
     items = [FetchItem(j.url, j.local_path, j.md5, j.size, fetch_options(j, fetch_mode, keep_ids)) for j in pending]
     stop: str | None = None

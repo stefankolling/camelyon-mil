@@ -10,7 +10,7 @@ import torch
 from helpers import StubEncoder, serve_file, synthetic_he, write_pyramid_tiff
 
 from camelyon_mil import extract, fetch, runner, sparse, store
-from camelyon_mil.config import project_paths
+from camelyon_mil.config import MASK_METHOD, project_paths
 from camelyon_mil.manifest import SlideRecord
 
 
@@ -41,10 +41,12 @@ def test_pilot_ids_mixes_the_three_kinds():
     assert "normal_008" not in ids
 
 
-def _complete(path):
+def _complete(path, mask_method=MASK_METHOD):
+    """A complete feature file, made with the tissue mask mask_method (None: a file that records none)."""
+    attrs = {} if mask_method is None else {"mask_method": mask_method}
     store.write_slide(path, coords0=np.zeros((1, 2)), tile_size0=1.0, mpp0=0.25,
                       features={"phikon_raw": np.zeros((1, 2))}, thumbnail=np.zeros((2, 2, 3), np.uint8),
-                      tissue_mask=np.ones((2, 2), bool), attrs={})
+                      tissue_mask=np.ones((2, 2), bool), attrs=attrs)
 
 
 def test_run_jobs_skips_done_records_failures_and_cleans_up(tmp_path):
@@ -78,6 +80,37 @@ def test_run_jobs_skips_done_records_failures_and_cleans_up(tmp_path):
     assert not (paths.slides / "tumor_001.tif").exists()          # deleted after processing
     assert not (paths.slides / "tumor_003.tif").exists()          # deleted after a failure too
     assert keep.exists()                                          # protected
+
+
+def test_a_feature_file_made_with_another_tissue_mask_is_extracted_again(tmp_path):
+    """The pilot files record no mask method (made with the Otsu mask): a run never mixes them with new ones."""
+    paths = project_paths(tmp_path)
+    jobs = runner.plan_jobs([_rec(f"tumor_{i:03d}") for i in range(4)], paths, "c16")
+    _complete(jobs[0].out_path)                                   # the current mask: done
+    _complete(jobs[1].out_path, mask_method="otsu_floor05")       # another mask
+    _complete(jobs[2].out_path, mask_method=None)                 # none recorded: from before Task 16
+    failures = paths.logs / "failures.csv"
+    failures.parent.mkdir(parents=True)
+    failures.write_text("slide_id,stage,error,time\ntumor_000,extract,x,t\ntumor_002,extract,x,t\n")
+    runner._prune_failures(failures, jobs)
+    assert _failure_rows(failures) == [("tumor_002", "extract")]  # tumor_002 is not done: its row stays
+    extracted, logs = [], []
+
+    def fake_extract(job):
+        extracted.append(job.slide_id)
+        _complete(job.out_path)                                   # write_slide replaces the old file atomically
+        return {"n_tiles": 1, "tiles_per_s": 1.0}
+
+    summary = runner.run_jobs(jobs, fake_extract, failures, log=logs.append,
+                              prefetch_fn=_scripted_prefetch({}, []))
+    assert extracted == ["tumor_001", "tumor_002", "tumor_003"]
+    assert (summary.done, summary.skipped, summary.failed) == (3, 1, 0)
+    assert "tumor_001: extracted again: its tissue mask method changed from otsu_floor05 to clam_sat8_med7" in logs
+    assert "tumor_002: extracted again: its tissue mask method changed from none recorded to clam_sat8_med7" in logs
+    assert "3 to do (2 of them for the new tissue mask), 1 already complete" in logs
+    assert all(store.read_attrs(j.out_path)["mask_method"] == MASK_METHOD for j in jobs)
+    assert sorted(p.name for p in jobs[0].out_path.parent.iterdir()) == [j.out_path.name for j in jobs]
+    assert all(runner.is_done(j.out_path) for j in jobs)
 
 
 def test_the_manifest_md5_and_size_reach_the_download_check_and_the_hdf5_attrs(tmp_path):
@@ -221,7 +254,7 @@ def test_extract_job_adds_the_sidecar_attrs(tmp_path):
     job.local_path.parent.mkdir(parents=True)
     job.local_path.write_bytes(b"slide")
     side = {"fetch": "range", "size": 5, "etag": '"e1"', "bytes_fetched": 3, "n_requests": 2, "fraction": 0.6,
-            "region_tiles": 8, "allow_upsampling": False, "md5_verified": False}
+            "region_tiles": 8, "allow_upsampling": False, "mask_method": MASK_METHOD, "md5_verified": False}
     sparse.sidecar_path(job.local_path).write_text(json.dumps(side))
     seen = []
 
@@ -244,7 +277,8 @@ def test_extract_job_refuses_a_copy_planned_for_other_regions(tmp_path):
     job.local_path.parent.mkdir(parents=True)
     job.local_path.write_bytes(b"slide")
     sparse.sidecar_path(job.local_path).write_text(json.dumps(
-        {"fetch": "range", "region_tiles": job.options.region_tiles + 1, "allow_upsampling": False}))
+        {"fetch": "range", "region_tiles": job.options.region_tiles + 1, "allow_upsampling": False,
+         "mask_method": MASK_METHOD}))
     with pytest.raises(sparse.FetchPlanMismatch, match="tumor_001.tif was fetched for region_tiles=9"):
         runner.extract_job(job, {}, workers=0, extract_fn=lambda *a, **k: pytest.fail("extracted anyway"))
 

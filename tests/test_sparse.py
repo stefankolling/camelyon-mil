@@ -16,7 +16,7 @@ import tifffile
 import torch
 from helpers import StubEncoder, serve, serve_file, synthetic_he, write_pyramid_tiff
 
-from camelyon_mil import bucket, extract, fetch, runner, slide, sparse, store, tifflayout, tiles, tissue
+from camelyon_mil import bucket, config, extract, fetch, runner, slide, sparse, store, tifflayout, tiles, tissue
 
 KIB = sparse.KIB
 SMALL_BLOCK = 16 * KIB            # the metadata blocks then leave most tiles unfetched, as on a real 2 GB slide
@@ -381,6 +381,13 @@ def test_a_complete_copy_or_a_matching_whole_file_is_reused_without_a_request(sm
         sparse._write_sidecar(dest, old)                            # made before partial tiles were completed
         sparse.fetch_sparse(url, dest, region_tiles=4)
         assert st.heads == seen[0] + 2 and "tiles_completed" in sparse.read_sidecar(dest)
+        assert sparse.read_sidecar(dest)["mask_method"] == config.MASK_METHOD
+        for method in ("otsu_floor05", None):                       # planned with another tissue mask
+            old = {k: v for k, v in {**sparse.read_sidecar(dest), "mask_method": method}.items() if v is not None}
+            sparse._write_sidecar(dest, old)
+            heads = st.heads
+            sparse.fetch_sparse(url, dest, region_tiles=4)
+            assert st.heads == heads + 1 and sparse.read_sidecar(dest)["mask_method"] == config.MASK_METHOD
         whole = tmp_path / "w.tif"
         whole.write_bytes(small.src.read_bytes())                   # e.g. the kept tumor_108
         seen = (st.heads, st.gets)
@@ -517,12 +524,18 @@ def test_fetch_attrs_without_a_readable_sidecar_claim_nothing(tmp_path):
 
 def test_fetch_attrs_refuse_a_copy_planned_for_other_extraction_options(tmp_path):
     dest = tmp_path / "s.tif"
-    sparse._write_sidecar(dest, {"fetch": "range", "region_tiles": 8, "allow_upsampling": False, "md5_verified": False})
+    side = {"fetch": "range", "region_tiles": 8, "allow_upsampling": False, "mask_method": config.MASK_METHOD,
+            "md5_verified": False}
+    sparse._write_sidecar(dest, side)
     assert sparse.fetch_attrs(dest, extract.ExtractOptions(region_tiles=8))["fetch"] == "range"
     with pytest.raises(sparse.FetchPlanMismatch, match="region_tiles=8.*region_tiles=4"):
         sparse.fetch_attrs(dest, extract.ExtractOptions(region_tiles=4))
     with pytest.raises(sparse.FetchPlanMismatch, match="allow_upsampling=True"):
         sparse.fetch_attrs(dest, extract.ExtractOptions(allow_upsampling=True))
+    for method, shown in (("otsu_floor05", "otsu_floor05"), (None, "None")):   # planned with another tissue mask
+        sparse._write_sidecar(dest, {k: v for k, v in {**side, "mask_method": method}.items() if v is not None})
+        with pytest.raises(sparse.FetchPlanMismatch, match=f"mask_method={shown}, .*mask_method=clam_sat8_med7"):
+            sparse.fetch_attrs(dest, extract.ExtractOptions(region_tiles=8))
     sparse._write_sidecar(dest, {"fetch": "whole", "md5_verified": True})          # a whole file reads any region
     assert sparse.fetch_attrs(dest, extract.ExtractOptions(region_tiles=4)) == {"fetch": "whole",
                                                                                "md5_verified": True}

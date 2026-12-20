@@ -8,7 +8,7 @@ import torch
 from helpers import StubEncoder, synthetic_he
 
 import camelyon_mil
-from camelyon_mil import extract, slide, stain, store, tiles
+from camelyon_mil import config, extract, slide, stain, store, tiles
 
 
 def _factory(img, mpp0, _path=None):
@@ -52,6 +52,7 @@ def test_extract_writes_every_variant_with_correct_tile_order(tmp_path, syntheti
     attrs = store.read_attrs(out)
     assert attrs["n_tiles"] == n and len(attrs["hed_views"]) == 4 and "macenko" in attrs
     assert attrs["md5"] == "abc" and attrs["macenko_failed"] is False
+    assert attrs["mask_method"] == config.MASK_METHOD == "clam_sat8_med7"
     assert np.allclose(store.read_coords_um(out), coords * 4.0)
     params = stain.MacenkoParams(he=np.asarray(attrs["macenko"]["he"]), max_c=np.asarray(attrs["macenko"]["max_c"]))
     views = [stain.HedPerturbation(tuple(v["alpha"]), tuple(v["beta"])) for v in attrs["hed_views"]]
@@ -154,7 +155,7 @@ def test_a_tile_that_was_never_encoded_stops_the_write(tmp_path, synthetic, monk
     assert not out.exists()
 
 
-@pytest.mark.parametrize("key", ["n_tiles", "mpp0", "macenko"])
+@pytest.mark.parametrize("key", ["n_tiles", "mpp0", "macenko", "mask_method"])
 def test_extra_attrs_may_not_reuse_a_core_attr(tmp_path, synthetic, key):
     _, factory = synthetic
     with pytest.raises(ValueError, match="core attrs"):

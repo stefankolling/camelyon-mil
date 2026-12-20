@@ -32,7 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import fetch, slide
-from .config import REGION_TILES
+from .config import MASK_METHOD, REGION_TILES
 from .extract import ExtractOptions, NoTissueError, ResolutionError, plan_slide
 from .fetch import NetPolicy
 from .tifflayout import (
@@ -372,17 +372,19 @@ def fetch_attrs(dest: Path, options: ExtractOptions | None = None) -> dict:
     """The HDF5 attrs that record how the local slide dest was fetched, from its sidecar: the fields of
     _SIDECAR_ATTRS that it has and that are not null. Without a readable sidecar: UNKNOWN_FETCH.
 
-    With `options`, a sparse copy must have been planned for the same region_tiles and allow_upsampling, or
-    FetchPlanMismatch is raised: other regions would read tiles the copy does not hold."""
+    With `options`, a sparse copy must have been planned for the same region_tiles and allow_upsampling, and with
+    the current tissue mask (config.MASK_METHOD), or FetchPlanMismatch is raised: other regions, or the tiles of
+    another mask, would read tiles the copy does not hold."""
     info = read_sidecar(dest)
     if not info:
         return dict(UNKNOWN_FETCH)
     if options is not None and info.get("fetch") == "range":
-        planned = (info.get("region_tiles"), info.get("allow_upsampling", False))
-        if planned != (options.region_tiles, options.allow_upsampling):
+        planned = (info.get("region_tiles"), info.get("allow_upsampling", False), info.get("mask_method"))
+        if planned != (options.region_tiles, options.allow_upsampling, MASK_METHOD):
             raise FetchPlanMismatch(
-                f"{dest.name} was fetched for region_tiles={planned[0]}, allow_upsampling={planned[1]}, but is "
-                f"extracted with region_tiles={options.region_tiles}, allow_upsampling={options.allow_upsampling}")
+                f"{dest.name} was fetched for region_tiles={planned[0]}, allow_upsampling={planned[1]}, "
+                f"mask_method={planned[2]}, but is extracted with region_tiles={options.region_tiles}, "
+                f"allow_upsampling={options.allow_upsampling}, mask_method={MASK_METHOD}")
     return {attr: info[key] for key, attr in _SIDECAR_ATTRS.items() if info.get(key) is not None}
 
 
@@ -435,6 +437,7 @@ def fetch_sparse(url: str, dest: Path, *, expected_md5: str | None = None, expec
             if (info.get("size") == size and (expected_size is None or size == expected_size)
                     and info.get("region_tiles") == region_tiles
                     and info.get("allow_upsampling", False) == allow_upsampling
+                    and info.get("mask_method") == MASK_METHOD      # else planned with another tissue mask
                     and "tiles_completed" in info):  # else made before partial tiles were completed
                 return dest                     # a sparse copy is renamed into place only once complete
             # a sparse copy planned otherwise: never mistaken for the whole file
@@ -471,7 +474,7 @@ def fetch_sparse(url: str, dest: Path, *, expected_md5: str | None = None, expec
     fraction = remote.bytes_fetched / size if size else 0.0
     info = {"fetch": "range", "size": size, "bytes_fetched": remote.bytes_fetched, "n_requests": remote.n_requests,
             "fraction": fraction, "tiles_completed": completed, "region_tiles": region_tiles,
-            "allow_upsampling": allow_upsampling, "md5_verified": False}
+            "allow_upsampling": allow_upsampling, "mask_method": MASK_METHOD, "md5_verified": False}
     if etag is not None:
         info["etag"] = etag
     _write_sidecar(dest, info)
