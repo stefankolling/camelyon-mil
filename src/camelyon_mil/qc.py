@@ -46,9 +46,27 @@ def dice(a: np.ndarray, b: np.ndarray) -> float:
     return 1.0 if s == 0 else 2.0 * int(np.logical_and(a, b).sum()) / s
 
 
-def tissue_dice(h5_path: Path, official_mask_path: Path) -> float:
+@dataclass(frozen=True)
+class TissueAgreement:
+    dice: float
+    precision: float     # |ours ∩ official| / |ours|: the share of our mask that is tissue (1.0 if ours is empty)
+    recall: float        # |ours ∩ official| / |official|: the share of the tissue we find (1.0 if there is none)
+
+
+def agreement(ours: np.ndarray, official: np.ndarray) -> TissueAgreement:
+    """Dice alone hides the direction of the error: precision falls when our mask claims glass, recall when it
+    misses tissue."""
+    inter, n_ours, n_off = int(np.logical_and(ours, official).sum()), int(ours.sum()), int(official.sum())
+    return TissueAgreement(dice(ours, official), inter / n_ours if n_ours else 1.0, inter / n_off if n_off else 1.0)
+
+
+def tissue_agreement(h5_path: Path, official_mask_path: Path) -> TissueAgreement:
     _, mask = read_mask_and_thumbnail(h5_path)
-    return dice(mask, load_official_mask(official_mask_path, mask.shape))
+    return agreement(mask, load_official_mask(official_mask_path, mask.shape))
+
+
+def tissue_dice(h5_path: Path, official_mask_path: Path) -> float:
+    return tissue_agreement(h5_path, official_mask_path).dice
 
 
 

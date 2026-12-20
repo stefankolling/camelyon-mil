@@ -21,6 +21,21 @@ def test_dice_basic_cases():
     assert qc.dice(np.zeros((2, 2), bool), np.zeros((2, 2), bool)) == 1.0
 
 
+
+def test_agreement_tells_the_direction_of_the_error():
+    official = np.zeros((10, 10), bool)
+    official[:, :8] = True                          # 80 px of tissue
+    ours = np.zeros((10, 10), bool)
+    ours[:, :4] = True                              # 40 px, all of them tissue: half the tissue found
+    a = qc.agreement(ours, official)
+    assert (a.precision, a.recall) == (1.0, 0.5) and a.dice == pytest.approx(qc.dice(ours, official))
+    a = qc.agreement(official, ours)                # the other way round: too much
+    assert (a.precision, a.recall) == (0.5, 1.0)
+    empty = np.zeros((10, 10), bool)
+    assert qc.agreement(empty, official) == qc.TissueAgreement(0.0, 1.0, 0.0)   # nothing claimed, nothing found
+    assert qc.agreement(ours, empty) == qc.TissueAgreement(0.0, 0.0, 1.0)
+
+
 def test_load_official_mask_picks_a_page_and_resizes(tmp_path):
     p = tmp_path / "m.tif"
     big = np.zeros((400, 600), np.uint8)
@@ -47,6 +62,7 @@ def test_tissue_dice_compares_stored_and_official(tmp_path):
     official = tmp_path / "normal_001_tissue.tif"
     tifffile.imwrite(official, mask.astype(np.uint8), tile=(16, 16))
     assert qc.tissue_dice(tmp_path / "normal_001.h5", official) == pytest.approx(1.0)
+    assert qc.tissue_agreement(tmp_path / "normal_001.h5", official) == qc.TissueAgreement(1.0, 1.0, 1.0)
 
 
 def test_contact_sheet_lays_out_cells(tmp_path):

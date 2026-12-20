@@ -30,7 +30,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="range: fetch only the bytes extraction reads (docs/notes/range-reads.md; default); "
                          "whole: download each whole slide and check its MD5")
     sub.add_parser("smoke", help="extract data/slides/tumor_108.tif without downloading")
-    qt = sub.add_parser("qc-tissue", help="Dice against the official CAMELYON16 masks, plus a contact sheet")
+    qt = sub.add_parser("qc-tissue", help="Dice, precision and recall against the official CAMELYON16 masks, "
+                                          "plus a contact sheet")
     qt.add_argument("--only", nargs="+", default=None)
     sub.add_parser("qc-tumour", help="annotated tumour of the CAMELYON16 train slides inside the tissue mask and "
                                      "the kept tiles (never a test annotation)")
@@ -82,6 +83,12 @@ def _encoders():
     from .extract import code_commit
     code_commit()                         # stamp the code as it was at start, before the long run
     return {"phikon": PhikonV2(), "resnet50": ResNet50Trunc()}
+
+
+def _median_min(rows, field: str) -> tuple[float, float, str]:
+    """(median, minimum, the slide with the minimum) of one field of qc.TissueAgreement over (slide_id, agreement)."""
+    worst = min(rows, key=lambda r: getattr(r[1], field))
+    return statistics.median(getattr(a, field) for _, a in rows), getattr(worst[1], field), worst[0]
 
 
 def _download_reason(e: OSError) -> str:
@@ -186,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "qc-tissue":
         from .bucket import download_small
-        from .qc import contact_sheet, official_mask_key, tissue_dice
+        from .qc import contact_sheet, official_mask_key, tissue_agreement
         from .store import is_complete
         h5s = sorted(p for p in (paths.features / "c16").glob("*.h5") if is_complete(p))
         if args.only:
@@ -206,15 +213,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{p.stem}: no official mask ({_download_reason(e)}), skipped")
                 skipped.append(p.stem)
                 continue
-            rows.append((p.stem, tissue_dice(p, official)))
+            rows.append((p.stem, tissue_agreement(p, official)))
         (paths.qc / "tissue_dice.csv").parent.mkdir(parents=True, exist_ok=True)
         with open(paths.qc / "tissue_dice.csv", "w") as f:
-            f.write("slide_id,dice\n" + "".join(f"{s},{d:.4f}\n" for s, d in rows))
+            f.write("slide_id,dice,precision,recall\n"
+                    + "".join(f"{s},{a.dice:.4f},{a.precision:.4f},{a.recall:.4f}\n" for s, a in rows))
         sheet = contact_sheet(h5s, paths.qc / "contact_sheet_c16.png")
         if rows:
-            d = [x for _, x in rows]
-            print(f"{len(d)} slides: median Dice {statistics.median(d):.3f}, min {min(d):.3f} "
-                  f"({min(rows, key=lambda r: r[1])[0]})")
+            (dm, dmin, dworst), (pm, pmin, pworst), (rm, rmin, rworst) = (
+                _median_min(rows, f) for f in ("dice", "precision", "recall"))
+            print(f"{len(rows)} slides: median Dice {dm:.3f}, min {dmin:.3f} ({dworst})")
+            print(f"precision (ours inside the official mask): median {pm:.3f}, min {pmin:.3f} ({pworst}); "
+                  f"recall (the official tissue we find): median {rm:.3f}, min {rmin:.3f} ({rworst})")
         if skipped:
             print(f"skipped {len(skipped)} slides without an official mask: {', '.join(skipped)}")
         print(f"contact sheet: {sheet}")

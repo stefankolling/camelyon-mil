@@ -138,7 +138,31 @@ def test_qc_tissue_skips_and_reports_slides_whose_mask_download_fails(tmp_path, 
     out = capsys.readouterr().out
     assert "1 slides: median Dice 1.000" in out
     assert "skipped 2 slides without an official mask: normal_002, normal_003" in out
-    assert (paths.qc / "tissue_dice.csv").read_text() == "slide_id,dice\nnormal_001,1.0000\n"
+    assert (paths.qc / "tissue_dice.csv").read_text() == ("slide_id,dice,precision,recall\n"
+                                                          "normal_001,1.0000,1.0000,1.0000\n")
+
+
+def test_qc_tissue_reports_precision_and_recall(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    paths = config.project_paths(tmp_path)
+    official = np.zeros((40, 60), bool)
+    official[:, :40] = True                                  # 1,600 px of tissue
+    ours = {"normal_001": np.s_[:, :20], "normal_002": np.s_[:, :40], "normal_003": np.s_[:, :]}
+    for sid, cols in ours.items():
+        mask = np.zeros((40, 60), bool)
+        mask[cols] = True
+        _feature_file(paths.features / "c16" / f"{sid}.h5", mask)
+        dest = paths.qc / "official_masks" / f"{sid}_tissue.tif"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tifffile.imwrite(dest, official.astype(np.uint8))
+    monkeypatch.setattr(bucket, "download_small", lambda key, dest: pytest.fail(f"requested {key}"))
+    assert cli.main(["qc-tissue"]) == 0
+    out = capsys.readouterr().out
+    assert "3 slides: median Dice 0.800, min 0.667 (normal_001)" in out
+    assert ("precision (ours inside the official mask): median 1.000, min 0.667 (normal_003); "
+            "recall (the official tissue we find): median 1.000, min 0.500 (normal_001)") in out
+    assert (paths.qc / "tissue_dice.csv").read_text().splitlines()[1:] == [
+        "normal_001,0.6667,1.0000,0.5000", "normal_002,1.0000,1.0000,1.0000", "normal_003,0.8000,0.6667,1.0000"]
 
 
 @pytest.mark.parametrize("argv, mode", [([], "range"), (["--fetch", "range"], "range"),
