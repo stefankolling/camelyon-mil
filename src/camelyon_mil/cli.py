@@ -152,10 +152,11 @@ def _qc_tumour(paths, any_mask: bool = False) -> int:
         f.write("slide_id,mask_method,lesions,tumour_mm2,pct_in_mask,pct_in_tiles,lesions_missed\n")
         f.writelines(f"{r.slide_id},{r.mask_method},{r.lesions},{r.tumour_mm2:.4f},{r.pct_in_mask:.2f},"
                      f"{r.pct_in_tiles:.2f},{r.lesions_missed}\n" for r in rows)
-    print(f"{'slide':10} {'mask method':15} {'lesions':>7} {'tumour mm²':>10} {'% in mask':>9} {'% in tiles':>10} "
+    w = max([len("mask method")] + [len(r.mask_method) for r in rows])
+    print(f"{'slide':10} {'mask method':{w}} {'lesions':>7} {'tumour mm²':>10} {'% in mask':>9} {'% in tiles':>10} "
           f"{'missed':>6}")
     for r in rows:
-        print(f"{r.slide_id:10} {r.mask_method:15} {r.lesions:7d} {r.tumour_mm2:10.3f} {r.pct_in_mask:9.1f} "
+        print(f"{r.slide_id:10} {r.mask_method:{w}} {r.lesions:7d} {r.tumour_mm2:10.3f} {r.pct_in_mask:9.1f} "
               f"{r.pct_in_tiles:10.1f} {r.lesions_missed:6d}")
     if rows:
         missed = [(r.slide_id, r.lesions_missed) for r in rows if r.lesions_missed]
