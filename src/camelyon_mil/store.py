@@ -84,12 +84,19 @@ def is_complete(path: Path) -> bool:
         return False
 
 
+def _decode(v):
+    return json.loads(v) if isinstance(v, str) else (v.item() if isinstance(v, np.generic) else v)
+
+
 def read_attrs(path: Path) -> dict:
     with h5py.File(path, "r") as f:
-        out = {}
-        for k, v in f.attrs.items():
-            out[k] = json.loads(v) if isinstance(v, str) else (v.item() if isinstance(v, np.generic) else v)
-        return out
+        return {k: _decode(v) for k, v in f.attrs.items()}
+
+
+def read_attr(path: Path, key: str, default=None):
+    """One attr, decoded as read_attrs does, or default if the file does not have it."""
+    with h5py.File(path, "r") as f:
+        return _decode(f.attrs[key]) if key in f.attrs else default
 
 
 def read_coords(path: Path) -> tuple[np.ndarray, float]:

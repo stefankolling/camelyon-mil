@@ -82,8 +82,9 @@ def test_run_jobs_skips_done_records_failures_and_cleans_up(tmp_path):
     assert keep.exists()                                          # protected
 
 
-def test_a_feature_file_made_with_another_tissue_mask_is_extracted_again(tmp_path):
-    """The pilot files record no mask method (made with the Otsu mask): a run never mixes them with new ones."""
+def test_a_feature_file_made_with_another_tissue_mask_is_moved_aside_and_extracted_again(tmp_path):
+    """The pilot files record no mask method (made with the Otsu mask): they leave features/c16 before the run
+    fetches anything, so a failed re-extraction cannot leave one there."""
     paths = project_paths(tmp_path)
     jobs = runner.plan_jobs([_rec(f"tumor_{i:03d}") for i in range(4)], paths, "c16")
     _complete(jobs[0].out_path)                                   # the current mask: done
@@ -94,24 +95,43 @@ def test_a_feature_file_made_with_another_tissue_mask_is_extracted_again(tmp_pat
     failures.write_text("slide_id,stage,error,time\ntumor_000,extract,x,t\ntumor_002,extract,x,t\n")
     runner._prune_failures(failures, jobs)
     assert _failure_rows(failures) == [("tumor_002", "extract")]  # tumor_002 is not done: its row stays
+    c16 = paths.features / "c16"
     extracted, logs = [], []
 
     def fake_extract(job):
+        assert not job.out_path.exists()                          # the old file left before the extraction
         extracted.append(job.slide_id)
-        _complete(job.out_path)                                   # write_slide replaces the old file atomically
+        if job.slide_id == "tumor_002":
+            raise ValueError("bad slide")
+        _complete(job.out_path)
         return {"n_tiles": 1, "tiles_per_s": 1.0}
 
     summary = runner.run_jobs(jobs, fake_extract, failures, log=logs.append,
                               prefetch_fn=_scripted_prefetch({}, []))
     assert extracted == ["tumor_001", "tumor_002", "tumor_003"]
-    assert (summary.done, summary.skipped, summary.failed) == (3, 1, 0)
-    assert "tumor_001: extracted again: its tissue mask method changed from otsu_floor05 to clam_sat8_med7" in logs
-    assert "tumor_002: extracted again: its tissue mask method changed from none recorded to clam_sat8_med7" in logs
+    assert (summary.done, summary.skipped, summary.failed) == (2, 1, 1)
+    assert (f"tumor_001: extracted again: its tissue mask method changed from otsu_floor05 to {MASK_METHOD}; "
+            "the old file is now superseded/tumor_001.otsu_floor05.h5") in logs
+    assert (f"tumor_002: extracted again: its tissue mask method changed from none recorded to {MASK_METHOD}; "
+            "the old file is now superseded/tumor_002.unknown.h5") in logs
     assert "3 to do (2 of them for the new tissue mask), 1 already complete" in logs
-    assert all(store.read_attrs(j.out_path)["mask_method"] == MASK_METHOD for j in jobs)
-    assert sorted(p.name for p in jobs[0].out_path.parent.iterdir()) == [j.out_path.name for j in jobs]
-    assert all(runner.is_done(j.out_path) for j in jobs)
+    assert sorted(p.name for p in c16.iterdir()) == ["superseded", "tumor_000.h5", "tumor_001.h5", "tumor_003.h5"]
+    assert all(runner.is_done(c16 / f"tumor_00{i}.h5") for i in (0, 1, 3))      # the failed one left nothing
+    old = {p.name: store.read_attrs(p).get("mask_method") for p in (c16 / "superseded").iterdir()}
+    assert old == {"tumor_001.otsu_floor05.h5": "otsu_floor05", "tumor_002.unknown.h5": None}
+    assert runner.superseded_path(c16 / "x.h5", "a/b c") == c16 / "superseded" / "x.a_b_c.h5"
 
+
+def test_a_mask_covering_most_of_the_image_gets_a_warning(tmp_path):
+    paths = project_paths(tmp_path)
+    jobs = runner.plan_jobs([_rec("tumor_001"), _rec("tumor_002")], paths, "c16")
+    fraction = {"tumor_001": 0.59, "tumor_002": 0.75}
+    logs = []
+    runner.run_jobs(jobs, lambda j: {"n_tiles": 1, "tiles_per_s": 1.0, "mask_fraction": fraction[j.slide_id]},
+                    paths.logs / "f.csv", log=logs.append, prefetch_fn=_scripted_prefetch({}, []))
+    warnings = [m for m in logs if "warning" in m]
+    assert warnings == ["[2/2] tumor_002: warning: the tissue mask covers 75 % of the mask-level image (over 60 %): "
+                        "check that glass was not taken for tissue (cm qc-tissue precision, the contact sheet)"]
 
 def test_the_manifest_md5_and_size_reach_the_download_check_and_the_hdf5_attrs(tmp_path):
     (job,) = runner.plan_jobs([_rec("tumor_001", md5="abc123", size=2_149_030_366)], project_paths(tmp_path), "c16")

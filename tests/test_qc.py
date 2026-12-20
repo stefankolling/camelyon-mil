@@ -7,7 +7,7 @@ import torch
 from helpers import synthetic_he
 from PIL import Image
 
-from camelyon_mil import extract, qc, slide, stain, store
+from camelyon_mil import config, extract, qc, slide, stain, store
 
 
 def test_dice_basic_cases():
@@ -191,7 +191,7 @@ def _asap_xml(path, annotations):
     return path
 
 
-def _coverage_slide(tmp_path, mask_method="clam_sat8_med7"):
+def _coverage_slide(tmp_path, mask_method=config.MASK_METHOD):
     """A 2400 × 1600 µm slide at 0.5 µm/px, its mask at 16 µm/px: tissue left of x = 1600 µm, kept tiles (112 µm)
     over x < 1120 µm and y < 672 µm. Three lesions: A inside both, with a hole excluded; B outside both, partly
     excluded; C in the mask, a corner of it in the tiles."""
@@ -216,7 +216,7 @@ def test_tumour_coverage_counts_area_in_the_mask_and_tiles_and_the_lesions_no_ti
     h5, xml = _coverage_slide(tmp_path)
     cov = qc.slide_tumour_coverage(h5, xml)
     total = 210_000 + 240_000 + 250_000                                          # µm², exclusions subtracted
-    assert (cov.slide_id, cov.mask_method, cov.lesions, cov.lesions_missed) == ("tumor_001", "clam_sat8_med7", 3, 1)
+    assert (cov.slide_id, cov.mask_method, cov.lesions, cov.lesions_missed) == ("tumor_001", config.MASK_METHOD, 3, 1)
     assert cov.tumour_mm2 == pytest.approx(total / 1e6, rel=0.03)
     assert cov.pct_in_mask == pytest.approx(100 * (210_000 + 250_000) / total, abs=1.0)
     assert cov.pct_in_tiles == pytest.approx(100 * (210_000 + 220 * 272) / total, abs=1.0)

@@ -5,6 +5,8 @@ import contextlib
 import csv
 import dataclasses
 import functools
+import os
+import re
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -12,12 +14,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .bucket import object_url
-from .config import MASK_METHOD, MAX_CONSECUTIVE_DOWNLOAD_FAILURES, NET_MAX_OUTAGE_S, Paths
+from .config import MASK_FRACTION_WARN, MASK_METHOD, MAX_CONSECUTIVE_DOWNLOAD_FAILURES, NET_MAX_OUTAGE_S, Paths
 from .extract import ExtractOptions, extract_slide
 from .fetch import FetchItem, NetworkUnavailable, Prefetcher
 from .manifest import SlideRecord
 from .sparse import fetch_attrs, fetch_slide, sidecar_path
-from .store import is_complete, read_attrs
+from .store import is_complete, read_attr
 
 
 @dataclass(frozen=True)
@@ -56,10 +58,19 @@ def pilot_ids(records: list[SlideRecord]) -> set[str]:
 
 
 def is_done(path: Path) -> bool:
-    """The feature file is complete and was made with the current tissue mask (config.MASK_METHOD). run_jobs extracts
-    a file made with another mask, or recording none (the pilot's, from before the mask method was recorded), again:
-    one run's features never mix two masks."""
-    return is_complete(path) and read_attrs(path).get("mask_method") == MASK_METHOD
+    """The feature file is complete and was made with the current tissue mask (config.MASK_METHOD). A complete file
+    made with another mask, or recording none (the pilot's, from before the mask method was recorded), is not done:
+    run_jobs moves it to superseded/ and extracts the slide again."""
+    return is_complete(path) and read_attr(path, "mask_method") == MASK_METHOD
+
+
+SUPERSEDED = "superseded"     # features/<set>/superseded/: files made with an earlier tissue mask, kept for reference
+
+
+def superseded_path(out_path: Path, mask_method: str | None) -> Path:
+    """features/<set>/superseded/<id>.<its mask method, or "unknown">.h5: where a file made with another mask goes."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "_", mask_method) if mask_method else "unknown"
+    return out_path.parent / SUPERSEDED / f"{out_path.stem}.{tag}.h5"
 
 
 class RunStopped(RuntimeError):
@@ -138,7 +149,12 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
              max_consecutive_failures: int = MAX_CONSECUTIVE_DOWNLOAD_FAILURES,
              fetch_mode: str = "range") -> RunSummary:
     """Download and extract every job not done (is_done); a failed slide is recorded in failures_csv and skipped.
-    A complete feature file made with another tissue mask is extracted again, and write_slide replaces it atomically.
+
+    A complete feature file made with another tissue mask is moved to superseded/ (superseded_path) before anything
+    is downloaded, then the slide is extracted again. So from the start of a run, the out_path of each of its jobs
+    holds a file made with the current mask or nothing, even if the re-extraction fails or the run stops. Files of
+    slides outside `jobs` (e.g. a run with --only) are not touched; the QC commands skip those made otherwise.
+    A slide whose mask covers more than MASK_FRACTION_WARN of its mask-level image gets a warning line.
 
     fetch_mode "range" fetches a sparse copy of each slide, "whole" the whole file (fetch_options); a slide in
     keep_ids is always fetched whole and stays on disk.
@@ -150,13 +166,16 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
     _prune_failures(failures_csv, jobs)
     pending, remask = [], 0
     for j in jobs:
-        if is_complete(j.out_path):
-            method = read_attrs(j.out_path).get("mask_method")
-            if method == MASK_METHOD:
-                summary.skipped += 1
-                continue
+        if is_done(j.out_path):
+            summary.skipped += 1
+            continue
+        if is_complete(j.out_path):                        # made with another tissue mask
+            method = read_attr(j.out_path, "mask_method")
+            old = superseded_path(j.out_path, method)
+            old.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(j.out_path, old)
             log(f"{j.slide_id}: extracted again: its tissue mask method changed from {method or 'none recorded'} "
-                f"to {MASK_METHOD}")
+                f"to {MASK_METHOD}; the old file is now {SUPERSEDED}/{old.name}")
             remask += 1
         pending.append(j)
     log(f"{len(pending)} to do" + (f" ({remask} of them for the new tissue mask)" if remask else "")
@@ -183,6 +202,10 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
                 per_slide = (time.time() - t0) / (k + 1)
                 eta_h = per_slide * (len(pending) - k - 1) / 3600
                 log(f"{tag}: {stats['n_tiles']} tiles, {stats['tiles_per_s']} tiles/s, ETA {eta_h:.1f} h")
+                if stats.get("mask_fraction", 0.0) > MASK_FRACTION_WARN:
+                    log(f"{tag}: warning: the tissue mask covers {100 * stats['mask_fraction']:.0f} % of the "
+                        f"mask-level image (over {100 * MASK_FRACTION_WARN:.0f} %): check that glass was not taken "
+                        "for tissue (cm qc-tissue precision, the contact sheet)")
                 summary.done += 1
             except Exception as e:  # recorded and skipped; KeyboardInterrupt still stops the run
                 summary.failed += 1

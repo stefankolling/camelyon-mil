@@ -61,9 +61,9 @@ class ExtractOptions:
 
 # Every attr extract_slide writes. extra_attrs must not reuse one (tests check the list stays complete).
 CORE_ATTRS = frozenset({
-    "slide_id", "level", "level_mpp", "mask_mpp", "mask_method", "tile_um", "tile_px", "n_tiles", "phikon_revision",
-    "metadata", "code_version", "code_commit", "macenko", "macenko_error", "macenko_failed", "hed_views", "seconds",
-    "timings",
+    "slide_id", "level", "level_mpp", "mask_mpp", "mask_method", "mask_fraction", "tile_um", "tile_px", "n_tiles",
+    "phikon_revision", "metadata", "code_version", "code_commit", "macenko", "macenko_error", "macenko_failed",
+    "hed_views", "seconds", "timings",
 }) | RESERVED_ATTRS
 
 
@@ -169,6 +169,7 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
     attrs: dict = {
         "slide_id": slide_id, "level": level, "level_mpp": lmpp,          # mpp0: set by write_slide
         "mask_mpp": mask_mpp, "mask_method": MASK_METHOD,     # runner.is_done: a file made otherwise is redone
+        "mask_fraction": float(mask.mean()),                    # the share of the mask-level image that is tissue
         "tile_um": TILE_UM, "tile_px": TILE_PX, "n_tiles": n,
         "phikon_revision": getattr(encoders.get("phikon"), "revision", "unknown"),   # what was actually loaded
         "metadata": reader.metadata(), "code_version": __version__, "code_commit": code_commit(),
@@ -246,4 +247,5 @@ def extract_slide(slide_path: Path | str, slide_id: str, out_path: Path, encoder
     write_slide(out_path, coords0=grid.coords0, tile_size0=grid.tile_size0, mpp0=reader.mpp0, features=feats,
                 thumbnail=thumb, tissue_mask=mask, attrs=attrs, tiles_jpeg=jpegs)
     return {"slide_id": slide_id, "n_tiles": n, "seconds": round(seconds, 1),
-            "tiles_per_s": round(n / seconds, 1), "macenko_error": mac_error, "timings": attrs["timings"]}
+            "tiles_per_s": round(n / seconds, 1), "macenko_error": mac_error, "timings": attrs["timings"],
+            "mask_fraction": attrs["mask_fraction"]}

@@ -87,14 +87,31 @@ def test_the_threshold_is_a_parameter():
     assert not tissue.tissue_mask(img, sat_threshold=0.1).any()
 
 
-def test_the_mask_method_names_the_parameters():
+def test_the_mask_method_names_every_parameter():
     """A parameter change must rename the method, or run_jobs would keep feature files made with the old mask."""
-    assert config.SAT_THRESHOLD == 8 / 255 and config.MEDIAN_PX == 7
-    assert config.MASK_METHOD == f"clam_sat{round(config.SAT_THRESHOLD * 255)}_med{config.MEDIAN_PX}"
+    assert config.MASK_METHOD == "clam_sat8_med7_min64_fill_16um"
+    assert config.SAT_THRESHOLD * 255 == 8 and "_sat8_" in config.MASK_METHOD
+    assert config.MEDIAN_PX == 7 and "_med7_" in config.MASK_METHOD
+    assert config.MIN_OBJECT_PX == 64 and "_min64_" in config.MASK_METHOD
+    assert config.MASK_UM_PER_PX == 16.0 and config.MASK_METHOD.endswith("_fill_16um")    # holes always filled
     defaults = inspect.signature(tissue.tissue_mask).parameters
     assert defaults["sat_threshold"].default == config.SAT_THRESHOLD
     assert defaults["median_px"].default == config.MEDIAN_PX
+    assert defaults["min_object_px"].default == config.MIN_OBJECT_PX
+    for fn in (tissue.mask_level, tissue.mask_level_image):
+        assert inspect.signature(fn).parameters["um_per_px"].default == config.MASK_UM_PER_PX
+    assert set(defaults) == {"rgb", "sat_threshold", "median_px", "min_object_px"}   # a new one belongs in the name
 
+
+def test_glass_just_below_the_threshold_is_excluded_and_tissue_just_above_it_kept():
+    """The margin on some scanners: their glass reaches a saturation of 0.027-0.030 (docs/notes/tissue-mask.md)."""
+    img = np.full((60, 120, 3), 255, np.uint8)
+    img[:, :60] = _hsv_pixels(np.full((60, 60), 0.028), np.full((60, 60), 250.0))      # tinted glass
+    img[10:50, 70:110] = _hsv_pixels(np.full((40, 40), 0.035), np.full((40, 40), 250.0))  # very pale tissue
+    sat = rgb2hsv(img)[..., 1]
+    assert sat[:, :60] == pytest.approx(0.028, abs=0.001) and sat[30, 90] == pytest.approx(0.036, abs=0.001)
+    mask = tissue.tissue_mask(img)
+    assert not mask[:, :60].any() and mask[10:50, 70:110].mean() > 0.97
 
 def test_grid_tile_size_follows_micrometres():
     mask = np.ones((10, 10), bool)

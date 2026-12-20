@@ -5,14 +5,14 @@ import numpy as np
 from scipy import ndimage
 from skimage.color import rgb2hsv
 
-from .config import MASK_UM_PER_PX, MEDIAN_PX, SAT_THRESHOLD
+from .config import MASK_UM_PER_PX, MEDIAN_PX, MIN_OBJECT_PX, SAT_THRESHOLD
 from .slide import SlideReader, level_mpp, pick_level
 
 MAX_MASK_LEVEL_PX = 200_000_000   # 600 MB as RGB: a slide without a coarse level is refused, not swapped
 
 
 def tissue_mask(rgb: np.ndarray, sat_threshold: float = SAT_THRESHOLD, median_px: int = MEDIAN_PX,
-                min_object_px: int = 64) -> np.ndarray:
+                min_object_px: int = MIN_OBJECT_PX) -> np.ndarray:
     """CLAM's tissue threshold (Lu et al., Nat Biomed Eng 2021, defaults sthresh=8, mthresh=7; config.MASK_METHOD):
     the HSV saturation (0–1), median-filtered over median_px × median_px pixels, above sat_threshold (8/255); then
     holes filled and specks of fewer than min_object_px pixels removed, as before (not CLAM's closing and contour
@@ -23,8 +23,9 @@ def tissue_mask(rgb: np.ndarray, sat_threshold: float = SAT_THRESHOLD, median_px
     tumour of tumor_004, 6 of whose 7 lesions lay outside every kept tile (docs/notes/tissue-mask.md).
 
     Holes are filled, so unstained areas enclosed by tissue count as tissue: lumens (vessels, sinuses, the glands
-    of a metastasis) and enclosed fat. Fat open to the background of the slide is not filled. The tile grid's 25%
-    tissue fraction then decides which tiles are kept, so a tile of enclosed fat is encoded too."""
+    of a metastasis) and enclosed fat. So does glass enclosed between tissue pieces that touch (on test_001 most of
+    the filled area is glass). Fat open to the background of the slide is not filled. The tile grid's 25% tissue
+    fraction then decides which tiles are kept, so a tile of enclosed fat or glass is encoded too."""
     sat = rgb2hsv(rgb)[..., 1]
     if median_px > 1:
         sat = ndimage.median_filter(sat, size=median_px)
@@ -36,6 +37,7 @@ def tissue_mask(rgb: np.ndarray, sat_threshold: float = SAT_THRESHOLD, median_px
         keep[0] = False
         mask = keep[labels]
     return mask
+
 
 class MaskLevelError(ValueError):
     """The slide has no level coarse enough for the tissue mask."""

@@ -12,10 +12,14 @@ TARGET_MPP = 0.5           # µm per pixel fed to the encoders
 TILE_PX = 224              # = TILE_UM / TARGET_MPP
 MIN_TISSUE_FRACTION = 0.25
 MASK_UM_PER_PX = 16.0      # resolution of the tissue mask
-# The tissue mask (tissue.py; docs/notes/tissue-mask.md): CLAM's defaults (Lu et al. 2021: sthresh=8, mthresh=7)
+# The tissue mask (tissue.py; docs/notes/tissue-mask.md): CLAM's threshold (Lu et al. 2021: sthresh=8, mthresh=7)
 SAT_THRESHOLD = 8 / 255    # a pixel is tissue above this HSV saturation (0-1 scale), after the median filter
 MEDIAN_PX = 7              # edge of the median filter, in mask pixels (~112 µm at 16 µm/px)
-MASK_METHOD = "clam_sat8_med7"   # recorded in every feature file; the runner re-extracts a file made otherwise
+MIN_OBJECT_PX = 64         # specks of fewer mask pixels are removed (after the holes are filled)
+# Recorded in every feature file; the runner extracts a file made with another method again. Built from every
+# parameter of the mask, so changing one renames the method: "clam_sat8_med7_min64_fill_16um".
+MASK_METHOD = f"clam_sat{round(SAT_THRESHOLD * 255)}_med{MEDIAN_PX}_min{MIN_OBJECT_PX}_fill_{MASK_UM_PER_PX:g}um"
+MASK_FRACTION_WARN = 0.6   # the runner warns when the mask covers more of the mask-level image (glass as tissue?)
 BATCH_SIZE = 64            # fixed: MPS recompiles for every new input shape
 REGION_TILES = 8           # region edge in tiles, read in one go
 NUM_WORKERS = 4            # benchmark 2026-12-19: more readers were slower

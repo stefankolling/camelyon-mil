@@ -232,7 +232,7 @@ def test_qc_tumour_reads_only_train_tumour_annotations_and_reports_the_missed_le
     with open(paths.qc / "tumour_coverage.csv") as f:
         rows = list(csv.DictReader(f))
     assert [(r["slide_id"], r["mask_method"], r["lesions"], r["lesions_missed"]) for r in rows] == [
-        ("tumor_001", "clam_sat8_med7", "1", "0"), ("tumor_002", "none", "1", "1")]
+        ("tumor_001", config.MASK_METHOD, "1", "0"), ("tumor_002", "none", "1", "1")]
     assert float(rows[0]["pct_in_tiles"]) == 100.0 and float(rows[1]["pct_in_mask"]) == 100.0
     requested.clear()
     assert cli.main(["qc-tumour"]) == 0                       # the annotations on disk are reused

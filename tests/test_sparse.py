@@ -534,7 +534,7 @@ def test_fetch_attrs_refuse_a_copy_planned_for_other_extraction_options(tmp_path
         sparse.fetch_attrs(dest, extract.ExtractOptions(allow_upsampling=True))
     for method, shown in (("otsu_floor05", "otsu_floor05"), (None, "None")):   # planned with another tissue mask
         sparse._write_sidecar(dest, {k: v for k, v in {**side, "mask_method": method}.items() if v is not None})
-        with pytest.raises(sparse.FetchPlanMismatch, match=f"mask_method={shown}, .*mask_method=clam_sat8_med7"):
+        with pytest.raises(sparse.FetchPlanMismatch, match=f"mask_method={shown}, .*mask_method={config.MASK_METHOD}"):
             sparse.fetch_attrs(dest, extract.ExtractOptions(region_tiles=8))
     sparse._write_sidecar(dest, {"fetch": "whole", "md5_verified": True})          # a whole file reads any region
     assert sparse.fetch_attrs(dest, extract.ExtractOptions(region_tiles=4)) == {"fetch": "whole",
