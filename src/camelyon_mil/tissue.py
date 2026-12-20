@@ -13,9 +13,10 @@ MAX_MASK_LEVEL_PX = 200_000_000   # 600 MB as RGB: a slide without a coarse leve
 
 def tissue_mask(rgb: np.ndarray, sat_threshold: float = SAT_THRESHOLD, median_px: int = MEDIAN_PX,
                 min_object_px: int = 64) -> np.ndarray:
-    """CLAM's tissue segmentation (Lu et al., Nat Biomed Eng 2021, defaults sthresh=8, mthresh=7; config.MASK_METHOD):
+    """CLAM's tissue threshold (Lu et al., Nat Biomed Eng 2021, defaults sthresh=8, mthresh=7; config.MASK_METHOD):
     the HSV saturation (0–1), median-filtered over median_px × median_px pixels, above sat_threshold (8/255); then
-    holes filled and specks of fewer than min_object_px pixels removed. median_px=1 skips the filter.
+    holes filled and specks of fewer than min_object_px pixels removed, as before (not CLAM's closing and contour
+    filters). median_px=1 skips the filter.
 
     It replaced saturation above Otsu's threshold (at least 0.05) after the 20-slide pilot: Otsu's threshold is set by
     the dark, saturated lymph node, and the pale tissue around it fell below it, including the pale infiltrating

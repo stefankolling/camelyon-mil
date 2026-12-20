@@ -64,7 +64,7 @@ All data come from the AWS open-data bucket `s3://camelyon-dataset` (public, CC0
 | `manifest` | One table of all slides: ID, dataset, hospital, patient, label, size, MD5 | bucket listing, `reference.csv`, `stages.csv`, `checksums.md5` → `manifest.csv`. Test labels go into a sealed file that only `evaluate` opens. |
 | `split` | CAMELYON17 split by patient: per hospital 5 adaptation / 15 held-out, stratified by node status (pN ≥ pN1mi), fixed seed | manifest → `c17_split.csv` (stamped with the SAP) |
 | `fetch` | Parallel ranged download (8 streams), MD5 check, prefetch the next 2 slides, delete after use | slide ID → local file |
-| `tissue` | Tissue mask: saturation, Otsu with a floor, holes filled, at ~16 µm/px. A tile is kept if ≥ 25% of it is tissue | slide → mask, tile grid in µm |
+| `tissue` | Tissue mask: saturation, Otsu with a floor, holes filled, at ~16 µm/px. A tile is kept if ≥ 25% of it is tissue. *2026-12-20: Otsu replaced by CLAM's saturation threshold (median 7 px, > 8/255) after the pilot; see `docs/notes/tissue-mask.md`* | slide → mask, tile grid in µm |
 | `extract` | Read large regions, cut 112 µm tiles, resize to 224 px, encode in fixed fp16 batches of 64. Variants: raw (Phikon-v2 + ResNet-50), Macenko (Phikon-v2), 4 HED-augmented views (Phikon-v2, CAMELYON16 training slides only). Keeps the C16 test tiles as JPEG | slide → one HDF5 file per slide |
 | `mil` | Gated ABMIL and the mean-pool model; outer 5-fold CV with an inner early-stopping split; 5-fold ensemble | features, labels → models, out-of-fold predictions |
 | `adapt` | Pooled logistic recalibration; fine-tuning for a fixed 10 epochs at half the learning rate | model + adaptation features → adapted models |
@@ -130,7 +130,7 @@ All data come from the AWS open-data bucket `s3://camelyon-dataset` (public, CC0
 2. The manifest reproduces the documented counts (§2).
 3. **Hospital mapping:** scanner and µm/px from each slide's metadata settle which `center` index is which hospital, in both datasets.
 4. **CAMELYON16/17 overlap:** perceptual hashes of thumbnails. CAMELYON17 patients with a near-duplicate CAMELYON16 slide move from held-out to excluded, and this is reported. The rule is fixed in the SAP.
-5. **Tissue detection:** Dice against the official masks on all 399 CAMELYON16 slides, plus a contact sheet of all ~900 thumbnails with their masks, skimmed once.
+5. **Tissue detection:** Dice against the official masks on all 399 CAMELYON16 slides, plus a contact sheet of all ~900 thumbnails with their masks, skimmed once. *2026-12-20: the gate is now tumour coverage (every annotated lesion of the CAMELYON16 train tumour slides touched by a kept tile, `cm qc-tumour`); Dice, precision and recall are reported descriptively. See `docs/notes/tissue-mask.md`.*
 6. **Exclusions:** only for technical failure (unreadable file, no tissue found), never because of appearance after predictions have been seen.
 
 All of these go into a generated data-validation report.

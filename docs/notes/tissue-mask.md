@@ -1,0 +1,122 @@
+# Tissue mask: CLAM's saturation threshold replaces Otsu
+
+Task 16, 2026-12-20, after the 20-slide pilot. Status: prepared on branch `feat/plan1-clam-mask` as the
+recommended option; the owner has not chosen yet. Code: `src/camelyon_mil/tissue.py` (the mask),
+`src/camelyon_mil/qc.py` and `cm qc-tumour` / `cm qc-tissue` (the checks). Tests: `tests/test_tissue_grid.py`,
+`tests/test_qc.py`, `tests/test_cli.py`, `tests/test_runner.py`.
+
+This change was made before any model was trained and before the SAP was written, on QC data only: the
+official CAMELYON16 tissue masks (`background_tissue/`, which hold no labels) and the public annotations of the
+CAMELYON16 train tumour slides. No test label and no test annotation was read.
+
+## The pilot finding
+
+The pilot ran end to end (20 done, 0 failed), but its tissue mask failed the QC. The mask was the HSV saturation
+above max(Otsu, 0.05), holes filled, specks under 64 px removed. Against the official masks (`cm qc-tissue`):
+
+- Dice: median 0.576, min 0.153 (normal_008).
+- Precision (our mask inside the official one): median 0.998, min 0.957. What we called tissue was tissue.
+- Recall (the official tissue we found): median 0.405, min 0.083 (normal_008). We missed most of it.
+
+The overlays show what was missed: mostly pale perinodal fat and loose connective tissue.
+
+The check that matters is whether the kept tiles cover the annotated tumour. `cm qc-tumour` on the 8 pilot
+tumour slides (train annotations; the pilot files, made with the old mask):
+
+| Slide | Lesions | Tumour mm² | % in mask | % in tiles | Lesions missed |
+|---|---|---|---|---|---|
+| tumor_001 | 2 | 0.684 | 100.0 | 100.0 | 0 |
+| tumor_002 | 1 | 0.060 | 90.0 | 97.3 | 0 |
+| tumor_003 | 13 | 0.435 | 99.1 | 99.9 | 0 |
+| **tumor_004** | 7 | 1.977 | 40.7 | **51.3** | **6** |
+| tumor_005 | 4 | 0.147 | 99.7 | 99.8 | 0 |
+| tumor_006 | 5 | 0.147 | 98.2 | 98.6 | 0 |
+| tumor_007 | 8 | 0.153 | 98.8 | 98.4 | 0 |
+| tumor_008 | 7 | 0.041 | 100.0 | 100.0 | 0 |
+
+On **tumor_004, 6 of its 7 lesions lay entirely outside the kept tiles**, and only 51 % of its tumour area was in
+tiles. The tumour infiltrates a pale, loosely cellular area. Its saturation is below Otsu's threshold on that
+slide (0.139), and the threshold is set by the dark, saturated lymph node. A metastasis the tiles do not cover
+cannot be detected, whatever the model. The other 7 slides were at 97–100 %.
+
+## Variants measured
+
+On the 20 stored thumbnails (the mask level, ~16 µm/px), against the official masks; tiles from the 112 µm grid
+with the 25 % tissue rule; lesions from the 8 tumour slides' train annotations:
+
+| Variant | Median Dice | Min Dice | Median precision | Median recall | Tiles × | Normal slides × | Tumour lesions missed (8 slides) |
+|---|---|---|---|---|---|---|---|
+| current (Otsu, floor .05) | 0.576 | 0.153 | 0.998 | 0.405 | 1.00 | 1.00 | 6 |
+| fixed sat > .05 | 0.730 | 0.232 | 0.974 | 0.579 | 1.42 | 1.52 | 1 |
+| fixed sat > .03 | 0.800 | 0.320 | 0.941 | 0.685 | 1.74 | 1.99 | 0 |
+| **CLAM (median 7, sat > 8/255)** | 0.790 | 0.305 | 0.958 | 0.664 | 1.63 | 1.84 | **0** (100 % area) |
+
+## The decision
+
+The mask now uses CLAM's saturation threshold with its default parameters (Lu et al., "Data-efficient and weakly
+supervised computational pathology on whole-slide images", Nat Biomed Eng 2021; `sthresh=8`, `mthresh=7`, no
+Otsu):
+
+1. the HSV saturation, on the 0–1 scale;
+2. a median filter over 7 × 7 mask pixels (~112 µm), which removes isolated saturated pixels (dust, noise);
+3. tissue where the filtered saturation is above 8/255 (0.031);
+4. holes filled: unstained areas enclosed by tissue count as tissue (lumens, sinuses, enclosed fat);
+5. specks under 64 px removed.
+
+Steps 4 and 5 are the post-processing the Otsu mask had. The parameters are `config.SAT_THRESHOLD`,
+`config.MEDIAN_PX` and the method's name `config.MASK_METHOD = "clam_sat8_med7"`.
+
+What is taken from CLAM is the threshold step only. CLAM's patching script (`create_patches_fp.py`, defaults
+`sthresh=8, mthresh=7, close=4, use_otsu=False` and `a_t=100, a_h=16, max_n_holes=8`) then closes the mask and
+filters its contours and holes by area; those steps are not used here. CLAM thresholds OpenCV's 8-bit saturation
+(`> 8`, so ≥ 9/255 after rounding); this mask thresholds the 0–1 saturation at 8/255, which is about 0.002 more
+inclusive. The coverage numbers below were measured with exactly this mask.
+
+Why CLAM rather than a fixed threshold: it covers all annotated tumour, as sat > .03 does, with fewer tiles
+(1.63× rather than 1.74×) and a higher precision, and it is a published default used widely, not a threshold
+tuned on this pilot. Sat > .05 still misses a lesion.
+
+With the CLAM mask recomputed from the pilot thumbnails, `qc.tumour_coverage` finds all 47 lesions touched by a
+kept tile and 100.0 % of the tumour area in tiles on all 8 slides. Dice median 0.790 (min 0.305, normal_008),
+precision median 0.958 (min 0.871, test_001), recall median 0.664 (min 0.185, normal_008).
+
+The cost is tiles: 117,445 → 191,421 on the pilot (1.63×; normal slides 1.84×). tumor_108 goes from 10,557 to
+27,839 tiles (2.6×): the new mask keeps the wide perinodal fat around its four nodes. Extraction time grows about
+with the tiles, and the range fetch reads more: tumor_108's sparse copy is 19.1 % of the file, from 14.2 %.
+
+## The QC criterion
+
+The plan's criterion, a median Dice ≥ 0.85 against the official masks, was miscalibrated. No saturation
+threshold reaches it, because the official masks also count very pale fat, which is close to the colour of
+glass (normal_008 with the CLAM mask: what is still missed is that fat).
+
+The criterion now is: **every annotated lesion of the CAMELYON16 train tumour slides is touched by a kept tile**
+(`cm qc-tumour`: 0 lesions missed). The % of tumour area in the tiles is reported with it. Dice, precision and
+recall (`cm qc-tissue`) are reported descriptively, not as a gate. Only train annotations are used:
+`qc.annotation_key` and `qc.read_annotation` refuse any slide ID that is not `tumor_NNN`, so a `test_*`
+annotation, which would reveal the test labels, is never requested, read or stored.
+
+How `cm qc-tumour` measures, per slide: groups `Tumor`, `_0` and `_1` are tumour, `Exclusion` and `_2` are
+subtracted; the tumour is rasterised at 4 × the mask resolution (~4 µm/px); a raster pixel is in the tiles when
+it overlaps a kept tile; a lesion is missed when none of its tumour pixels is in a tile. The reference script of
+the pilot gave the same numbers, except tumor_002's tiles (98.0 % there, 97.3 % here: it drew each tile one
+pixel larger).
+
+## No mixing of masks
+
+Every feature file records `mask_method`. `cm extract` counts a complete file as done only if it records the
+current method; a file made with another mask, or recording none (the 20 pilot files), is logged and extracted
+again, and the atomic write replaces it. A sparse slide copy records the mask it was planned with, and is
+fetched again for another one.
+
+## Known limits
+
+- **The glass margin is small on some slides.** The median-filtered saturation of the glass (99th percentile) is
+  0.016–0.025 on 17 pilot slides, but 0.027 on tumor_108, 0.030 on test_004 and 0.030 on test_001, against a
+  threshold of 0.031. A slide whose glass is tinted a little more would turn background into tissue. The
+  precision of `cm qc-tissue` and the contact sheet show it.
+- **Filled holes can be glass.** Where tissue pieces touch, the glass they enclose is filled: on test_001 the
+  filled area is 95 % glass, and adds 3.8 % tiles. Over the 20 pilot slides, filling adds 2.5 % tiles. CLAM itself
+  keeps large holes as holes; this mask keeps the post-processing of the Otsu mask, as decided.
+- Pen marks, debris and the edge of the cover glass are kept as tissue when saturated, as before (CLAM's
+  defaults have no pen filter).

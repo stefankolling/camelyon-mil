@@ -3233,3 +3233,27 @@ After the failed pilot (the network in the neighbour's flat gives 2–6 MB/s wit
 - The runner fetches kept slides (tumor_108) whole and passes each job's `region_tiles` and `allow_upsampling` to the fetch.
 - A layout the fetch does not handle (tifffile or OpenSlide cannot read or plan it, another vendor, an unmappable level) falls back to the whole file, MD5-checked.
 - Details, the integrity argument and the measurements: `docs/notes/range-reads.md`.
+
+---
+
+## Addendum: Task 16 — tissue mask = CLAM's saturation threshold, plus a tumour-coverage QC (pilot finding 2026-12-20)
+
+Prepared on branch `feat/plan1-clam-mask` as the recommended option; the owner has not chosen yet. Details and
+numbers: `docs/notes/tissue-mask.md`.
+- **Why.** The pilot's mask (saturation above max(Otsu, 0.05)) gave a median Dice of 0.576: precision ~1.0, recall
+  0.41. On tumor_004, 6 of 7 annotated lesions (pale infiltrating tumour, below the Otsu threshold of 0.139 that
+  the dark node sets) lay outside every kept tile; 51 % of its tumour area was in tiles.
+- **The mask** (`tissue.tissue_mask`): CLAM's threshold step with its defaults (Lu et al. 2021, `sthresh=8`,
+  `mthresh=7`): the HSV saturation median-filtered over 7 px, above 8/255, then holes filled and specks under 64 px
+  removed as before. `config.SAT_THRESHOLD`, `config.MEDIAN_PX`, `config.MASK_METHOD = "clam_sat8_med7"`. On the
+  pilot thumbnails: 0 of 47 lesions missed, 1.63× the tiles; tumor_108 27,839 tiles (was 10,557).
+- **No mixing.** `extract_slide` writes `mask_method`. `run_jobs` counts a file as done only if it records the
+  current method (`runner.is_done`); the 20 pilot files record none and are extracted again. A sparse copy's
+  sidecar records the mask it was planned with.
+- **Task 14 Step 6's criterion is replaced.** Median Dice ≥ 0.85 was miscalibrated: the official masks count very
+  pale fat, and no saturation threshold reaches 0.85. The criterion is now: every annotated lesion of the
+  CAMELYON16 train tumour slides is touched by a kept tile (`cm qc-tumour`, 0 missed). Dice, precision and recall
+  (`cm qc-tissue`) are reported descriptively.
+- **`cm qc-tumour`** reads only `tumor_NNN` annotations (`qc.annotation_key`, `qc.read_annotation` refuse any
+  other ID): the test annotations would reveal the test labels. Table: `data/qc/tumour_coverage.csv`.
+- The change was made before any model training and before the SAP, on QC data only.

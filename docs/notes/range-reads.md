@@ -122,6 +122,10 @@ readable sidecar claims nothing: `fetch = "unknown"`, `md5_verified = false`.
 
 ## Measured on tumor_108 (2,149,030,366 B, Philips, 9 levels of 512 px JPEG tiles)
 
+The table below was measured with the Otsu tissue mask. With CLAM's mask (Task 16, `docs/notes/tissue-mask.md`)
+tumor_108 keeps 27,839 tiles instead of 10,557, and its sparse copy is 409,518,978 B in 175 requests (19.1 % of
+the file).
+
 | Part | Bytes |
 |---|---|
 | Metadata ranges: header, 9 IFDs, every out-of-line tag value | 1,131,235 |
