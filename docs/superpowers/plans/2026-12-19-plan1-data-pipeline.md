@@ -3245,11 +3245,14 @@ numbers: `docs/notes/tissue-mask.md`.
   the dark node sets) lay outside every kept tile; 51 % of its tumour area was in tiles.
 - **The mask** (`tissue.tissue_mask`): CLAM's threshold step with its defaults (Lu et al. 2021, `sthresh=8`,
   `mthresh=7`): the HSV saturation median-filtered over 7 px, above 8/255, then holes filled and specks under 64 px
-  removed as before. `config.SAT_THRESHOLD`, `config.MEDIAN_PX`, `config.MASK_METHOD = "clam_sat8_med7"`. On the
-  pilot thumbnails: 0 of 47 lesions missed, 1.63× the tiles; tumor_108 27,839 tiles (was 10,557).
-- **No mixing.** `extract_slide` writes `mask_method`. `run_jobs` counts a file as done only if it records the
-  current method (`runner.is_done`); the 20 pilot files record none and are extracted again. A sparse copy's
-  sidecar records the mask it was planned with.
+  removed as before. `config.SAT_THRESHOLD`, `config.MEDIAN_PX`, `config.MIN_OBJECT_PX`, and the name built from
+  every parameter, `config.MASK_METHOD = "clam_sat8_med7_min64_fill_16um"`. On the pilot thumbnails
+  (`docs/notes/mask_variants.py`): 0 of 47 lesions missed, 1.63× the tiles; tumor_108 27,839 tiles (was 10,557).
+- **No mixing.** `extract_slide` writes `mask_method` and `mask_fraction` (the runner warns above 0.6). `run_jobs`
+  counts a file as done only if it records the current method (`runner.is_done`); before fetching, it moves each
+  file of its jobs made otherwise (the 20 pilot files record none) to `features/<set>/superseded/`, then extracts
+  the slide again. `cm qc-tissue` and `cm qc-tumour` skip files made otherwise, with a warning (`--any-mask`
+  includes them). A sparse copy's sidecar records the mask it was planned with.
 - **Task 14 Step 6's criterion is replaced.** Median Dice ≥ 0.85 was miscalibrated: the official masks count very
   pale fat, and no saturation threshold reaches 0.85. The criterion is now: every annotated lesion of the
   CAMELYON16 train tumour slides is touched by a kept tile (`cm qc-tumour`, 0 missed). Dice, precision and recall
