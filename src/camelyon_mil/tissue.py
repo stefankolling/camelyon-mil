@@ -4,25 +4,30 @@ from __future__ import annotations
 import numpy as np
 from scipy import ndimage
 from skimage.color import rgb2hsv
-from skimage.filters import threshold_otsu
 
-from .config import MASK_UM_PER_PX
+from .config import MASK_UM_PER_PX, MEDIAN_PX, SAT_THRESHOLD
 from .slide import SlideReader, level_mpp, pick_level
 
 MAX_MASK_LEVEL_PX = 200_000_000   # 600 MB as RGB: a slide without a coarse level is refused, not swapped
 
 
-def tissue_mask(rgb: np.ndarray, sat_floor: float = 0.05, min_object_px: int = 64) -> np.ndarray:
-    """Tissue = saturation above Otsu's threshold (at least sat_floor), holes filled, specks removed.
+def tissue_mask(rgb: np.ndarray, sat_threshold: float = SAT_THRESHOLD, median_px: int = MEDIAN_PX,
+                min_object_px: int = 64) -> np.ndarray:
+    """CLAM's tissue segmentation (Lu et al., Nat Biomed Eng 2021, defaults sthresh=8, mthresh=7; config.MASK_METHOD):
+    the HSV saturation (0–1), median-filtered over median_px × median_px pixels, above sat_threshold (8/255); then
+    holes filled and specks of fewer than min_object_px pixels removed. median_px=1 skips the filter.
+
+    It replaced saturation above Otsu's threshold (at least 0.05) after the 20-slide pilot: Otsu's threshold is set by
+    the dark, saturated lymph node, and the pale tissue around it fell below it, including the pale infiltrating
+    tumour of tumor_004, 6 of whose 7 lesions lay outside every kept tile (docs/notes/tissue-mask.md).
 
     Holes are filled, so unstained areas enclosed by tissue count as tissue: lumens (vessels, sinuses, the glands
     of a metastasis) and enclosed fat. Fat open to the background of the slide is not filled. The tile grid's 25%
     tissue fraction then decides which tiles are kept, so a tile of enclosed fat is encoded too."""
     sat = rgb2hsv(rgb)[..., 1]
-    thr = sat_floor
-    if sat.max() > sat.min():
-        thr = max(float(threshold_otsu(sat)), sat_floor)
-    mask = ndimage.binary_fill_holes(sat > thr)
+    if median_px > 1:
+        sat = ndimage.median_filter(sat, size=median_px)
+    mask = ndimage.binary_fill_holes(sat > sat_threshold)
     labels, n = ndimage.label(mask)
     if n:
         sizes = np.bincount(labels.ravel())
@@ -30,7 +35,6 @@ def tissue_mask(rgb: np.ndarray, sat_floor: float = 0.05, min_object_px: int = 6
         keep[0] = False
         mask = keep[labels]
     return mask
-
 
 class MaskLevelError(ValueError):
     """The slide has no level coarse enough for the tissue mask."""

@@ -1,8 +1,13 @@
+import inspect
+
 import numpy as np
 import pytest
 from helpers import synthetic_he
+from scipy import ndimage
+from skimage.color import rgb2hsv
+from skimage.filters import threshold_otsu
 
-from camelyon_mil import grid, slide, tissue
+from camelyon_mil import config, grid, slide, tissue
 
 
 def test_tissue_mask_finds_the_stained_ellipse_and_drops_specks():
@@ -25,6 +30,70 @@ def test_tissue_mask_fills_holes():
 def test_tissue_mask_ignores_blank_and_black():
     assert not tissue.tissue_mask(np.full((50, 50, 3), 255, np.uint8)).any()
     assert not tissue.tissue_mask(np.zeros((50, 50, 3), np.uint8)).any()
+
+
+def _hsv_pixels(sat: np.ndarray, value: np.ndarray) -> np.ndarray:
+    """RGB pixels of the given HSV saturation and value: red is the maximum, green the minimum (pink-purple)."""
+    return np.clip(np.round(np.stack([value, value * (1 - sat), value * (1 - 0.6 * sat)], -1)), 0, 255).astype(np.uint8)
+
+
+def _node_with_pale_tissue():
+    """The pilot finding (tumor_004): a dark, saturated node; apart from it, pale tissue (saturation 0.06–0.12);
+    glass (saturation < 0.02) around both. Returns the image and the two regions."""
+    rng = np.random.default_rng(0)
+    h, w = 120, 240
+    sat, value = rng.uniform(0.0, 0.015, (h, w)), np.full((h, w), 238.0)
+    dark, pale = np.zeros((h, w), bool), np.zeros((h, w), bool)
+    dark[10:110, 10:130] = True
+    pale[30:90, 160:225] = True
+    sat[dark], value[dark] = rng.uniform(0.45, 0.75, dark.sum()), rng.uniform(150, 200, dark.sum())
+    sat[pale], value[pale] = rng.uniform(0.06, 0.12, pale.sum()), rng.uniform(220, 235, pale.sum())
+    return _hsv_pixels(sat, value), dark, pale
+
+
+def test_the_mask_keeps_pale_tissue_that_otsu_dropped():
+    img, dark, pale = _node_with_pale_tissue()
+    glass = ~dark & ~pale
+    sat = rgb2hsv(img)[..., 1]
+    assert sat[glass].max() < 0.02 and 0.05 < sat[pale].min() and sat[pale].max() < 0.13
+    mask = tissue.tissue_mask(img)
+    assert mask[dark].mean() > 0.99 and mask[pale].mean() > 0.98 and not mask[glass].any()
+    assert mask[ndimage.binary_erosion(pale, iterations=3)].all()   # the median rounds only the corners
+    # Why Otsu was replaced: the dark node sets the threshold, and the pale tissue lies below it
+    otsu = max(float(threshold_otsu(sat)), 0.05)
+    assert otsu > np.median(sat[pale]) and (sat[pale] > otsu).mean() < 0.01
+
+
+def test_the_median_filter_removes_isolated_salt_noise():
+    rng = np.random.default_rng(1)
+    img = np.full((100, 100, 3), 240, np.uint8)
+    salt = rng.random((100, 100)) < 0.05                     # isolated saturated pixels on glass
+    img[salt] = (200, 60, 150)
+    assert not tissue.tissue_mask(img, min_object_px=0).any()           # the median alone removes them
+    assert tissue.tissue_mask(img, median_px=1, min_object_px=0)[salt].all()   # without it they are tissue
+
+
+def test_specks_that_survive_the_median_are_removed():
+    img = synthetic_he(200, 300)
+    img[5:12, 5:12] = (150, 60, 140)                         # 7 × 7 px: the 7 px median keeps most of it
+    assert tissue.tissue_mask(img, min_object_px=0)[5:12, 5:12].any()
+    assert not tissue.tissue_mask(img)[5:12, 5:12].any()     # under 64 px: removed
+
+
+def test_the_threshold_is_a_parameter():
+    img = np.full((40, 40, 3), 240, np.uint8)
+    img[10:30, 10:30] = _hsv_pixels(np.full((20, 20), 0.06), np.full((20, 20), 230.0))
+    assert tissue.tissue_mask(img)[20, 20]
+    assert not tissue.tissue_mask(img, sat_threshold=0.1).any()
+
+
+def test_the_mask_method_names_the_parameters():
+    """A parameter change must rename the method, or run_jobs would keep feature files made with the old mask."""
+    assert config.SAT_THRESHOLD == 8 / 255 and config.MEDIAN_PX == 7
+    assert config.MASK_METHOD == f"clam_sat{round(config.SAT_THRESHOLD * 255)}_med{config.MEDIAN_PX}"
+    defaults = inspect.signature(tissue.tissue_mask).parameters
+    assert defaults["sat_threshold"].default == config.SAT_THRESHOLD
+    assert defaults["median_px"].default == config.MEDIAN_PX
 
 
 def test_grid_tile_size_follows_micrometres():
@@ -70,8 +139,9 @@ def test_grid_on_tumor_108_is_plausible(tumor_108):
     r = slide.open_slide(tumor_108)
     thumb, mask_mpp = tissue.mask_level_image(r)
     g = grid.make_grid(r.level_dimensions[0], r.mpp0, tissue.tissue_mask(thumb), mask_mpp)
-    # benchmark: 12,961 tiles of 101 µm, so about 10,600 tiles of 112 µm
-    assert 8_000 < len(g) < 14_000
+    # 27,839 tiles: CLAM's mask keeps the pale perinodal fat around the four nodes. The Otsu mask before it kept
+    # the nodes alone: 10,557 tiles (benchmark: 12,961 tiles of 101 µm). docs/notes/tissue-mask.md
+    assert 24_000 < len(g) < 32_000
 
 
 class _BigLevels:
