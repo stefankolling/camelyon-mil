@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import tifffile
+import torch
 from scipy.ndimage import gaussian_filter
 
 from camelyon_mil import config
@@ -31,6 +32,17 @@ def synthetic_he(h: int, w: int, seed: int = 0, he: np.ndarray | None = None,
     rgb = 240.0 * np.exp(-np.einsum("ck,khw->chw", he, conc)) - 1
     rgb[:, ~inside] = 255
     return np.clip(np.round(rgb), 0, 255).astype(np.uint8).transpose(1, 2, 0)
+
+
+class StubEncoder:
+    """Mean and standard deviation per colour channel: cheap, and sensitive to every pixel."""
+    name = "stub"
+    dim = 6
+    revision = "stub-revision"
+
+    def __call__(self, x_uint8):
+        x = x_uint8.float().cpu() / 255
+        return torch.cat([x.mean(dim=(2, 3)), x.std(dim=(2, 3))], 1)
 
 
 class FakeResp:

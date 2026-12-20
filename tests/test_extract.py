@@ -5,21 +5,10 @@ import subprocess
 import numpy as np
 import pytest
 import torch
-from helpers import synthetic_he
+from helpers import StubEncoder, synthetic_he
 
 import camelyon_mil
 from camelyon_mil import extract, slide, stain, store, tiles
-
-
-class StubEncoder:
-    """Mean and standard deviation per colour channel: cheap, and sensitive to every pixel."""
-    name = "stub"
-    dim = 6
-    revision = "stub-revision"
-
-    def __call__(self, x_uint8):
-        x = x_uint8.float().cpu() / 255
-        return torch.cat([x.mean(dim=(2, 3)), x.std(dim=(2, 3))], 1)
 
 
 def _factory(img, mpp0, _path=None):
