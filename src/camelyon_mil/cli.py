@@ -33,8 +33,12 @@ def build_parser() -> argparse.ArgumentParser:
     qt = sub.add_parser("qc-tissue", help="Dice, precision and recall against the official CAMELYON16 masks, "
                                           "plus a contact sheet")
     qt.add_argument("--only", nargs="+", default=None)
-    sub.add_parser("qc-tumour", help="annotated tumour of the CAMELYON16 train slides inside the tissue mask and "
-                                     "the kept tiles (never a test annotation)")
+    qm = sub.add_parser("qc-tumour", help="annotated tumour of the CAMELYON16 train slides inside the tissue mask "
+                                          "and the kept tiles (never a test annotation)")
+    for q in (qt, qm):
+        q.add_argument("--any-mask", action="store_true",
+                       help="also check feature files made with another tissue mask (skipped by default), e.g. to "
+                            "compare the masks; the rows record each file's mask_method")
     qa = sub.add_parser("qc-augment", help="gallery: raw, Macenko and HED views for one slide")
     qa.add_argument("slide_id", nargs="?", default="tumor_108")
     return ap
@@ -95,18 +99,39 @@ def _download_reason(e: OSError) -> str:
     return f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else repr(e)
 
 
-def _qc_tumour(paths) -> int:
+def _current_mask_only(h5s: list, any_mask: bool) -> list:
+    """The feature files made with the current tissue mask (config.MASK_METHOD); each other one gets a warning line
+    naming it and is skipped, or kept with any_mask. The QC figures then never mix two masks unasked."""
+    from .config import MASK_METHOD
+    from .store import read_attr
+    kept, other = [], []
+    for p in h5s:
+        method = read_attr(p, "mask_method")
+        if method == MASK_METHOD:
+            kept.append(p)
+            continue
+        print(f"warning: {p.stem} was made with the tissue mask {method or 'none recorded'}, not {MASK_METHOD}: "
+              + ("included (--any-mask)" if any_mask else "skipped"))
+        (kept if any_mask else other).append(p)
+    if other:
+        print(f"skipped {len(other)} feature files made with another tissue mask: `cm extract` extracts them again "
+              "(or pass --any-mask to include them)")
+    return kept
+
+
+def _qc_tumour(paths, any_mask: bool = False) -> int:
     """`cm qc-tumour`: tumour coverage of the complete CAMELYON16 train tumour slides (docs/notes/tissue-mask.md).
     Only tumor_NNN annotations are requested or read: qc.annotation_key and qc.read_annotation refuse any other."""
     from .bucket import download_small
-    from .qc import annotation_key, is_train_tumour, slide_tumour_coverage
+    from .qc import AnnotationError, annotation_key, is_train_tumour, slide_tumour_coverage
     from .store import is_complete
     h5s = sorted(p for p in (paths.features / "c16").glob("*.h5") if is_train_tumour(p.stem) and is_complete(p))
+    h5s = _current_mask_only(h5s, any_mask)
     if not h5s:
-        print(f"no complete CAMELYON16 train tumour slides in {paths.features / 'c16'}: run `cm extract --set c16` "
-              "first")
+        print(f"no complete CAMELYON16 train tumour slides made with the current tissue mask in "
+              f"{paths.features / 'c16'}: run `cm extract --set c16` first")
         return 1
-    rows, skipped = [], []
+    rows, skipped, unreadable = [], [], []
     for p in h5s:
         xml = paths.qc / "annotations" / f"{p.stem}.xml"
         try:
@@ -116,7 +141,11 @@ def _qc_tumour(paths) -> int:
             print(f"{p.stem}: no annotation file ({_download_reason(e)}), skipped")
             skipped.append(p.stem)
             continue
-        rows.append(slide_tumour_coverage(p, xml))
+        try:
+            rows.append(slide_tumour_coverage(p, xml))
+        except AnnotationError as e:              # the other slides are still measured and written
+            print(f"{p.stem}: unreadable annotation ({e}), skipped")
+            unreadable.append(p.stem)
     out = paths.qc / "tumour_coverage.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w") as f:
@@ -139,6 +168,8 @@ def _qc_tumour(paths) -> int:
         print(line)
     if skipped:
         print(f"skipped {len(skipped)} slides without an annotation file: {', '.join(skipped)}")
+    if unreadable:
+        print(f"skipped {len(unreadable)} slides with an unreadable annotation: {', '.join(unreadable)}")
     print(f"table: {out}")
     return 0
 
@@ -194,16 +225,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "qc-tissue":
         from .bucket import download_small
         from .qc import contact_sheet, official_mask_key, tissue_agreement
-        from .store import is_complete
+        from .store import is_complete, read_attr
         h5s = sorted(p for p in (paths.features / "c16").glob("*.h5") if is_complete(p))
         if args.only:
             if missing := sorted(set(args.only) - {p.stem for p in h5s}):
                 parser.error(f"no complete CAMELYON16 feature file for: {', '.join(missing)}")
             h5s = [p for p in h5s if p.stem in set(args.only)]
+        h5s = _current_mask_only(h5s, args.any_mask)
         if not h5s:
-            print(f"no complete slides in {paths.features / 'c16'}: run `cm extract --set c16` first")
+            print(f"no complete slides made with the current tissue mask in {paths.features / 'c16'}: "
+                  "run `cm extract --set c16` first")
             return 1
-        rows, skipped = [], []
+        rows, skipped, methods = [], [], {}
         for p in h5s:
             official = paths.qc / "official_masks" / f"{p.stem}_tissue.tif"
             try:
@@ -214,10 +247,11 @@ def main(argv: list[str] | None = None) -> int:
                 skipped.append(p.stem)
                 continue
             rows.append((p.stem, tissue_agreement(p, official)))
+            methods[p.stem] = read_attr(p, "mask_method") or "none"
         (paths.qc / "tissue_dice.csv").parent.mkdir(parents=True, exist_ok=True)
         with open(paths.qc / "tissue_dice.csv", "w") as f:
-            f.write("slide_id,dice,precision,recall\n"
-                    + "".join(f"{s},{a.dice:.4f},{a.precision:.4f},{a.recall:.4f}\n" for s, a in rows))
+            f.write("slide_id,mask_method,dice,precision,recall\n"
+                    + "".join(f"{s},{methods[s]},{a.dice:.4f},{a.precision:.4f},{a.recall:.4f}\n" for s, a in rows))
         sheet = contact_sheet(h5s, paths.qc / "contact_sheet_c16.png")
         if rows:
             (dm, dmin, dworst), (pm, pmin, pworst), (rm, rmin, rworst) = (
@@ -231,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "qc-tumour":
-        return _qc_tumour(paths)
+        return _qc_tumour(paths, args.any_mask)
 
     if args.cmd == "qc-augment":
         from .qc import augmentation_sheet

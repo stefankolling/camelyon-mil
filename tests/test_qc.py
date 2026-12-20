@@ -21,7 +21,6 @@ def test_dice_basic_cases():
     assert qc.dice(np.zeros((2, 2), bool), np.zeros((2, 2), bool)) == 1.0
 
 
-
 def test_agreement_tells_the_direction_of_the_error():
     official = np.zeros((10, 10), bool)
     official[:, :8] = True                          # 80 px of tissue
@@ -241,7 +240,13 @@ def test_annotation_groups_follow_camelyon16(tmp_path):
     ann = qc.read_annotation(xml)
     assert [p[2, 0] for p in ann.tumour] == [2, 4, 6] and [p[2, 0] for p in ann.exclusion] == [8, 10]
     _asap_xml(xml, [("Metastasis", _box(0, 0, 1, 1))])
-    with pytest.raises(ValueError, match="unknown annotation group 'Metastasis'"):
+    with pytest.raises(qc.AnnotationError, match="unknown annotation group 'Metastasis'"):
+        qc.read_annotation(xml)
+    _asap_xml(xml, [("Tumor", [("12,5", 3)])])
+    with pytest.raises(qc.AnnotationError, match="'Annotation 0' is not a number"):
+        qc.read_annotation(xml)
+    xml.write_text("<ASAP_Annotations><Annotations>")
+    with pytest.raises(qc.AnnotationError, match="not XML"):
         qc.read_annotation(xml)
 
 
@@ -252,11 +257,12 @@ def test_annotations_of_anything_but_a_train_tumour_slide_are_refused(tmp_path, 
     assert not qc.is_train_tumour(slide_id)
     with pytest.raises(qc.AnnotationRefused, match="would reveal the hidden test labels"):
         qc.annotation_key(slide_id)
-    tmp_path.joinpath("x").mkdir()
-    path = tmp_path / "x" / f"{slide_id.replace('/', '_')}.xml"
-    _asap_xml(path, [("Tumor", _box(0, 0, 1, 1))])          # refused before it is opened
+    missing = tmp_path / f"{slide_id.replace('/', '_')}.xml"
+    assert not missing.exists()                              # refused before it is opened: no FileNotFoundError
     with pytest.raises(qc.AnnotationRefused):
-        qc.read_annotation(path)
+        qc.read_annotation(missing)
+    with pytest.raises(FileNotFoundError):                   # whereas a train tumour slide's file is opened
+        qc.read_annotation(tmp_path / "tumor_001.xml")
 
 
 def test_the_annotation_key_of_a_train_tumour_slide():

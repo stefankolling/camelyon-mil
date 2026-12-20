@@ -69,7 +69,6 @@ def tissue_dice(h5_path: Path, official_mask_path: Path) -> float:
     return tissue_agreement(h5_path, official_mask_path).dice
 
 
-
 # ---------------------------------------------------------------- tumour coverage (CAMELYON16 train annotations)
 
 TUMOUR_GROUPS = frozenset({"Tumor", "_0", "_1"})         # CAMELYON16's ASAP annotation groups
@@ -81,6 +80,11 @@ _TRAIN_TUMOUR_ID = re.compile(r"tumor_\d{3}")
 class AnnotationRefused(ValueError):
     """An annotation of a slide other than a CAMELYON16 train tumour slide was asked for. This module reads no
     hidden label: tests/test_manifest.py allows only config, bucket and manifest to name their directory."""
+
+
+class AnnotationError(ValueError):
+    """An annotation file that cannot be read as CAMELYON16's ASAP XML: not XML, a coordinate that is not a number,
+    or an unknown group."""
 
 
 def is_train_tumour(slide_id: str) -> bool:
@@ -109,20 +113,29 @@ class Annotation:
 
 
 def read_annotation(path: Path) -> Annotation:
-    """An ASAP annotation file (CAMELYON16): groups Tumor, _0 and _1 are tumour, Exclusion and _2 are subtracted;
-    any other group raises ValueError. The file must be named after a train tumour slide (AnnotationRefused,
-    raised before it is opened)."""
+    """An ASAP annotation file (CAMELYON16): groups Tumor, _0 and _1 are tumour, Exclusion and _2 are subtracted.
+    The file must be named after a train tumour slide (AnnotationRefused, raised before it is opened). A file that
+    cannot be read raises AnnotationError (any other group, a coordinate that is not a number, not XML)."""
     _require_train_tumour(Path(path).stem)
+    name = Path(path).name
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError as e:
+        raise AnnotationError(f"{name}: not XML ({e})") from e
     tumour, exclusion = [], []
-    for a in ET.parse(path).getroot().iter("Annotation"):
+    for a in root.iter("Annotation"):
         group = a.get("PartOfGroup")
-        pts = np.array([(float(c.get("X")), float(c.get("Y"))) for c in a.iter("Coordinate")], float).reshape(-1, 2)
+        try:
+            pts = np.array([(float(c.get("X")), float(c.get("Y"))) for c in a.iter("Coordinate")],
+                           float).reshape(-1, 2)
+        except (TypeError, ValueError) as e:
+            raise AnnotationError(f"{name}: a coordinate of {a.get('Name')!r} is not a number ({e})") from e
         if group in TUMOUR_GROUPS:
             tumour.append(pts)
         elif group in EXCLUSION_GROUPS:
             exclusion.append(pts)
         else:
-            raise ValueError(f"{Path(path).name}: unknown annotation group {group!r}")
+            raise AnnotationError(f"{name}: unknown annotation group {group!r}")
     return Annotation(tumour, exclusion)
 
 
@@ -211,6 +224,7 @@ def slide_tumour_coverage(h5_path: Path, annotation_path: Path, factor: int = RA
     n, mm2, in_mask, in_tiles, missed = tumour_coverage(read_annotation(annotation_path), mask, attrs["mask_mpp"],
                                                         coords0, tile_size0, attrs["mpp0"], factor)
     return TumourCoverage(Path(h5_path).stem, attrs.get("mask_method") or "none", n, mm2, in_mask, in_tiles, missed)
+
 
 def _grid_sheet(cells: list[Image.Image], cols: int, cell_w: int, cell_h: int) -> Image.Image:
     rows = math.ceil(len(cells) / cols)

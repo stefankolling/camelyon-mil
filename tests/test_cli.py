@@ -123,7 +123,8 @@ def test_qc_tissue_skips_and_reports_slides_whose_mask_download_fails(tmp_path, 
     for sid in ("normal_001", "normal_002", "normal_003"):
         store.write_slide(paths.features / "c16" / f"{sid}.h5", coords0=np.zeros((1, 2)), tile_size0=1.0,
                           mpp0=0.25, features={"phikon_raw": np.zeros((1, 4))},
-                          thumbnail=np.full((40, 60, 3), 200, np.uint8), tissue_mask=mask, attrs={})
+                          thumbnail=np.full((40, 60, 3), 200, np.uint8), tissue_mask=mask,
+                          attrs={"mask_method": config.MASK_METHOD})
     official = paths.qc / "official_masks" / "normal_001_tissue.tif"
     official.parent.mkdir(parents=True)
     tifffile.imwrite(official, mask.astype(np.uint8))
@@ -138,8 +139,8 @@ def test_qc_tissue_skips_and_reports_slides_whose_mask_download_fails(tmp_path, 
     out = capsys.readouterr().out
     assert "1 slides: median Dice 1.000" in out
     assert "skipped 2 slides without an official mask: normal_002, normal_003" in out
-    assert (paths.qc / "tissue_dice.csv").read_text() == ("slide_id,dice,precision,recall\n"
-                                                          "normal_001,1.0000,1.0000,1.0000\n")
+    assert (paths.qc / "tissue_dice.csv").read_text() == ("slide_id,mask_method,dice,precision,recall\n"
+                                                          f"normal_001,{config.MASK_METHOD},1.0000,1.0000,1.0000\n")
 
 
 def test_qc_tissue_reports_precision_and_recall(tmp_path, monkeypatch, capsys):
@@ -161,8 +162,10 @@ def test_qc_tissue_reports_precision_and_recall(tmp_path, monkeypatch, capsys):
     assert "3 slides: median Dice 0.800, min 0.667 (normal_001)" in out
     assert ("precision (ours inside the official mask): median 1.000, min 0.667 (normal_003); "
             "recall (the official tissue we find): median 1.000, min 0.500 (normal_001)") in out
+    m = config.MASK_METHOD
     assert (paths.qc / "tissue_dice.csv").read_text().splitlines()[1:] == [
-        "normal_001,0.6667,1.0000,0.5000", "normal_002,1.0000,1.0000,1.0000", "normal_003,0.8000,0.6667,1.0000"]
+        f"normal_001,{m},0.6667,1.0000,0.5000", f"normal_002,{m},1.0000,1.0000,1.0000",
+        f"normal_003,{m},0.8000,0.6667,1.0000"]
 
 
 @pytest.mark.parametrize("argv, mode", [([], "range"), (["--fetch", "range"], "range"),
@@ -211,7 +214,7 @@ def test_qc_tumour_reads_only_train_tumour_annotations_and_reports_the_missed_le
     c16 = paths.features / "c16"
     mask = np.ones((40, 60), bool)
     for sid in ("normal_001", "test_001", "tumor_001", "tumor_002", "tumor_003"):
-        _feature_file(c16 / f"{sid}.h5", mask, mask_method=None if sid == "tumor_002" else config.MASK_METHOD)
+        _feature_file(c16 / f"{sid}.h5", mask)
     (c16 / "tumor_004.h5.tmp").write_bytes(b"incomplete")
     requested = []
 
@@ -232,7 +235,7 @@ def test_qc_tumour_reads_only_train_tumour_annotations_and_reports_the_missed_le
     with open(paths.qc / "tumour_coverage.csv") as f:
         rows = list(csv.DictReader(f))
     assert [(r["slide_id"], r["mask_method"], r["lesions"], r["lesions_missed"]) for r in rows] == [
-        ("tumor_001", config.MASK_METHOD, "1", "0"), ("tumor_002", "none", "1", "1")]
+        ("tumor_001", config.MASK_METHOD, "1", "0"), ("tumor_002", config.MASK_METHOD, "1", "1")]
     assert float(rows[0]["pct_in_tiles"]) == 100.0 and float(rows[1]["pct_in_mask"]) == 100.0
     requested.clear()
     assert cli.main(["qc-tumour"]) == 0                       # the annotations on disk are reused
@@ -245,3 +248,55 @@ def test_qc_tumour_without_train_tumour_slides_says_so(tmp_path, monkeypatch, ca
     monkeypatch.setattr(bucket, "download_small", lambda key, dest: pytest.fail(f"requested {key}"))
     assert cli.main(["qc-tumour"]) == 1
     assert "no complete CAMELYON16 train tumour slides" in capsys.readouterr().out
+
+
+def test_both_qc_commands_skip_files_made_with_another_tissue_mask_unless_asked(tmp_path, monkeypatch, capsys):
+    """A pilot file (no mask method recorded) or a file of an older mask never mixes into the figures unasked."""
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    paths = config.project_paths(tmp_path)
+    mask = np.ones((40, 60), bool)
+    methods = {"tumor_001": config.MASK_METHOD, "tumor_002": None, "tumor_003": "clam_sat8_med7"}
+    for sid, method in methods.items():
+        _feature_file(paths.features / "c16" / f"{sid}.h5", mask, mask_method=method)
+        official = paths.qc / "official_masks" / f"{sid}_tissue.tif"
+        official.parent.mkdir(parents=True, exist_ok=True)
+        tifffile.imwrite(official, mask.astype(np.uint8))
+        bucket._write_atomic(paths.qc / "annotations" / f"{sid}.xml", _annotation(10, 10, 200, 200))
+    monkeypatch.setattr(bucket, "download_small", lambda key, dest: pytest.fail(f"requested {key}"))
+    m = config.MASK_METHOD
+    for cmd, csv_name in (("qc-tissue", "tissue_dice.csv"), ("qc-tumour", "tumour_coverage.csv")):
+        assert cli.main([cmd]) == 0
+        out = capsys.readouterr().out
+        assert f"warning: tumor_002 was made with the tissue mask none recorded, not {m}: skipped" in out
+        assert f"warning: tumor_003 was made with the tissue mask clam_sat8_med7, not {m}: skipped" in out
+        assert "skipped 2 feature files made with another tissue mask" in out
+        with open(paths.qc / csv_name) as f:
+            assert [(r["slide_id"], r["mask_method"]) for r in csv.DictReader(f)] == [("tumor_001", m)]
+        assert cli.main([cmd, "--any-mask"]) == 0
+        out = capsys.readouterr().out
+        assert f"warning: tumor_002 was made with the tissue mask none recorded, not {m}: included (--any-mask)" in out
+        with open(paths.qc / csv_name) as f:
+            assert [(r["slide_id"], r["mask_method"]) for r in csv.DictReader(f)] == [
+                ("tumor_001", m), ("tumor_002", "none"), ("tumor_003", "clam_sat8_med7")]
+    (paths.features / "c16" / "tumor_001.h5").unlink()
+    assert cli.main(["qc-tumour"]) == 1
+    assert "no complete CAMELYON16 train tumour slides made with the current tissue mask" in capsys.readouterr().out
+
+
+def test_qc_tumour_skips_a_slide_with_an_unreadable_annotation_and_measures_the_rest(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    paths = config.project_paths(tmp_path)
+    for sid in ("tumor_001", "tumor_002", "tumor_003"):
+        _feature_file(paths.features / "c16" / f"{sid}.h5", np.ones((40, 60), bool))
+    ann = paths.qc / "annotations"
+    bucket._write_atomic(ann / "tumor_001.xml", _annotation(10, 10, 200, 200))
+    bucket._write_atomic(ann / "tumor_002.xml", b"<ASAP_Annotations><Annotations>")          # cut short
+    bucket._write_atomic(ann / "tumor_003.xml", _annotation(10, 10, 200, 200).replace(b'"Tumor"', b'"Other"'))
+    monkeypatch.setattr(bucket, "download_small", lambda key, dest: pytest.fail(f"requested {key}"))
+    assert cli.main(["qc-tumour"]) == 0
+    out = capsys.readouterr().out
+    assert "tumor_002: unreadable annotation (tumor_002.xml: not XML" in out
+    assert "tumor_003: unreadable annotation (tumor_003.xml: unknown annotation group 'Other'), skipped" in out
+    assert "skipped 2 slides with an unreadable annotation: tumor_002, tumor_003" in out
+    with open(paths.qc / "tumour_coverage.csv") as f:
+        assert [r["slide_id"] for r in csv.DictReader(f)] == ["tumor_001"]
