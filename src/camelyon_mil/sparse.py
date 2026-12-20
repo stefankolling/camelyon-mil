@@ -5,11 +5,17 @@ else is a hole, which APFS does not store. OpenSlide therefore decodes exactly t
 file, and extract_slide reads the copy as if it were the whole file. What is fetched:
 1. the TIFF metadata: the header, every IFD and every tag value stored outside its IFD entry;
 2. every tile of the tissue-mask level and of every coarser level (whole pages: they are small);
-3. at the extraction level, the tiles that extraction's region reads touch (plan_slide, then RegionTiles).
+3. at the extraction level, the tiles that extraction's region reads touch (plan_slide, then RegionTiles);
+4. the rest of every tile, on any tiled page, that 1–3 left partly fetched.
 
 Every range goes through fetch._fetch_range, so an outage is ridden out exactly as in a whole download, and carries
-If-Match with the ETag of the HEAD, so the object cannot change between ranges. A tile that was not fetched reads as
-zeros, which OpenSlide refuses ("Not a JPEG file"): a planning mistake fails a slide loudly, never silently.
+If-Match with the ETag of the HEAD, so the object cannot change between ranges.
+
+The invariant: in the finished copy, every tile of every tiled page is either complete (all its bytes, as on the
+server) or entirely absent (all zeros). The 1 MiB metadata blocks cut through tiles at their edges, and a partly
+present tile decodes without an error, with wrong pixels: hence step 4 (_complete_tiles).
+An absent tile is not a JPEG stream, and OpenSlide refuses to decode it ("Not a JPEG file"): a read the planning
+missed fails the slide loudly, never silently. The layout code is in tifflayout.py.
 """
 from __future__ import annotations
 
@@ -20,19 +26,24 @@ import io
 import json
 import logging
 import os
-import struct
 import threading
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from pathlib import Path
-
-import numpy as np
 
 from . import fetch, slide
 from .config import REGION_TILES
-from .extract import NoTissueError, ResolutionError, plan_slide
+from .extract import ExtractOptions, NoTissueError, ResolutionError, plan_slide
 from .fetch import NetPolicy
+from .tifflayout import (
+    SparseLayoutError,
+    TiffLayout,
+    box_tiles,
+    map_levels,
+    page_ranges,
+    parse_layout,
+    partial_tiles,
+)
 from .tiles import RegionTiles
 from .tissue import MAX_MASK_LEVEL_PX, MaskLevelError, mask_level
 
@@ -54,8 +65,8 @@ _SIMPLE_GRID_VENDORS = frozenset({"generic-tiff", "philips"})
 _SLIDE_REFUSALS = (NoTissueError, ResolutionError, MaskLevelError)
 
 
-class SparseLayoutError(RuntimeError):
-    """The slide's layout is not one the sparse fetch handles; fetch_sparse falls back to the whole file."""
+class FetchPlanMismatch(ValueError):
+    """The sparse copy was planned for other extraction options than the job's (sparse.fetch_attrs)."""
 
 
 def coalesce(ranges: Iterable[tuple[int, int]], max_gap: int = 64 * KIB,
@@ -228,148 +239,21 @@ class HttpRangeFile(io.RawIOBase):
         super().close()
 
 
-@dataclass(frozen=True, eq=False)   # compared field by field in the tests: it holds arrays
-class PageLayout:
-    width: int
-    height: int
-    tiled: bool
-    tile_w: int                 # 0 for a page in strips
-    tile_h: int
-    offsets: np.ndarray         # (n,) int64: TileOffsets, or StripOffsets for a page in strips
-    counts: np.ndarray          # (n,) int64: TileByteCounts or StripByteCounts
-
-    @property
-    def tiles_across(self) -> int:
-        return -(-self.width // self.tile_w) if self.tiled else 0
-
-    @property
-    def tiles_down(self) -> int:
-        return -(-self.height // self.tile_h) if self.tiled else 0
-
-
-@dataclass(frozen=True, eq=False)
-class TiffLayout:
-    size: int
-    bigtiff: bool
-    pages: tuple[PageLayout, ...]
-    meta_ranges: tuple[tuple[int, int], ...]   # (offset, length): the header, each IFD, each out-of-line value
-
-
-# Bytes per value of each TIFF field type (TIFF 6.0 and BigTIFF). Unknown types are skipped, as libtiff does.
-_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4, 16: 8, 17: 8, 18: 8}
-
-
-def _read_exact(fh, n: int) -> bytes:
-    data = fh.read(n)
-    if len(data) != n:
-        raise SparseLayoutError(f"the TIFF ends inside a directory ({len(data)} of {n} bytes)")
-    return data
-
-
-def _ifd_ranges(fh, offset: int, bigtiff: bool, order: str, size: int) -> list[tuple[int, int]]:
-    """(offset, length) of one IFD (its entry count, its entries and the next-IFD pointer) and of every value of its
-    entries that does not fit inline: more than 8 bytes in a BigTIFF, more than 4 in a classic TIFF. Read from the
-    raw entries, so tags that tifffile ignores or interprets differently are included too."""
-    count_fmt, count_size, entry_size, inline = ("Q", 8, 20, 8) if bigtiff else ("H", 2, 12, 4)
-    fh.seek(offset)
-    (n,) = struct.unpack(order + count_fmt, _read_exact(fh, count_size))
-    raw = _read_exact(fh, n * entry_size)
-    entry = struct.Struct(order + ("HHQQ" if bigtiff else "HHII"))
-    out = [(offset, count_size + n * entry_size + inline)]          # the next-IFD pointer has the inline size
-    for k in range(n):
-        _code, typ, count, value = entry.unpack_from(raw, k * entry_size)
-        nbytes = count * _TYPE_SIZES.get(typ, 0)
-        if nbytes > inline and value < size:                         # value: the offset of the out-of-line data
-            out.append((value, min(nbytes, size - value)))
-    return out
-
-
-def _parse_layout(fh, size: int) -> TiffLayout:
-    """The layout of a TIFF, parsed with tifffile from a seekable binary stream (a file, or an HttpRangeFile)."""
-    import tifffile
-
-    try:
-        with tifffile.TiffFile(fh) as tf:
-            bigtiff, order = tf.is_bigtiff, tf.byteorder
-            pages, ifds = [], []
-            for page in tf.pages:
-                pages.append(PageLayout(
-                    int(page.imagewidth), int(page.imagelength), bool(page.is_tiled),
-                    int(page.tilewidth), int(page.tilelength),
-                    np.asarray(page.dataoffsets, np.int64), np.asarray(page.databytecounts, np.int64)))
-                ifds.append(int(page.offset))
-        if not pages:
-            raise SparseLayoutError("tifffile finds no page in the slide")
-        meta = [(0, 16 if bigtiff else 8)]
-        for off in ifds:
-            meta += _ifd_ranges(fh, off, bigtiff, order, size)
-    except Exception as e:
-        if getattr(fh, "error", None) is not None:   # the network, not the file: not a layout problem
-            raise fh.error from None
-        if isinstance(e, SparseLayoutError):
-            raise
-        raise SparseLayoutError(f"tifffile cannot parse the slide: {e!r}") from e
-    if getattr(fh, "error", None) is not None:       # swallowed by tifffile: the parse may be incomplete
-        raise fh.error
-    return TiffLayout(size, bigtiff, tuple(pages), tuple(meta))
-
-
 def remote_layout(remote: RemoteFile) -> TiffLayout:
     """The layout of the remote TIFF, parsed with tifffile over an HttpRangeFile: fetches the blocks the parse reads.
-    Raises SparseLayoutError if it is not a TIFF tifffile can parse; network errors propagate unchanged."""
+    Raises SparseLayoutError if it is not a TIFF tifffile can parse. A fetch error comes out unchanged, also when
+    tifffile caught it and carried on: tifffile 2026.12 catches an OSError (NetworkUnavailable, HTTPError) while it
+    walks the IFD chain, logs "invalid offset to page N" and ends the chain there, with pages missing."""
     with HttpRangeFile(remote) as fh:
-        return _parse_layout(fh, remote.size)
-
-
-def file_layout(path: Path | str) -> TiffLayout:
-    """The layout of a local TIFF, parsed exactly as remote_layout parses a remote one."""
-    with open(path, "rb") as fh:
-        return _parse_layout(fh, os.fstat(fh.fileno()).st_size)
-
-
-def _map_levels(level_dims, layout: TiffLayout, vendor: str) -> list[PageLayout]:
-    """The TIFF page behind each OpenSlide level: the tiled page of exactly the level's size. A Philips slide
-    (vendor "philips") stores its levels padded to whole tiles, and OpenSlide clips the padding: there the page may
-    be larger, by less than one tile. Anything but exactly one candidate page per level raises SparseLayoutError."""
-    tiled = [p for p in layout.pages if p.tiled]
-    out = []
-    for k, (w, h) in enumerate(level_dims):
-        cands = [p for p in tiled if (p.width, p.height) == (w, h)]
-        if not cands and vendor == "philips":
-            cands = [p for p in tiled if p.width >= w and p.height >= h
-                     and p.tiles_across == -(-w // p.tile_w) and p.tiles_down == -(-h // p.tile_h)]
-        if len(cands) != 1:
-            raise SparseLayoutError(f"OpenSlide level {k} ({w} × {h} px) matches {len(cands)} tiled TIFF pages, "
-                                    "not exactly one")
-        out.append(cands[0])
-    if len({id(p) for p in out}) != len(out):
-        raise SparseLayoutError("two OpenSlide levels map to the same TIFF page")
-    for k, p in enumerate(out):
-        if len(p.offsets) != p.tiles_across * p.tiles_down or len(p.counts) != len(p.offsets):
-            raise SparseLayoutError(f"level {k}: {len(p.offsets)} tile offsets for a grid of "
-                                    f"{p.tiles_across} × {p.tiles_down} tiles")
-    return out
-
-
-def _page_ranges(page: PageLayout) -> list[tuple[int, int]]:
-    return [(int(o), int(n)) for o, n in zip(page.offsets, page.counts, strict=True) if n > 0]
-
-
-def _box_tiles(boxes: Iterable[tuple[int, int, int, int]], page: PageLayout) -> list[tuple[int, int]]:
-    """(offset, length) of every tile of `page` that OpenSlide may decode to read the integer level boxes
-    (lx, ly, w, h), or any read whose box lies inside one of them (the Macenko sample's single tiles).
-
-    OpenSlide gets a level-0 origin, round(lx · ds), and maps it back to x = round(lx · ds) / ds, which may lie up to
-    0.5 px from lx when the downsample ds is not an integer; it then decodes tile columns floor(x / tw) to
-    ceil((x + w) / tw) - 1 (openslide-grid.c, compute_region). One pixel of slack on each side covers that. Tiles
-    outside the page's tile grid do not exist and are clipped; tiles of zero bytes (sparse) need no fetch."""
-    tw, th, nx, ny = page.tile_w, page.tile_h, page.tiles_across, page.tiles_down
-    need: set[int] = set()
-    for lx, ly, w, h in boxes:
-        c0, c1 = max((lx - 1) // tw, 0), min(-(-(lx + w + 1) // tw), nx)
-        r0, r1 = max((ly - 1) // th, 0), min(-(-(ly + h + 1) // th), ny)
-        need.update(r * nx + c for r in range(r0, r1) for c in range(c0, c1))
-    return [(int(page.offsets[i]), int(page.counts[i])) for i in sorted(need) if page.counts[i] > 0]
+        try:
+            layout = parse_layout(fh, remote.size)
+        except SparseLayoutError:
+            if fh.error is not None:               # the network, not the file: not a layout problem
+                raise fh.error from None
+            raise
+        if fh.error is not None:                   # caught by tifffile: the layout may lack pages
+            raise fh.error
+        return layout
 
 
 def _no_reader():
@@ -389,10 +273,11 @@ def _open(part: Path) -> slide.OpenSlideReader | None:
         raise SparseLayoutError(f"OpenSlide cannot open the slide from its metadata: {e}") from e
 
 
-def _fill(remote: RemoteFile, region_tiles: int, allow_upsampling: bool, n_streams: int, max_gap: int) -> None:
-    """Steps d–h of fetch_sparse: fetch into remote.part what extraction reads. Closes every reader it opens."""
-    layout = remote_layout(remote)
-    remote.ensure(coalesce(layout.meta_ranges, max_gap), n_streams)
+def _fetch_planned(remote: RemoteFile, layout: TiffLayout, region_tiles: int, allow_upsampling: bool,
+                   n_streams: int, max_gap: int) -> None:
+    """Steps e–g of fetch_sparse: the mask level and every coarser level whole, then the extraction-level tiles of
+    the region reads. Returns early on a slide extract_slide refuses. Closes every reader it opens."""
+    import openslide
 
     if (reader := _open(remote.part)) is None:
         return
@@ -401,11 +286,11 @@ def _fill(remote: RemoteFile, region_tiles: int, allow_upsampling: bool, n_strea
         if vendor not in _SIMPLE_GRID_VENDORS:
             raise SparseLayoutError(f"OpenSlide reads the slide as {vendor!r}, not one of "
                                     f"{sorted(_SIMPLE_GRID_VENDORS)}")
-        pages = _map_levels(reader.level_dimensions, layout, vendor)
+        pages = map_levels(reader.level_dimensions, layout, vendor)
         ml = mask_level(reader)
         w, h = reader.level_dimensions[ml]
         if w * h <= MAX_MASK_LEVEL_PX:            # else plan_slide refuses the slide below, without these pages
-            whole = [r for p in pages[ml:] for r in _page_ranges(p)]
+            whole = [r for p in pages[ml:] for r in page_ranges(p)]
             remote.ensure(coalesce(whole, max_gap), n_streams)
 
     if (reader := _open(remote.part)) is None:                       # anew: now with the coarse levels
@@ -415,9 +300,39 @@ def _fill(remote: RemoteFile, region_tiles: int, allow_upsampling: bool, n_strea
             plan = plan_slide(reader, allow_upsampling)
         except _SLIDE_REFUSALS:
             return
+        except openslide.OpenSlideError as e:     # e.g. a coarse tile it cannot decode: the whole file decides
+            raise SparseLayoutError(f"OpenSlide cannot plan the slide from the fetched bytes: {e}") from e
         ds = reader.level_downsamples[plan.level]
     boxes = RegionTiles(_no_reader, plan.grid, plan.level, ds, region_tiles).level_boxes()
-    remote.ensure(coalesce(_box_tiles(boxes, pages[plan.level]), max_gap), n_streams)
+    remote.ensure(coalesce(box_tiles(boxes, pages[plan.level]), max_gap), n_streams)
+
+
+def _complete_tiles(remote: RemoteFile, layout: TiffLayout, n_streams: int) -> list[int]:
+    """Step h of fetch_sparse: fetch the rest of every tile, on every tiled page, that the copy holds in part
+    (tifflayout.partial_tiles), so that each tile is complete or entirely absent. Returns the number of tiles
+    completed per TIFF page. Repeats until none is left: only tiles that overlap each other (a malformed file) can
+    need a second pass."""
+    done = [0] * len(layout.pages)
+    while True:
+        spans, todo = remote.fetched.spans(), []
+        for k, page in enumerate(layout.pages):
+            if page.tiled:
+                idx = partial_tiles(page, spans)
+                done[k] += len(idx)
+                todo += [(int(page.offsets[i]), int(page.counts[i])) for i in idx]
+        if not todo:
+            return done
+        remote.ensure(coalesce(todo, max_gap=0), n_streams)
+
+
+def _fill(remote: RemoteFile, region_tiles: int, allow_upsampling: bool, n_streams: int,
+          max_gap: int) -> list[int]:
+    """Steps d–h of fetch_sparse: fetch into remote.part what extraction reads, then complete the partial tiles.
+    Returns the number of tiles completed per TIFF page."""
+    layout = remote_layout(remote)
+    remote.ensure(coalesce(layout.meta_ranges, max_gap), n_streams)
+    _fetch_planned(remote, layout, region_tiles, allow_upsampling, n_streams, max_gap)
+    return _complete_tiles(remote, layout, n_streams)
 
 
 def sidecar_path(dest: Path) -> Path:
@@ -448,28 +363,69 @@ def _write_sidecar(dest: Path, info: dict) -> None:
 _SIDECAR_ATTRS = {"fetch": "fetch", "md5_verified": "md5_verified", "bytes_fetched": "bytes_fetched",
                   "etag": "etag", "fallback_reason": "fallback_reason", "fraction": "fetch_fraction"}
 
+# The attrs of a slide without a readable sidecar: fetch_slide writes one for every slide it fetches, so how this
+# one came to be is not known, and nothing shows that its MD5 was checked.
+UNKNOWN_FETCH = {"fetch": "unknown", "md5_verified": False}
 
-def fetch_attrs(dest: Path) -> dict:
-    """The HDF5 attrs that record how the local slide dest was fetched. Without a sidecar the slide came from
-    fetch.download (`cm extract --fetch whole`), which verified its MD5."""
+
+def fetch_attrs(dest: Path, options: ExtractOptions | None = None) -> dict:
+    """The HDF5 attrs that record how the local slide dest was fetched, from its sidecar: the fields of
+    _SIDECAR_ATTRS that it has and that are not null. Without a readable sidecar: UNKNOWN_FETCH.
+
+    With `options`, a sparse copy must have been planned for the same region_tiles and allow_upsampling, or
+    FetchPlanMismatch is raised: other regions would read tiles the copy does not hold."""
     info = read_sidecar(dest)
     if not info:
-        return {"fetch": "whole", "md5_verified": True}
-    return {attr: info[key] for key, attr in _SIDECAR_ATTRS.items() if key in info}
+        return dict(UNKNOWN_FETCH)
+    if options is not None and info.get("fetch") == "range":
+        planned = (info.get("region_tiles"), info.get("allow_upsampling", False))
+        if planned != (options.region_tiles, options.allow_upsampling):
+            raise FetchPlanMismatch(
+                f"{dest.name} was fetched for region_tiles={planned[0]}, allow_upsampling={planned[1]}, but is "
+                f"extracted with region_tiles={options.region_tiles}, allow_upsampling={options.allow_upsampling}")
+    return {attr: info[key] for key, attr in _SIDECAR_ATTRS.items() if info.get(key) is not None}
+
+
+def fetch_whole(url: str, dest: Path, *, expected_md5: str | None = None, expected_size: int | None = None,
+                cancel: threading.Event | None = None, policy: NetPolicy | None = None) -> Path:
+    """fetch.download (the whole file, its MD5 checked), with a sidecar: md5_verified is true only when download()
+    checked an MD5. A file at dest whose sidecar does not say "whole" (a sparse copy, or a sidecar that cannot be
+    read) is deleted first, never checked or reused as the whole file."""
+    dest = Path(dest)
+    side = sidecar_path(dest)
+    if side.exists() and read_sidecar(dest).get("fetch") != "whole":
+        dest.unlink(missing_ok=True)
+    side.unlink(missing_ok=True)
+    fetch.download(url, dest, expected_md5=expected_md5, expected_size=expected_size, cancel=cancel, policy=policy)
+    _write_sidecar(dest, {"fetch": "whole", "md5_verified": expected_md5 is not None})
+    return dest
+
+
+def fetch_slide(url: str, dest: Path, *, expected_md5: str | None = None, expected_size: int | None = None,
+                cancel: threading.Event | None = None, whole: bool = False, region_tiles: int = REGION_TILES,
+                allow_upsampling: bool = False, policy: NetPolicy | None = None) -> Path:
+    """The runner's download function (Prefetcher's download_fn): fetch_whole if `whole`, else fetch_sparse.
+    runner.run_jobs passes whole, region_tiles and allow_upsampling per slide, from the job (FetchItem.options)."""
+    if whole:
+        return fetch_whole(url, dest, expected_md5=expected_md5, expected_size=expected_size, cancel=cancel,
+                           policy=policy)
+    return fetch_sparse(url, dest, expected_md5=expected_md5, expected_size=expected_size, cancel=cancel,
+                        region_tiles=region_tiles, allow_upsampling=allow_upsampling, policy=policy)
 
 
 def fetch_sparse(url: str, dest: Path, *, expected_md5: str | None = None, expected_size: int | None = None,
                  cancel: threading.Event | None = None, region_tiles: int = REGION_TILES,
                  allow_upsampling: bool = False, n_streams: int = 8, max_gap: int = 64 * KIB,
                  policy: NetPolicy | None = None) -> Path:
-    """Fetch into dest a sparse copy of the slide at url: the bytes that extract_slide reads, at their offsets.
+    """Fetch into dest a sparse copy of the slide at url: the bytes that extract_slide reads, at their offsets, and
+    every tile either complete or absent (the module docstring).
 
-    Called like fetch.download (Prefetcher's download_fn). region_tiles and allow_upsampling must be the values
-    extraction uses. Writes the sidecar (sidecar_path) after dest. Falls back to fetch.download (whole file, MD5
-    checked) on a SparseLayoutError. A slide that extract_slide refuses from its own properties (no tissue, the
-    resolution, no coarse level) is handed over with what was fetched so far, so that extract_slide raises the
-    error, at stage "extract". Never writes into an existing dest, never fetches a byte twice, and leaves no
-    `.part` behind. Stop latency after `cancel`: as fetch.download."""
+    Called like fetch.download. region_tiles and allow_upsampling must be the values extraction uses
+    (fetch_attrs checks them). Writes the sidecar (sidecar_path) after dest. Falls back to fetch.download (whole
+    file, MD5 checked) on a SparseLayoutError, the reason recorded in the sidecar. A slide that extract_slide
+    refuses from its own properties (no tissue, the resolution, no coarse level) is handed over with what was
+    fetched so far, so that extract_slide raises the error, at stage "extract". Never writes into an existing dest,
+    never fetches a byte twice, and leaves no `.part` behind. Stop latency after `cancel`: as fetch.download."""
     dest = Path(dest)
     policy = policy or NetPolicy()
     if dest.exists():
@@ -478,12 +434,14 @@ def fetch_sparse(url: str, dest: Path, *, expected_md5: str | None = None, expec
             size = dest.stat().st_size
             if (info.get("size") == size and (expected_size is None or size == expected_size)
                     and info.get("region_tiles") == region_tiles
-                    and info.get("allow_upsampling", False) == allow_upsampling):
+                    and info.get("allow_upsampling", False) == allow_upsampling
+                    and "tiles_completed" in info):  # else made before partial tiles were completed
                 return dest                     # a sparse copy is renamed into place only once complete
             # a sparse copy planned otherwise: never mistaken for the whole file
         elif expected_md5 is None or fetch.md5_file(dest) == expected_md5.lower():
-            _write_sidecar(dest, {"fetch": "whole", "md5_verified": expected_md5 is not None})
-            return dest                         # the whole file, e.g. the kept tumor_108
+            kept = {k: v for k, v in info.items() if k == "fallback_reason"}    # why it went whole, if it did
+            _write_sidecar(dest, {"fetch": "whole", "md5_verified": expected_md5 is not None, **kept})
+            return dest                         # the whole file, e.g. after a fallback and a Ctrl-C
         dest.unlink()
     sidecar_path(dest).unlink(missing_ok=True)
     if cancel is not None and cancel.is_set():
@@ -498,7 +456,7 @@ def fetch_sparse(url: str, dest: Path, *, expected_md5: str | None = None, expec
             f.truncate(size)
         remote = RemoteFile(url, part, size, etag=etag, policy=policy, cancel=cancel)
         try:
-            _fill(remote, region_tiles, allow_upsampling, n_streams, max_gap)
+            completed = _fill(remote, region_tiles, allow_upsampling, n_streams, max_gap)
         except SparseLayoutError as e:
             part.unlink(missing_ok=True)
             log.warning("%s: %s; downloading the whole file instead", dest.name, e)
@@ -511,8 +469,12 @@ def fetch_sparse(url: str, dest: Path, *, expected_md5: str | None = None, expec
     finally:
         part.unlink(missing_ok=True)
     fraction = remote.bytes_fetched / size if size else 0.0
-    _write_sidecar(dest, {"fetch": "range", "size": size, "etag": etag, "bytes_fetched": remote.bytes_fetched,
-                          "n_requests": remote.n_requests, "fraction": fraction, "region_tiles": region_tiles,
-                          "allow_upsampling": allow_upsampling, "md5_verified": False})
-    log.info("%s: fetched %.1f%% of %.2f GB in %d ranges", dest.name, 100 * fraction, size / 1e9, remote.n_requests)
+    info = {"fetch": "range", "size": size, "bytes_fetched": remote.bytes_fetched, "n_requests": remote.n_requests,
+            "fraction": fraction, "tiles_completed": completed, "region_tiles": region_tiles,
+            "allow_upsampling": allow_upsampling, "md5_verified": False}
+    if etag is not None:
+        info["etag"] = etag
+    _write_sidecar(dest, info)
+    log.info("%s: fetched %.1f%% of %.2f GB in %d ranges (%d partial tiles completed)", dest.name, 100 * fraction,
+             size / 1e9, remote.n_requests, sum(completed))
     return dest

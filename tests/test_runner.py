@@ -94,8 +94,8 @@ def test_the_manifest_md5_and_size_reach_the_download_check_and_the_hdf5_attrs(t
         calls.append((slide_id, opts.num_workers, opts.with_views, extra_attrs))
         return {}
 
-    runner.extract_job(job, {}, workers=3, extract_fn=fake_extract)      # no sidecar: fetch.download, MD5 checked
-    assert calls == [("tumor_001", 3, True, {"md5": "abc123", "fetch": "whole", "md5_verified": True})]
+    runner.extract_job(job, {}, workers=3, extract_fn=fake_extract)      # no sidecar: nothing is claimed
+    assert calls == [("tumor_001", 3, True, {"md5": "abc123", "fetch": "unknown", "md5_verified": False})]
 
 
 def _scripted_prefetch(results, closed):

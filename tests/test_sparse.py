@@ -1,7 +1,8 @@
 import functools
 import hashlib
-import io
+import json
 import logging
+import os
 import threading
 import time
 import urllib.error
@@ -13,10 +14,9 @@ import openslide
 import pytest
 import tifffile
 import torch
-from helpers import serve, serve_file, synthetic_he, write_pyramid_tiff
-from test_extract import StubEncoder
+from helpers import StubEncoder, serve, serve_file, synthetic_he, write_pyramid_tiff
 
-from camelyon_mil import bucket, extract, fetch, slide, sparse, store, tiles, tissue
+from camelyon_mil import bucket, extract, fetch, runner, slide, sparse, store, tifflayout, tiles, tissue
 
 KIB = sparse.KIB
 SMALL_BLOCK = 16 * KIB            # the metadata blocks then leave most tiles unfetched, as on a real 2 GB slide
@@ -90,25 +90,11 @@ def _remote(url, part: Path, **kw) -> sparse.RemoteFile:
     return sparse.RemoteFile(url, part, size, etag=etag, **kw)
 
 
-def _assert_same_pages(layout: sparse.TiffLayout, path: Path):
-    """The layout agrees with tifffile's own parse of the local file, and its meta ranges cover every IFD and every
-    tag value that does not fit inline."""
-    with tifffile.TiffFile(path) as tf:
-        bigtiff = tf.is_bigtiff
-        entry, count, inline = (20, 8, 8) if bigtiff else (12, 2, 4)
-        assert layout.bigtiff == bigtiff and len(layout.pages) == len(tf.pages)
-        need = [(0, 16 if bigtiff else 8)]
-        for got, page in zip(layout.pages, tf.pages, strict=True):
-            assert (got.width, got.height, got.tiled, got.tile_w, got.tile_h) == (
-                page.imagewidth, page.imagelength, page.is_tiled, page.tilewidth, page.tilelength)
-            assert np.array_equal(got.offsets, page.dataoffsets)
-            assert np.array_equal(got.counts, page.databytecounts)
-            need.append((page.offset, count + entry * len(page.tags) + inline))
-            need += [(t.valueoffset, t.valuebytecount) for t in page.tags.values() if t.valuebytecount > inline]
-    covered = sparse.Intervals()
-    for a, n in layout.meta_ranges:
-        covered.add(a, a + n)
-    assert covered.missing([(a, a + n - 1) for a, n in need]) == []
+def _assert_same_layout(a: tifflayout.TiffLayout, b: tifflayout.TiffLayout):
+    assert (a.size, a.bigtiff, a.meta_ranges) == (b.size, b.bigtiff, b.meta_ranges) and len(a.pages) == len(b.pages)
+    for x, y in zip(a.pages, b.pages, strict=True):
+        assert (x.width, x.height, x.tiled, x.tile_w, x.tile_h) == (y.width, y.height, y.tiled, y.tile_w, y.tile_h)
+        assert np.array_equal(x.offsets, y.offsets) and np.array_equal(x.counts, y.counts)
 
 
 def _assert_fetched_bytes_are_the_files(remote: sparse.RemoteFile, path: Path):
@@ -120,14 +106,13 @@ def _assert_fetched_bytes_are_the_files(remote: sparse.RemoteFile, path: Path):
 
 
 @pytest.mark.parametrize("bigtiff", [True, False])
-def test_remote_layout_equals_tifffiles_local_parse(tmp_path, monkeypatch, bigtiff):
+def test_remote_layout_equals_the_local_parse(tmp_path, monkeypatch, bigtiff):
     monkeypatch.setattr(sparse, "_BLOCK", 4 * KIB)                 # many blocks: reads straddle their edges
     path = write_pyramid_tiff(tmp_path / "s.tif", synthetic_he(768, 1024, seed=1), 0.25, levels=3, bigtiff=bigtiff)
     with serve_file(path) as (url, st):
         remote = _remote(url, tmp_path / "s.part")
         layout = sparse.remote_layout(remote)
-    _assert_same_pages(layout, path)
-    assert layout.meta_ranges == sparse.file_layout(path).meta_ranges
+    _assert_same_layout(layout, tifflayout.file_layout(path))
     assert 0 < remote.bytes_fetched < path.stat().st_size and st.if_match == ['"etag-1"'] * st.gets
     _assert_fetched_bytes_are_the_files(remote, path)
 
@@ -159,79 +144,31 @@ def test_a_fetch_error_during_the_parse_comes_out_unchanged(tmp_path, monkeypatc
     assert failed
 
 
-def test_a_fetch_error_that_tifffile_carried_on_from_still_fails_the_parse(tmp_path):
-    """tifffile 2026.12 catches an OSError (NetworkUnavailable, HTTPError) while it counts the pages of the IFD
-    chain, logs "corrupted tag list of page 2" and ends the chain there. The stream keeps the error, and the parse
-    raises it even though tifffile returned normally."""
-    path = write_pyramid_tiff(tmp_path / "s.tif", synthetic_he(512, 512, seed=1), 0.25, levels=3)
+def test_a_fetch_error_that_tifffile_carries_on_from_still_fails_the_fetch(tmp_path, monkeypatch, caplog):
+    """tifffile 2026.12 catches an OSError (NetworkUnavailable is one) while it walks the IFD chain to the next page,
+    logs "invalid offset to page N" and ends the chain there, returning fewer pages. Here the next-IFD pointer from
+    page 1 to page 2 (tifffile's "page 3": it counts from 1) fails once, through the real HttpRangeFile: the fetch
+    still raises the error and leaves nothing behind."""
+    path = write_pyramid_tiff(tmp_path / "s.tif", synthetic_he(1024, 1536, seed=1), 0.25, levels=4)
+    with tifffile.TiffFile(path) as tf:
+        p1 = tf.pages[1]
+        pointer = p1.offset + 8 + 20 * len(p1.tags)                   # BigTIFF: count, entries, next-IFD pointer
+    monkeypatch.setattr(sparse, "_BLOCK", 1)                          # tifffile reads the pointer on its own then
+    real, failed = fetch._fetch_range, []
 
-    class Recorded(io.FileIO):
-        error = fetch.NetworkUnavailable("no data for 1800 s")
+    def flaky(url, part, start, end, *args, **kwargs):
+        if start <= pointer <= end and not failed:
+            failed.append(True)
+            raise fetch.NetworkUnavailable("no data for 1800 s")
+        real(url, part, start, end, *args, **kwargs)
 
-    with Recorded(path, "r") as fh, pytest.raises(fetch.NetworkUnavailable):
-        sparse._parse_layout(fh, path.stat().st_size)
-
-
-def _layout_page(w, h, tile=512):
-    n = -(-w // tile) * -(-h // tile)
-    return sparse.PageLayout(w, h, True, tile, tile, np.arange(n, dtype=np.int64), np.ones(n, np.int64))
-
-
-def test_levels_map_to_pages_exactly_or_for_philips_through_the_tile_padding():
-    # tumor_108: Philips pads levels to whole tiles (31744 × 27136 on disk), OpenSlide clips them (31744 × 26880)
-    pages = (_layout_page(63488, 53760), _layout_page(31744, 27136), _layout_page(496 + 16, 420 + 92))
-    layout = sparse.TiffLayout(0, True, pages, ())
-    dims = [(63488, 53760), (31744, 26880), (496, 420)]
-    assert sparse._map_levels(dims, layout, "philips") == list(pages)
-    with pytest.raises(sparse.SparseLayoutError, match="level 1"):
-        sparse._map_levels(dims, layout, "generic-tiff")        # generic TIFF levels are their pages exactly
-    with pytest.raises(sparse.SparseLayoutError, match="level 1"):  # padded by a whole tile: not this level's page
-        sparse._map_levels([(63488, 53760), (31744, 26624)], layout, "philips")
-    twins = sparse.TiffLayout(0, True, pages + (_layout_page(31744, 27136),), ())
-    with pytest.raises(sparse.SparseLayoutError, match="2 tiled TIFF pages"):
-        sparse._map_levels(dims, twins, "philips")
-    strips = sparse.TiffLayout(0, True, (sparse.PageLayout(512, 512, False, 0, 0, np.zeros(1), np.ones(1)),), ())
-    with pytest.raises(sparse.SparseLayoutError, match="0 tiled"):
-        sparse._map_levels([(512, 512)], strips, "generic-tiff")
-
-
-def _copy_ranges(src: Path, dst: Path, ranges):
-    """A sparse copy of src by hand: the file's size, with only the given (offset, length) ranges filled in."""
-    with open(src, "rb") as fin, open(dst, "wb") as fout:
-        fout.truncate(src.stat().st_size)
-        for a, n in ranges:
-            fin.seek(a)
-            fout.seek(a)
-            fout.write(fin.read(n))
-    return dst
-
-
-def test_the_tiles_of_a_box_include_those_openslide_decodes_at_a_fractional_downsample(tmp_path):
-    src = write_pyramid_tiff(tmp_path / "odd.tif", synthetic_he(1029, 1539, seed=5), 0.25, levels=3)
-    layout = sparse.file_layout(src)
-    full = slide.open_slide(src)
-    ds = full.level_downsamples[1]
-    assert ds != int(ds)                                   # 1539 / 769 and 1029 / 514: OpenSlide averages them
-    page = layout.pages[1]
-
-    def read(path, box):
-        lx, ly, w, h = box
-        r = slide.open_slide(path)
-        try:
-            return r.read_region(int(round(lx * ds)), int(round(ly * ds)), 1, w, h)
-        finally:
-            r.close()
-
-    for k, box in enumerate([(256, 256, 100, 100), (10, 10, 246, 246), (0, 0, 256, 256), (300, 200, 212, 56),
-                             (500, 250, 269, 264)]):
-        copy = _copy_ranges(src, tmp_path / f"c{k}.tif", [*layout.meta_ranges, *sparse._box_tiles([box], page)])
-        assert np.array_equal(read(copy, box), read(src, box)), box
-    # The integer columns lx // tw .. (lx + w - 1) // tw alone miss one: OpenSlide starts at round(256 ds) / ds < 256
-    tw, nx = page.tile_w, page.tiles_across
-    only = [(int(page.offsets[nx + 1]), int(page.counts[nx + 1]))]                 # tile (1, 1)
-    with pytest.raises(openslide.OpenSlideError, match="Not a JPEG"):
-        read(_copy_ranges(src, tmp_path / "int.tif", [*layout.meta_ranges, *only]), (tw, tw, 100, 100))
-    full.close()
+    monkeypatch.setattr(fetch, "_fetch_range", flaky)
+    out = tmp_path / "out"
+    with serve_file(path) as (url, _), caplog.at_level(logging.ERROR, logger="tifffile"):
+        with pytest.raises(fetch.NetworkUnavailable):
+            sparse.fetch_sparse(url, out / "s.tif")
+    assert failed and "invalid offset to page 3" in caplog.text         # tifffile did catch it
+    assert _leftovers(out) == []
 
 
 # ---------------------------------------------------------------- end to end on a synthetic pyramid
@@ -254,6 +191,26 @@ def pair(request, tmp_path_factory):
     return _sparse_copy(tmp_path_factory.mktemp(request.param), h, w)
 
 
+def assert_tiles_whole_or_absent(copy: Path, src: Path) -> list[tuple[int, int]]:
+    """Every tile of every tiled page of the copy holds either all its bytes, as in src, or none (all zeros).
+    Returns (complete, absent) tile counts per tiled page."""
+    out = []
+    with open(copy, "rb") as fc, open(src, "rb") as fs:
+        for k, page in enumerate(tifflayout.file_layout(src).pages):
+            if not page.tiled:
+                continue
+            complete = absent = 0
+            for i, (o, n) in enumerate(zip(page.offsets.tolist(), page.counts.tolist(), strict=True)):
+                got = os.pread(fc.fileno(), n, o)
+                if not any(got):
+                    absent += 1
+                else:
+                    assert got == os.pread(fs.fileno(), n, o), f"page {k}, tile {i}: partly present"
+                    complete += 1
+            out.append((complete, absent))
+    return out
+
+
 def _ranges(logged):
     return [tuple(int(v) for v in r.removeprefix("bytes=").split("-")) for r in logged]
 
@@ -266,6 +223,12 @@ def test_the_sparse_copy_fetches_each_byte_once_and_only_part_of_the_file(pair):
     assert pair.info["bytes_fetched"] == sum(b - a + 1 for a, b in got) < size
     assert pair.info["n_requests"] == len(got) and pair.info["fraction"] == pair.info["bytes_fetched"] / size
     assert not pair.out.with_name(pair.out.name + ".part").exists()
+
+
+def test_every_tile_of_the_sparse_copy_is_complete_or_absent(pair):
+    counts = assert_tiles_whole_or_absent(pair.out, pair.src)
+    assert sum(pair.info["tiles_completed"]) > 0                    # the metadata blocks did cut into tiles
+    assert counts[1][1] > 0                                        # and extraction-level tiles were left out
 
 
 def test_the_sparse_copy_gives_the_same_mask_grid_and_regions(pair):
@@ -324,7 +287,7 @@ def test_extraction_from_the_sparse_copy_with_spawned_workers_gives_byte_identic
 
 
 def test_an_unfetched_extraction_level_tile_raises(pair):
-    page = sparse.file_layout(pair.src).pages[1]
+    page = tifflayout.file_layout(pair.src).pages[1]
     with open(pair.out, "rb") as f:
         def hole(i):
             f.seek(int(page.offsets[i]))
@@ -365,7 +328,7 @@ def test_a_layout_it_cannot_map_falls_back_to_the_whole_file_with_its_md5_checke
     def fail(*args):
         raise sparse.SparseLayoutError("level 2 matches 0 tiled TIFF pages")
 
-    monkeypatch.setattr(sparse, "_map_levels", fail)
+    monkeypatch.setattr(sparse, "map_levels", fail)
     dest = tmp_path / "out" / "s.tif"
     with serve_file(small.src) as (url, st), caplog.at_level(logging.WARNING, logger="camelyon_mil"):
         assert sparse.fetch_sparse(url, dest, expected_md5=small.md5.upper()) == dest
@@ -398,6 +361,7 @@ def test_a_slide_extraction_refuses_is_fetched_without_error_and_refused_by_extr
         out = sparse.fetch_sparse(url, tmp_path / "out" / "s.tif", max_gap=0)
     info = sparse.read_sidecar(out)
     assert info["fetch"] == "range" and info["bytes_fetched"] < src.stat().st_size
+    assert_tiles_whole_or_absent(out, src)
     with pytest.raises(error):
         extract.extract_slide(out, "x", tmp_path / "x.h5", {"phikon": StubEncoder()},
                               extract.ExtractOptions(num_workers=0), device=torch.device("cpu"))
@@ -413,6 +377,10 @@ def test_a_complete_copy_or_a_matching_whole_file_is_reused_without_a_request(sm
         assert (st.heads, st.gets) == seen and sparse.read_sidecar(dest) == first
         sparse.fetch_sparse(url, dest, region_tiles=4)              # planned for other regions: fetched again
         assert st.heads == seen[0] + 1 and sparse.read_sidecar(dest)["region_tiles"] == 4
+        old = {k: v for k, v in sparse.read_sidecar(dest).items() if k != "tiles_completed"}
+        sparse._write_sidecar(dest, old)                            # made before partial tiles were completed
+        sparse.fetch_sparse(url, dest, region_tiles=4)
+        assert st.heads == seen[0] + 2 and "tiles_completed" in sparse.read_sidecar(dest)
         whole = tmp_path / "w.tif"
         whole.write_bytes(small.src.read_bytes())                   # e.g. the kept tumor_108
         seen = (st.heads, st.gets)
@@ -454,13 +422,13 @@ def test_an_etag_change_mid_fetch_gives_412_which_is_not_retried(small, tmp_path
 
 
 def _at_the_tile_phase(monkeypatch, action):
-    real = sparse._box_tiles
+    real = sparse.box_tiles
 
     def wrapped(*args):
         action()
         return real(*args)
 
-    monkeypatch.setattr(sparse, "_box_tiles", wrapped)
+    monkeypatch.setattr(sparse, "box_tiles", wrapped)
 
 
 def test_503s_during_the_tile_phase_are_ridden_out_and_the_copy_is_the_same(small, tmp_path, monkeypatch,
@@ -477,22 +445,104 @@ def test_503s_during_the_tile_phase_are_ridden_out_and_the_copy_is_the_same(smal
 
 
 @pytest.mark.parametrize("phase", ["metadata", "tiles"])
-def test_a_cancel_mid_fetch_raises_download_cancelled_and_leaves_nothing(small, tmp_path, monkeypatch, phase):
+def test_a_cancel_mid_fetch_raises_download_cancelled_sends_no_more_requests_and_leaves_nothing(
+        small, tmp_path, monkeypatch, phase):
     monkeypatch.setattr(sparse, "_BLOCK", SMALL_BLOCK)
-    cancel = threading.Event()
-    if phase == "metadata":                    # inside tifffile's parse, through HttpRangeFile
-        _after_first_range(monkeypatch, cancel.set)
-    else:
-        _at_the_tile_phase(monkeypatch, cancel.set)
-    with serve_file(small.src) as (url, _):
-        t0 = time.monotonic()
+    cancel, at_cancel = threading.Event(), []
+    with serve_file(small.src) as (url, st):
+        def stop():
+            cancel.set()
+            at_cancel.append(st.gets)
+
+        if phase == "metadata":                    # inside tifffile's parse, through HttpRangeFile
+            _after_first_range(monkeypatch, stop)
+        else:
+            _at_the_tile_phase(monkeypatch, stop)
         with pytest.raises(fetch.DownloadCancelled):
             sparse.fetch_sparse(url, tmp_path / "s.tif", cancel=cancel)
-    assert time.monotonic() - t0 < 5 and _leftovers(tmp_path) == []
+        assert at_cancel and st.gets == at_cancel[0]                 # not one request after the cancel
+    assert _leftovers(tmp_path) == []
 
 
-def test_fetch_attrs_without_a_sidecar_say_whole_and_verified(tmp_path):
-    assert sparse.fetch_attrs(tmp_path / "s.tif") == {"fetch": "whole", "md5_verified": True}
+def test_an_openslide_error_while_planning_falls_back_to_the_whole_file(small, tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise openslide.OpenSlideError("Not a JPEG file: starts with 0x00 0x00")
+
+    monkeypatch.setattr(sparse, "plan_slide", broken)
+    dest = tmp_path / "s.tif"
+    with serve_file(small.src) as (url, _):
+        sparse.fetch_sparse(url, dest, expected_md5=small.md5)
+    info = sparse.read_sidecar(dest)
+    assert dest.read_bytes() == small.src.read_bytes() and info["fetch"] == "whole" and info["md5_verified"]
+    assert info["fallback_reason"].startswith("OpenSlide cannot plan the slide from the fetched bytes")
+
+
+def test_a_whole_file_reused_after_a_fallback_keeps_the_reason(small, tmp_path):
+    dest = tmp_path / "s.tif"
+    dest.write_bytes(small.src.read_bytes())             # downloaded whole after a fallback, then a Ctrl-C
+    sparse._write_sidecar(dest, {"fetch": "whole", "md5_verified": True, "fallback_reason": "level 2 matches 0"})
+    with serve_file(small.src) as (url, st):
+        assert sparse.fetch_sparse(url, dest, expected_md5=small.md5) == dest
+    assert st.gets == st.heads == 0
+    assert sparse.read_sidecar(dest) == {"fetch": "whole", "md5_verified": True, "fallback_reason": "level 2 matches 0"}
+
+
+def test_a_server_without_an_etag_gives_attrs_without_one_that_extraction_writes(small, tmp_path):
+    dest = tmp_path / "tumor_001.tif"
+    with serve_file(small.src, etag=None) as (url, st):
+        sparse.fetch_sparse(url, dest, region_tiles=REGION)
+    assert set(st.if_match) == {None}                                  # nothing to match: no If-Match
+    assert "etag" not in sparse.read_sidecar(dest)
+    attrs = sparse.fetch_attrs(dest)
+    assert attrs["fetch"] == "range" and "etag" not in attrs and None not in attrs.values()
+    info = sparse.read_sidecar(dest)
+    sparse._write_sidecar(dest, {**info, "etag": None})                 # as the first version of the sidecar wrote it
+    assert sparse.fetch_attrs(dest) == attrs
+    opts = extract.ExtractOptions(num_workers=0, batch_size=16, region_tiles=REGION)
+    job = runner.SlideJob("tumor_001", url, small.md5, dest, tmp_path / "f.h5", opts)
+    runner.extract_job(job, {"phikon": StubEncoder()}, workers=0,
+                       extract_fn=functools.partial(extract.extract_slide, device=torch.device("cpu")))
+    got = store.read_attrs(job.out_path)
+    assert got["fetch"] == "range" and got["md5_verified"] is False and "etag" not in got
+
+
+def test_fetch_attrs_without_a_readable_sidecar_claim_nothing(tmp_path):
+    dest = tmp_path / "s.tif"
+    assert sparse.fetch_attrs(dest) == {"fetch": "unknown", "md5_verified": False}
+    sparse.sidecar_path(dest).write_text('{"fetch": "whole", "md5_veri')         # cut short
+    assert sparse.fetch_attrs(dest) == {"fetch": "unknown", "md5_verified": False}
+    sparse.sidecar_path(dest).write_text(json.dumps(["whole"]))                   # not an object
+    assert sparse.fetch_attrs(dest) == {"fetch": "unknown", "md5_verified": False}
+
+
+def test_fetch_attrs_refuse_a_copy_planned_for_other_extraction_options(tmp_path):
+    dest = tmp_path / "s.tif"
+    sparse._write_sidecar(dest, {"fetch": "range", "region_tiles": 8, "allow_upsampling": False, "md5_verified": False})
+    assert sparse.fetch_attrs(dest, extract.ExtractOptions(region_tiles=8))["fetch"] == "range"
+    with pytest.raises(sparse.FetchPlanMismatch, match="region_tiles=8.*region_tiles=4"):
+        sparse.fetch_attrs(dest, extract.ExtractOptions(region_tiles=4))
+    with pytest.raises(sparse.FetchPlanMismatch, match="allow_upsampling=True"):
+        sparse.fetch_attrs(dest, extract.ExtractOptions(allow_upsampling=True))
+    sparse._write_sidecar(dest, {"fetch": "whole", "md5_verified": True})          # a whole file reads any region
+    assert sparse.fetch_attrs(dest, extract.ExtractOptions(region_tiles=4)) == {"fetch": "whole",
+                                                                               "md5_verified": True}
+
+
+def test_fetch_whole_records_a_checked_md5_and_never_reuses_a_sparse_copy(small, tmp_path):
+    dest = tmp_path / "s.tif"
+    with serve_file(small.src) as (url, st):
+        sparse.fetch_sparse(url, dest)                                  # a sparse copy, e.g. left by a range run
+        assert sparse.fetch_slide(url, dest, whole=True) == dest        # no MD5 to check it against
+        assert dest.read_bytes() == small.src.read_bytes()
+        assert sparse.read_sidecar(dest) == {"fetch": "whole", "md5_verified": False}
+        gets = st.gets
+        sparse.fetch_slide(url, dest, expected_md5=small.md5, whole=True)          # reused, now checked
+        assert st.gets == gets and sparse.read_sidecar(dest) == {"fetch": "whole", "md5_verified": True}
+        sparse.sidecar_path(dest).write_text("{")                       # a sidecar that cannot be read
+        sparse.fetch_slide(url, dest, expected_md5=small.md5, whole=True)
+        assert st.gets > gets and sparse.read_sidecar(dest)["md5_verified"] is True
+        sparse.fetch_slide(url, tmp_path / "r.tif", region_tiles=4)      # and without whole: a sparse copy
+        assert sparse.read_sidecar(tmp_path / "r.tif")["region_tiles"] == 4
 
 
 # ---------------------------------------------------------------- the real slide
@@ -510,6 +560,8 @@ def test_a_sparse_copy_of_tumor_108_reads_exactly_like_the_whole_file(tumor_108,
         print(f"\ntumor_108 sparse: {info}, {seconds:.1f} s, {len(st.ranges)} GETs, "
               f"{dest.stat().st_blocks * 512 / 1e9:.3f} GB on disk")
         assert info["fetch"] == "range" and info["fraction"] < 0.2
+        per_page = assert_tiles_whole_or_absent(dest, tumor_108)
+        print(f"tiles (complete, absent) per page: {per_page}; partial tiles completed: {info['tiles_completed']}")
         full, part = slide.open_slide(tumor_108), slide.open_slide(dest)
         try:
             assert dict(part._s.properties) == dict(full._s.properties)
@@ -540,7 +592,7 @@ def test_remote_layout_of_the_real_tumor_108_equals_the_local_one(tumor_108, tmp
         assert remote.size == tumor_108.stat().st_size and remote.etag
         layout = sparse.remote_layout(remote)
         print(f"\nS3 remote_layout: {remote.bytes_fetched} bytes in {remote.n_requests} ranges")
-        local = sparse.file_layout(tumor_108)
+        local = tifflayout.file_layout(tumor_108)
         assert layout.meta_ranges == local.meta_ranges and len(layout.pages) == len(local.pages) == 9
         for a, b in zip(layout.pages, local.pages, strict=True):
             assert (a.width, a.height, a.tile_w, a.tile_h) == (b.width, b.height, b.tile_w, b.tile_h)
