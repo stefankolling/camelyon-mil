@@ -250,6 +250,20 @@ def test_the_item_size_reaches_expected_size(tmp_path):
     assert seen == [("u0", "m0", 123), ("u1", None, None)]
 
 
+def test_the_item_options_reach_the_download_function(tmp_path):
+    seen = []
+
+    def fake(url, dest, expected_md5=None, expected_size=None, cancel=None, **options):
+        seen.append(options)
+        return dest
+
+    items = [fetch.FetchItem("u0", tmp_path / "0.tif", None, options={"whole": True, "region_tiles": 4}),
+             fetch.FetchItem("u1", tmp_path / "1.tif", None)]
+    list(fetch.Prefetcher(items, download_fn=fake))
+    assert seen == [{"whole": True, "region_tiles": 4}, {}]
+    assert hash(items[0]) == hash(fetch.FetchItem("u0", tmp_path / "0.tif", None))      # still hashable
+
+
 def test_download_refuses_a_size_other_than_the_manifests(server, tmp_path, fake_time):
     with pytest.raises(ValueError, match="manifest"):
         fetch.download(server.url, tmp_path / "s.tif", expected_size=len(server.payload) + 1)

@@ -28,9 +28,9 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import NET_BACKOFF_BASE_S, NET_BACKOFF_CAP_S, NET_MAX_OUTAGE_S, NET_TIMEOUT_S
@@ -293,6 +293,7 @@ class FetchItem:
     dest: Path
     md5: str | None
     size: int | None = None       # bytes, from the manifest: passed on as expected_size
+    options: Mapping[str, object] = field(default_factory=dict, hash=False)   # more keywords for the download_fn
 
 
 class Prefetcher:
@@ -315,7 +316,7 @@ class Prefetcher:
                 item = next(it, None)
                 if item is not None:
                     window.append((item, ex.submit(self.download_fn, item.url, item.dest, expected_md5=item.md5,
-                                                   expected_size=item.size, cancel=cancel)))
+                                                   expected_size=item.size, cancel=cancel, **item.options)))
             try:
                 for _ in range(self.n_ahead):
                     submit_next()

@@ -1,8 +1,13 @@
 import csv
+import dataclasses
+import functools
+import hashlib
 import json
 
 import numpy as np
 import pytest
+import torch
+from helpers import StubEncoder, serve_file, synthetic_he, write_pyramid_tiff
 
 from camelyon_mil import extract, fetch, runner, sparse, store
 from camelyon_mil.config import project_paths
@@ -232,6 +237,72 @@ def test_extract_job_adds_the_sidecar_attrs(tmp_path):
     runner.extract_job(job, {}, workers=0, extract_fn=fake_extract)
     assert seen[-1] == {"md5": "abc123", "fetch": "whole", "md5_verified": True,
                         "fallback_reason": "level 2 matches 0 pages"}
+
+
+def test_extract_job_refuses_a_copy_planned_for_other_regions(tmp_path):
+    (job,) = runner.plan_jobs([_rec("tumor_001")], project_paths(tmp_path), "c16")
+    job.local_path.parent.mkdir(parents=True)
+    job.local_path.write_bytes(b"slide")
+    sparse.sidecar_path(job.local_path).write_text(json.dumps(
+        {"fetch": "range", "region_tiles": job.options.region_tiles + 1, "allow_upsampling": False}))
+    with pytest.raises(sparse.FetchPlanMismatch, match="tumor_001.tif was fetched for region_tiles=9"):
+        runner.extract_job(job, {}, workers=0, extract_fn=lambda *a, **k: pytest.fail("extracted anyway"))
+
+
+def test_each_slide_is_fetched_with_its_own_options_and_a_kept_one_whole():
+    opts = extract.ExtractOptions(region_tiles=4, allow_upsampling=True)
+    job = runner.SlideJob("tumor_001", "u", "m", None, None, opts)
+    assert runner.fetch_options(job, "range") == {"whole": False, "region_tiles": 4, "allow_upsampling": True}
+    assert runner.fetch_options(job, "whole")["whole"] is True
+    assert runner.fetch_options(job, "range", frozenset({"tumor_001"}))["whole"] is True
+    with pytest.raises(ValueError, match="fetch mode 'sparse'"):
+        runner.fetch_options(job, "sparse")
+
+
+@pytest.mark.parametrize("mode", ["range", "whole"])
+def test_a_run_fetches_sparse_copies_planned_for_the_job_and_the_kept_slide_whole(tmp_path, monkeypatch, mode):
+    """The real prefetcher and fetch_slide against a local server: the kept slide is downloaded whole, MD5 checked,
+    and stays on disk; the other is a sparse copy planned with its job's region_tiles, and is deleted."""
+    monkeypatch.setattr(sparse, "_BLOCK", 16 << 10)                # a 1 MB slide: else one block is all of it
+    src = write_pyramid_tiff(tmp_path / "src.tif", synthetic_he(1536, 2048, seed=2), 0.25)
+    md5 = hashlib.md5(src.read_bytes()).hexdigest()
+    paths = project_paths(tmp_path)
+    jobs = runner.plan_jobs([_rec("tumor_001", md5=md5, size=src.stat().st_size),
+                             _rec("tumor_108", md5=md5, size=src.stat().st_size)], paths, "c16")
+    seen = {}
+    with serve_file(src) as (url, _):
+        jobs = [dataclasses.replace(j, url=url, options=dataclasses.replace(j.options, region_tiles=4))
+                for j in jobs]
+
+        def extract_fn(job):
+            seen[job.slide_id] = (sparse.read_sidecar(job.local_path), job.local_path.read_bytes() == src.read_bytes())
+            return {"n_tiles": 1, "tiles_per_s": 1.0}
+
+        runner.run_jobs(jobs, extract_fn, paths.logs / "f.csv", log=lambda m: None,
+                        keep_ids=frozenset({"tumor_108"}), fetch_mode=mode)
+    side, whole = seen["tumor_108"]
+    assert whole and side == {"fetch": "whole", "md5_verified": True}
+    side, whole = seen["tumor_001"]
+    if mode == "range":
+        assert not whole and side["fetch"] == "range" and side["region_tiles"] == 4
+    else:
+        assert whole and side == {"fetch": "whole", "md5_verified": True}
+    assert jobs[1].local_path.read_bytes() == src.read_bytes() and not jobs[0].local_path.exists()
+    assert not sparse.sidecar_path(jobs[1].local_path).exists()
+
+
+def test_a_sparse_copy_extracts_through_extract_job_with_its_fetch_attrs(tmp_path, monkeypatch):
+    monkeypatch.setattr(sparse, "_BLOCK", 16 << 10)
+    src = write_pyramid_tiff(tmp_path / "src.tif", synthetic_he(1536, 2048, seed=2), 0.25)
+    (job,) = runner.plan_jobs([_rec("tumor_001", md5="abc")], project_paths(tmp_path), "c16")
+    job = dataclasses.replace(job, options=dataclasses.replace(job.options, region_tiles=4, with_views=False))
+    with serve_file(src) as (url, _):
+        sparse.fetch_slide(url, job.local_path, **runner.fetch_options(job, "range"))
+    runner.extract_job(job, {"phikon": StubEncoder()}, workers=0,
+                       extract_fn=functools.partial(extract.extract_slide, device=torch.device("cpu")))
+    attrs = store.read_attrs(job.out_path)
+    assert (attrs["md5"], attrs["fetch"], attrs["md5_verified"], attrs["etag"]) == ("abc", "range", False, '"etag-1"')
+    assert 0 < attrs["fetch_fraction"] < 1 and attrs["bytes_fetched"] < src.stat().st_size
 
 
 def test_the_fetch_attrs_never_collide_with_the_core_attrs():

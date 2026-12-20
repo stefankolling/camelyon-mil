@@ -43,7 +43,7 @@ def test_a_stopped_run_exits_with_3_and_package_logs_reach_the_run_log(tmp_path,
     monkeypatch.setattr(manifest, "read_records", lambda path: [rec])
     monkeypatch.setattr(cli, "_encoders", lambda: {})
 
-    def fake_run(jobs, extract_fn, failures_csv, log, keep_ids, prefetch_fn):
+    def fake_run(jobs, extract_fn, failures_csv, log, keep_ids, fetch_mode):
         assert [j.slide_id for j in jobs] == ["tumor_001"]
         logging.getLogger("camelyon_mil.fetch").warning("tumor_001.tif.part: network error, retrying")
         raise runner.RunStopped("the network has been down")
@@ -142,27 +142,23 @@ def test_qc_tissue_skips_and_reports_slides_whose_mask_download_fails(tmp_path, 
 
 @pytest.mark.parametrize("argv, mode", [([], "range"), (["--fetch", "range"], "range"),
                                         (["--fetch", "whole"], "whole")])
-def test_fetch_defaults_to_range_and_wires_the_sparse_fetcher(tmp_path, monkeypatch, argv, mode):
+def test_fetch_defaults_to_range_and_reaches_the_run_with_the_kept_slide(tmp_path, monkeypatch, argv, mode):
     _one_record(monkeypatch, tmp_path)
     monkeypatch.setattr(cli, "_encoders", lambda: {})
-    stale = config.project_paths(tmp_path).slides / "tumor_001.tif.fetch.json"
-    stale.parent.mkdir(parents=True)
-    stale.write_text('{"fetch": "range"}')                # left by an interrupted range run
     seen = {}
 
-    def fake_run(jobs, extract_fn, failures_csv, log, keep_ids, prefetch_fn):
-        seen["prefetch_fn"] = prefetch_fn
+    def fake_run(jobs, extract_fn, failures_csv, log, keep_ids, fetch_mode):
+        seen.update(fetch_mode=fetch_mode, keep_ids=keep_ids)
         return runner.RunSummary()
 
     monkeypatch.setattr(runner, "run_jobs", fake_run)
     assert cli.main(["extract", "--set", "c16", *argv]) == 0
-    p = seen["prefetch_fn"]
-    if mode == "range":
-        assert isinstance(p, functools.partial) and p.func is fetch.Prefetcher
-        assert p.keywords == {"download_fn": sparse.fetch_sparse}
-        assert stale.exists()                             # a complete sparse copy is reused, sidecar and all
-    else:
-        assert p is fetch.Prefetcher
-        assert not stale.exists()                         # download() checks every MD5: no range sidecar may stay
+    assert seen == {"fetch_mode": mode, "keep_ids": frozenset({"tumor_108"})}
     log_text = (tmp_path / "data" / "logs" / "extract-c16.log").read_text()
     assert f"fetch mode: {mode} (" in log_text
+
+
+def test_runs_fetch_through_fetch_slide_by_default():
+    assert isinstance(runner.PREFETCH, functools.partial) and runner.PREFETCH.func is fetch.Prefetcher
+    assert runner.PREFETCH.keywords == {"download_fn": sparse.fetch_slide}
+    assert runner.run_jobs.__defaults__[1] is runner.PREFETCH

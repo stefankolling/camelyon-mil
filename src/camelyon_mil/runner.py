@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import dataclasses
+import functools
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from .config import MAX_CONSECUTIVE_DOWNLOAD_FAILURES, NET_MAX_OUTAGE_S, Paths
 from .extract import ExtractOptions, extract_slide
 from .fetch import FetchItem, NetworkUnavailable, Prefetcher
 from .manifest import SlideRecord
-from .sparse import fetch_attrs, sidecar_path
+from .sparse import fetch_attrs, fetch_slide, sidecar_path
 from .store import is_complete
 
 
@@ -102,18 +103,37 @@ def _prune_failures(path: Path, jobs: list[SlideJob]) -> None:
 
 def extract_job(job: SlideJob, encoders: dict, workers: int, extract_fn: Callable[..., dict] = extract_slide) -> dict:
     """Extract one downloaded slide. The HDF5 attrs get the manifest MD5, which names the published file, and how
-    the slide was fetched (sparse.fetch_attrs: range or whole, whether its MD5 was verified)."""
+    the slide was fetched (sparse.fetch_attrs: range or whole, whether its MD5 was verified). A sparse copy planned
+    for other extraction options raises sparse.FetchPlanMismatch."""
     return extract_fn(job.local_path, job.slide_id, job.out_path, encoders,
                       dataclasses.replace(job.options, num_workers=workers),
-                      extra_attrs={"md5": job.md5, **fetch_attrs(job.local_path)})
+                      extra_attrs={"md5": job.md5, **fetch_attrs(job.local_path, job.options)})
+
+
+FETCH_MODES = ("range", "whole")
+PREFETCH = functools.partial(Prefetcher, download_fn=fetch_slide)     # run_jobs' prefetcher: per slide by its options
+
+
+def fetch_options(job: SlideJob, fetch_mode: str, keep_ids: frozenset[str] = frozenset()) -> dict:
+    """sparse.fetch_slide's keywords for the job (FetchItem.options). The whole file in mode "whole" and for a kept
+    slide, which stays on disk for `cm smoke`, `cm qc-augment` and the data tests; else a sparse copy planned with
+    the job's own extraction options, so the fetch and the extraction cannot disagree about the regions."""
+    if fetch_mode not in FETCH_MODES:
+        raise ValueError(f"fetch mode {fetch_mode!r}: one of {', '.join(FETCH_MODES)}")
+    return {"whole": fetch_mode == "whole" or job.slide_id in keep_ids,
+            "region_tiles": job.options.region_tiles, "allow_upsampling": job.options.allow_upsampling}
 
 
 def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failures_csv: Path,
              log: Callable[[str], None] = print,
-             prefetch_fn: Callable[[Iterable[FetchItem]], Iterable] = Prefetcher,
+             prefetch_fn: Callable[[Iterable[FetchItem]], Iterable] = PREFETCH,
              keep_ids: frozenset[str] = frozenset(),
-             max_consecutive_failures: int = MAX_CONSECUTIVE_DOWNLOAD_FAILURES) -> RunSummary:
+             max_consecutive_failures: int = MAX_CONSECUTIVE_DOWNLOAD_FAILURES,
+             fetch_mode: str = "range") -> RunSummary:
     """Download and extract every incomplete job; a failed slide is recorded in failures_csv and skipped.
+
+    fetch_mode "range" fetches a sparse copy of each slide, "whole" the whole file (fetch_options); a slide in
+    keep_ids is always fetched whole and stays on disk.
 
     Raises RunStopped, after the summary line, when the network is down for longer than the download policy's
     outage budget (no failure row: the slide is not at fault), or after max_consecutive_failures download
@@ -128,7 +148,7 @@ def run_jobs(jobs: list[SlideJob], extract_fn: Callable[[SlideJob], dict], failu
             pending.append(j)
     log(f"{len(pending)} to do, {summary.skipped} already complete")
     t0 = time.time()
-    items = [FetchItem(j.url, j.local_path, j.md5, j.size) for j in pending]
+    items = [FetchItem(j.url, j.local_path, j.md5, j.size, fetch_options(j, fetch_mode, keep_ids)) for j in pending]
     stop: str | None = None
     consecutive = 0                                                  # download failures in a row
     with contextlib.closing(iter(prefetch_fn(items))) as fetched:   # an abort cancels running downloads at once
