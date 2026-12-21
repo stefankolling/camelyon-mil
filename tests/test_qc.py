@@ -215,29 +215,42 @@ def test_tumour_coverage_counts_area_in_the_mask_and_tiles_and_the_lesions_no_ti
     h5, xml = _coverage_slide(tmp_path)
     cov = qc.slide_tumour_coverage(h5, xml)
     total = 210_000 + 240_000 + 250_000                                          # µm², exclusions subtracted
-    assert (cov.slide_id, cov.mask_method, cov.lesions, cov.lesions_missed, cov.lesions_unmeasured) == (
-        "tumor_001", config.MASK_METHOD, 3, 1, 0)
+    assert (cov.slide_id, cov.mask_method, cov.lesions, cov.lesions_missed, cov.lesions_unmeasured,
+            cov.lesions_excluded, cov.lesions_excluded_missed) == ("tumor_001", config.MASK_METHOD, 3, 1, 0, 0, 0)
     assert cov.tumour_mm2 == pytest.approx(total / 1e6, rel=0.03)
     assert cov.pct_in_mask == pytest.approx(100 * (210_000 + 250_000) / total, abs=1.0)
     assert cov.pct_in_tiles == pytest.approx(100 * (210_000 + 220 * 272) / total, abs=1.0)
 
 
-def test_a_lesion_without_a_tumour_pixel_is_unmeasured_not_missed_or_covered(tmp_path):
-    """Outside the mask's raster (the slide is 2400 × 1600 µm), or wholly under an exclusion: such a lesion has
-    nothing to measure, and is counted apart, so that a gate on the missed lesions cannot pass it unseen."""
+def test_each_lesion_is_measured_wholly_excluded_or_unmeasured(tmp_path):
+    """Measured: some of its tumour survives the exclusions, and it is covered or missed. Wholly inside exclusions:
+    not tumour in the challenge's reference masks (they paint the exclusions last), so it adds no area; it counts as
+    excluded-missed only if no tile touches its own polygon. Outside the mask's raster: nothing to measure at all,
+    counted apart so that a gate on the missed lesions cannot pass it unseen."""
     h5, _ = _coverage_slide(tmp_path)
     xml = _asap_xml(tmp_path / "tumor_001.xml", [
-        ("Tumor", _box(100, 100, 600, 600)),           # measured: in the mask and the tiles
-        ("Tumor", _box(3000, 3000, 3200, 3200)),       # beyond the slide
+        ("Tumor", _box(100, 100, 600, 600)),           # measured, in the tiles: 250,000 µm²
+        ("_0", _box(1800, 900, 2300, 1400)),           # measured, missed: 250,000 µm²
+        ("_1", _box(700, 100, 800, 200)),              # wholly excluded, in the tiles
+        ("Exclusion", _box(650, 50, 850, 250)),
         ("_0", _box(1700, 100, 1800, 200)),            # wholly excluded, outside the tiles
-        ("Exclusion", _box(1650, 50, 1850, 250)),
+        ("_2", _box(1650, 50, 1850, 250)),
+        ("Tumor", _box(3000, 3000, 3200, 3200)),       # beyond the slide
     ])
     cov = qc.slide_tumour_coverage(h5, xml)
-    assert (cov.lesions, cov.lesions_missed, cov.lesions_unmeasured, cov.pct_in_tiles) == (3, 0, 2, 100.0)
+    assert (cov.lesions, cov.lesions_missed, cov.lesions_unmeasured, cov.lesions_excluded,
+            cov.lesions_excluded_missed) == (5, 1, 1, 2, 1)
+    assert cov.tumour_mm2 == pytest.approx(0.5, rel=0.03) and cov.pct_in_tiles == pytest.approx(50.0, abs=1.0)
+    xml = _asap_xml(tmp_path / "tumor_001.xml", [("Tumor", _box(700, 100, 800, 200)),
+                                                 ("Exclusion", _box(650, 50, 850, 250))])     # nothing left
+    cov = qc.slide_tumour_coverage(h5, xml)
+    assert (cov.lesions, cov.lesions_missed, cov.lesions_unmeasured, cov.lesions_excluded,
+            cov.lesions_excluded_missed, cov.tumour_mm2) == (1, 0, 0, 1, 0, 0.0) and np.isnan(cov.pct_in_tiles)
     xml = _asap_xml(tmp_path / "tumor_001.xml", [("Tumor", _box(3000, 3000, 3200, 3200)),
                                                  ("_1", _box(2500, 0, 2600, 100))])        # both beyond the slide
     cov = qc.slide_tumour_coverage(h5, xml)
-    assert (cov.lesions, cov.lesions_missed, cov.lesions_unmeasured) == (2, 0, 2) and np.isnan(cov.pct_in_tiles)
+    assert (cov.lesions, cov.lesions_missed, cov.lesions_unmeasured, cov.lesions_excluded) == (2, 0, 2, 0)
+    assert np.isnan(cov.pct_in_tiles)
 
 
 def test_tumour_coverage_of_a_file_without_a_mask_method_says_none(tmp_path):

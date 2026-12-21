@@ -241,12 +241,17 @@ def _feature_file(path, mask, coords=((0, 0),), mask_method=config.MASK_METHOD):
                       attrs={"mask_mpp": 16.0, "mask_method": mask_method})
 
 
-def _annotation(x0, y0, x1, y1):
-    """An ASAP file with one tumour rectangle, given in level-0 pixels."""
-    pts = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
-    coords = "".join(f'<Coordinate Order="{k}" X="{x}" Y="{y}" />' for k, (x, y) in enumerate(pts))
-    return (f'<?xml version="1.0"?><ASAP_Annotations><Annotations><Annotation Name="A" Type="Polygon" '
-            f'PartOfGroup="Tumor"><Coordinates>{coords}</Coordinates></Annotation></Annotations>'
+def _annotation(*boxes):
+    """An ASAP file of rectangles (x0, y0, x1, y1), given in level-0 pixels: one tumour rectangle, or ("Exclusion",
+    x0, y0, x1, y1) / ("Tumor", ...) tuples."""
+    boxes = [("Tumor", *boxes)] if boxes and not isinstance(boxes[0], tuple) else boxes
+    body = ""
+    for i, (group, x0, y0, x1, y1) in enumerate(boxes):
+        pts = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+        coords = "".join(f'<Coordinate Order="{k}" X="{x}" Y="{y}" />' for k, (x, y) in enumerate(pts))
+        body += (f'<Annotation Name="A{i}" Type="Polygon" PartOfGroup="{group}"><Coordinates>{coords}</Coordinates>'
+                 '</Annotation>')
+    return (f'<?xml version="1.0"?><ASAP_Annotations><Annotations>{body}</Annotations>'
             '<AnnotationGroups /></ASAP_Annotations>').encode()
 
 
@@ -275,7 +280,9 @@ def test_qc_tumour_reads_only_train_tumour_annotations_and_reports_the_missed_le
     assert "tumor_003: no annotation file (HTTP 404), skipped" in out
     assert ("2 slides, 2 lesions: 1 missed (tumor_002: 1), 0 unmeasured; min 0.0 % of the tumour area in tiles "
             "(tumor_002)") in out
-    assert "criterion NOT met: 1 lesions missed, 0 unmeasured, 1 slides not measured" in out
+    assert ("criterion NOT met: 1 lesions missed, 0 unmeasured, 0 inside exclusions and touched by no tile, "
+            "1 slides not measured") in out
+    assert "inside exclusions (" not in out
     with open(paths.qc / "tumour_coverage.csv") as f:
         rows = list(csv.DictReader(f))
     assert [(r["slide_id"], r["mask_method"], r["lesions"], r["lesions_missed"], r["lesions_unmeasured"])
@@ -301,15 +308,51 @@ def test_qc_tumour_meets_its_criterion_only_with_no_lesion_missed_and_none_unmea
     out = capsys.readouterr().out
     assert "2 slides, 2 lesions: 0 missed, 1 unmeasured (tumor_002: 1); min 100.0 % of the tumour area" in out
     assert "no annotated tumour to measure on 1 slides: tumor_002" in out
-    assert "criterion NOT met: 0 lesions missed, 1 unmeasured, 1 slides not measured" in out
+    assert ("criterion NOT met: 0 lesions missed, 1 unmeasured, 0 inside exclusions and touched by no tile, "
+            "1 slides not measured") in out
     with open(paths.qc / "tumour_coverage.csv") as f:
         assert [(r["slide_id"], r["pct_in_tiles"], r["lesions_unmeasured"]) for r in csv.DictReader(f)] == [
             ("tumor_001", "100.00", "0"), ("tumor_002", "nan", "1")]
     (paths.features / "c16" / "tumor_002.h5").unlink()
     assert cli.main(["qc-tumour"]) == 0
     out = capsys.readouterr().out
-    assert "criterion met: all 1 lesions on 1 slides are touched by a kept tile (0 missed, 0 unmeasured)" in out
+    assert ("criterion met: all 1 lesions on 1 slides are touched by a kept tile (0 missed, 0 unmeasured, "
+            "0 wholly inside exclusions)") in out
     assert "NOT met" not in out
+
+
+def test_qc_tumour_passes_a_lesion_wholly_inside_exclusions_only_if_a_kept_tile_touches_it(tmp_path, monkeypatch,
+                                                                                            capsys):
+    """Tumour drawn wholly inside an exclusion is erased in the challenge's reference masks: it is reported, and
+    fails the criterion only when no kept tile touches its own outline."""
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    paths = config.project_paths(tmp_path)
+    for sid in ("tumor_001", "tumor_002"):                    # one kept tile each, over level-0 px 0–224
+        _feature_file(paths.features / "c16" / f"{sid}.h5", np.ones((40, 60), bool))
+    xml = paths.qc / "annotations" / "tumor_002.xml"
+    bucket._write_atomic(paths.qc / "annotations" / "tumor_001.xml", _annotation(10, 10, 200, 200))
+    bucket._write_atomic(xml, _annotation(("Tumor", 150, 150, 220, 220), ("Tumor", 20, 20, 80, 80),
+                                          ("Exclusion", 10, 10, 100, 100)))
+    monkeypatch.setattr(bucket, "download_small", lambda key, dest: pytest.fail(f"requested {key}"))
+    assert cli.main(["qc-tumour"]) == 0
+    out = capsys.readouterr().out
+    assert "2 slides, 3 lesions: 0 missed, 0 unmeasured; min 100.0 % of the tumour area in tiles" in out
+    assert ("1 lesions lie wholly inside exclusions (tumor_002: 1), erased in the challenge's reference masks: all "
+            "touched by kept tiles") in out
+    assert ("criterion met: all 3 lesions on 2 slides are touched by a kept tile (0 missed, 0 unmeasured, "
+            "1 wholly inside exclusions)") in out
+    with open(paths.qc / "tumour_coverage.csv") as f:
+        assert [(r["slide_id"], r["lesions"], r["lesions_missed"], r["lesions_unmeasured"], r["lesions_excluded"],
+                 r["lesions_excluded_missed"]) for r in csv.DictReader(f)] == [
+            ("tumor_001", "1", "0", "0", "0", "0"), ("tumor_002", "2", "0", "0", "1", "0")]
+    bucket._write_atomic(xml, _annotation(("Tumor", 150, 150, 220, 220), ("Tumor", 1000, 600, 1100, 700),
+                                          ("Exclusion", 900, 500, 1200, 800)))          # away from the tile
+    assert cli.main(["qc-tumour"]) == 0
+    out = capsys.readouterr().out
+    assert ("1 lesions lie wholly inside exclusions (tumor_002: 1), erased in the challenge's reference masks: "
+            "1 touched by no kept tile (tumor_002: 1)") in out
+    assert ("criterion NOT met: 0 lesions missed, 0 unmeasured, 1 inside exclusions and touched by no tile, "
+            "0 slides not measured") in out
 
 
 def test_qc_tumour_without_train_tumour_slides_says_so(tmp_path, monkeypatch, capsys):

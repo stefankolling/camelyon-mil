@@ -103,15 +103,17 @@ def main() -> None:
                   / sum(n for sid, n in base.items() if sid.startswith("normal_")))
         covs = [c for _, _, _, c in rows if c is not None]
         print(f"| {name} | {np.median(dice):.3f} | {dice.min():.3f} | {np.median(prec):.3f} | {np.median(rec):.3f} "
-              f"| {tiles:.2f} | {normal:.2f} | {sum(c[4] for c in covs)} of {sum(c[0] for c in covs)} "
-              f"({len(covs)} slides) | {min(c[3] for c in covs):.1f} |")
+              f"| {tiles:.2f} | {normal:.2f} | {sum(c.lesions_missed for c in covs)} of {sum(c.lesions for c in covs)} "
+              f"({len(covs)} slides) | {min(c.pct_in_tiles for c in covs):.1f} |")
     print(f"\ntiles of the Otsu mask (grid recomputed on the thumbnails): {sum(base.values())}")
     print(f"the Otsu variant equals the stored mask on {sum(otsu_matches_stored)} of "
           f"{len(otsu_matches_stored)} pilot files")
-    print("\nCLAM, per train tumour slide: lesions, tumour mm², % in mask, % in tiles, lesions missed, unmeasured")
+    print("\nCLAM, per train tumour slide: lesions, tumour mm², % in mask, % in tiles, lesions missed, unmeasured, "
+          "wholly inside exclusions (of them touched by no tile)")
     for sid, _, _, c in res["CLAM (median 7, sat > 8/255)"]:
         if c is not None:
-            print(f"  {sid}: {c[0]}, {c[1]:.3f}, {c[2]:.1f}, {c[3]:.1f}, {c[4]}, {c[5]}")
+            print(f"  {sid}: {c.lesions}, {c.tumour_mm2:.3f}, {c.pct_in_mask:.1f}, {c.pct_in_tiles:.1f}, "
+                  f"{c.lesions_missed}, {c.lesions_unmeasured}, {c.lesions_excluded} ({c.lesions_excluded_missed})")
 
 
 if __name__ == "__main__":

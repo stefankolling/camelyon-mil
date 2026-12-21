@@ -186,28 +186,38 @@ def _qc_tumour(paths, any_mask: bool = False) -> int:
     out = paths.qc / "tumour_coverage.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w") as f:
-        f.write("slide_id,mask_method,lesions,tumour_mm2,pct_in_mask,pct_in_tiles,lesions_missed,lesions_unmeasured\n")
+        f.write("slide_id,mask_method,lesions,tumour_mm2,pct_in_mask,pct_in_tiles,lesions_missed,lesions_unmeasured,"
+                "lesions_excluded,lesions_excluded_missed\n")
         f.writelines(f"{r.slide_id},{r.mask_method},{r.lesions},{r.tumour_mm2:.4f},{r.pct_in_mask:.2f},"
-                     f"{r.pct_in_tiles:.2f},{r.lesions_missed},{r.lesions_unmeasured}\n" for r in rows)
+                     f"{r.pct_in_tiles:.2f},{r.lesions_missed},{r.lesions_unmeasured},{r.lesions_excluded},"
+                     f"{r.lesions_excluded_missed}\n" for r in rows)
     w = max([len("mask method")] + [len(r.mask_method) for r in rows])
     print(f"{'slide':10} {'mask method':{w}} {'lesions':>7} {'tumour mm²':>10} {'% in mask':>9} {'% in tiles':>10} "
-          f"{'missed':>6} {'unmeasured':>10}")
+          f"{'missed':>6} {'unmeasured':>10} {'excluded':>8} {'excl. missed':>12}")
     for r in rows:
         print(f"{r.slide_id:10} {r.mask_method:{w}} {r.lesions:7d} {r.tumour_mm2:10.3f} {r.pct_in_mask:9.1f} "
-              f"{r.pct_in_tiles:10.1f} {r.lesions_missed:6d} {r.lesions_unmeasured:10d}")
-    missed = [(r.slide_id, r.lesions_missed) for r in rows if r.lesions_missed]
-    unmeasured = [(r.slide_id, r.lesions_unmeasured) for r in rows if r.lesions_unmeasured]
-    n_missed, n_unmeasured = sum(k for _, k in missed), sum(k for _, k in unmeasured)
+              f"{r.pct_in_tiles:10.1f} {r.lesions_missed:6d} {r.lesions_unmeasured:10d} {r.lesions_excluded:8d} "
+              f"{r.lesions_excluded_missed:12d}")
+
+    def per_slide(field):
+        pairs = [(r.slide_id, getattr(r, field)) for r in rows if getattr(r, field)]
+        return sum(k for _, k in pairs), (f" ({', '.join(f'{s}: {k}' for s, k in pairs)})" if pairs else "")
+
+    (n_missed, missed), (n_unmeasured, unmeasured) = per_slide("lesions_missed"), per_slide("lesions_unmeasured")
+    (n_excluded, excluded), (n_excluded_missed, excluded_missed) = (per_slide("lesions_excluded"),
+                                                                    per_slide("lesions_excluded_missed"))
     no_area = [r.slide_id for r in rows if math.isnan(r.pct_in_tiles)]
     if rows:
-        def listed(pairs):
-            return f" ({', '.join(f'{s}: {k}' for s, k in pairs)})" if pairs else ""
-        line = (f"{len(rows)} slides, {sum(r.lesions for r in rows)} lesions: {n_missed} missed{listed(missed)}, "
-                f"{n_unmeasured} unmeasured{listed(unmeasured)}")
+        line = (f"{len(rows)} slides, {sum(r.lesions for r in rows)} lesions: {n_missed} missed{missed}, "
+                f"{n_unmeasured} unmeasured{unmeasured}")
         if with_area := [r for r in rows if not math.isnan(r.pct_in_tiles)]:
             worst = min(with_area, key=lambda r: r.pct_in_tiles)
             line += f"; min {worst.pct_in_tiles:.1f} % of the tumour area in tiles ({worst.slide_id})"
         print(line)
+    if n_excluded:
+        print(f"{n_excluded} lesions lie wholly inside exclusions{excluded}, erased in the challenge's reference "
+              "masks: " + (f"{n_excluded_missed} touched by no kept tile{excluded_missed}" if n_excluded_missed
+                           else "all touched by kept tiles"))
     if no_area:
         print(f"no annotated tumour to measure on {len(no_area)} slides: {', '.join(no_area)}")
     if skipped:
@@ -215,14 +225,15 @@ def _qc_tumour(paths, any_mask: bool = False) -> int:
     if unreadable:
         print(f"skipped {len(unreadable)} slides with an unreadable annotation: {', '.join(unreadable)}")
     # The criterion (docs/notes/tissue-mask.md): every annotated lesion touched by a kept tile. A lesion or slide
-    # that could not be measured would pass a count of the missed alone unseen, so it fails the criterion too.
+    # that could not be measured would pass a count of the missed alone unseen, so it fails the criterion too. A
+    # lesion wholly inside exclusions is not tumour in the reference masks: it fails only if no tile touches it.
     not_measured = len(no_area) + len(skipped) + len(unreadable)
-    if rows and not (n_missed or n_unmeasured or not_measured):
+    if rows and not (n_missed or n_unmeasured or n_excluded_missed or not_measured):
         print(f"criterion met: all {sum(r.lesions for r in rows)} lesions on {len(rows)} slides are touched by a kept "
-              "tile (0 missed, 0 unmeasured)")
+              f"tile (0 missed, 0 unmeasured, {n_excluded} wholly inside exclusions)")
     else:
-        print(f"criterion NOT met: {n_missed} lesions missed, {n_unmeasured} unmeasured, {not_measured} slides not "
-              "measured")
+        print(f"criterion NOT met: {n_missed} lesions missed, {n_unmeasured} unmeasured, {n_excluded_missed} inside "
+              f"exclusions and touched by no tile, {not_measured} slides not measured")
     print(f"table: {out}")
     return 0
 
