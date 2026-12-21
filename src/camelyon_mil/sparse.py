@@ -15,7 +15,8 @@ The invariant: in the finished copy, every tile of every tiled page is either co
 server) or entirely absent (all zeros). The 1 MiB metadata blocks cut through tiles at their edges, and a partly
 present tile decodes without an error, with wrong pixels: hence step 4 (_complete_tiles).
 An absent tile is not a JPEG stream, and OpenSlide refuses to decode it ("Not a JPEG file"): a read the planning
-missed fails the slide loudly, never silently. The layout code is in tifflayout.py.
+missed fails the slide loudly, never silently. That needs every level in JPEG (or JPEG 2000): a slide with a level in
+another compression falls back to the whole file (tifflayout.map_levels). The layout code is in tifflayout.py.
 """
 from __future__ import annotations
 

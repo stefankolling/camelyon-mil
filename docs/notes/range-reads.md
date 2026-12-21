@@ -93,7 +93,9 @@ bytes that are deliberately not fetched. Integrity rests on these checks instead
   all-zero tile is not a JPEG stream: OpenSlide raises `Not a JPEG file: starts with 0x00 0x00` rather than
   returning blank pixels. A tile the planning missed therefore fails the slide loudly, at stage "extract"; it
   cannot silently change features. (Without step 4 this would not hold: a tile cut by a metadata block decodes
-  silently.)
+  silently.) This needs a decoder that refuses zeros. JPEG does, and JPEG 2000 should by the same argument, but
+  an uncompressed tile of zeros decodes silently, as black (`tests/test_tifflayout.py`). So every level's page
+  must be JPEG or Aperio's JPEG 2000 (`tifflayout.ABSENT_TILE_FAILS`), or the slide falls back to the whole file.
 
 What is lost: nobody checks that the bytes are the *published* file. Each feature file records this. The HDF5
 attrs get `fetch = "range"`, `md5_verified = false`, `bytes_fetched`, `fetch_fraction` and the `etag` (none if
@@ -154,7 +156,8 @@ of the file keeps. It falls back when:
 - OpenSlide reads the slide as a vendor other than "generic-tiff" or "philips", whose tile reads might not
   follow a simple grid;
 - a level does not map to exactly one tiled page;
-- a tile-offset table does not match its page's tile grid.
+- a tile-offset table does not match its page's tile grid;
+- a level's page is in a compression other than JPEG or JPEG 2000, whose decoder might not refuse an absent tile.
 
 Slides that extraction refuses because of their own properties are handled differently: no tissue, a
 resolution coarser than 0.5 µm/px, non-square pixels or no coarse level. The fetcher stops fetching and hands

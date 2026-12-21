@@ -19,6 +19,13 @@ class SparseLayoutError(RuntimeError):
     """The slide's layout is not one the sparse fetch handles; fetch_sparse falls back to the whole file."""
 
 
+# TIFF compressions whose decoder refuses an absent (all-zero) tile: JPEG ("Not a JPEG file", tested) and Aperio's
+# JPEG 2000 (no codestream marker; no CAMELYON16 slide has it). An uncompressed tile of zeros decodes silently, as
+# black, and other codecs may too: a page in any other compression would break the sparse copy's invariant
+# (sparse.py), so map_levels refuses it.
+ABSENT_TILE_FAILS = frozenset({7, 33003, 33005})
+
+
 @dataclass(frozen=True, eq=False)   # compared field by field in the tests: it holds arrays
 class PageLayout:
     width: int
@@ -28,6 +35,7 @@ class PageLayout:
     tile_h: int
     offsets: np.ndarray         # (n,) int64: TileOffsets, or StripOffsets for a page in strips
     counts: np.ndarray          # (n,) int64: TileByteCounts or StripByteCounts
+    compression: int            # the TIFF Compression tag: 7 is JPEG
 
     @property
     def tiles_across(self) -> int:
@@ -90,7 +98,8 @@ def parse_layout(fh, size: int) -> TiffLayout:
                 pages.append(PageLayout(
                     int(page.imagewidth), int(page.imagelength), bool(page.is_tiled),
                     int(page.tilewidth), int(page.tilelength),
-                    np.asarray(page.dataoffsets, np.int64), np.asarray(page.databytecounts, np.int64)))
+                    np.asarray(page.dataoffsets, np.int64), np.asarray(page.databytecounts, np.int64),
+                    int(page.compression)))
                 ifds.append(int(page.offset))
         if not pages:
             raise SparseLayoutError("tifffile finds no page in the slide")
@@ -116,7 +125,8 @@ def file_layout(path: Path | str) -> TiffLayout:
 def map_levels(level_dims, layout: TiffLayout, vendor: str) -> list[PageLayout]:
     """The TIFF page behind each OpenSlide level: the tiled page of exactly the level's size. A Philips slide
     (vendor "philips") stores its levels padded to whole tiles, and OpenSlide clips the padding: there the page may
-    be larger, by less than one tile. Anything but exactly one candidate page per level raises SparseLayoutError."""
+    be larger, by less than one tile. Anything but exactly one candidate page per level raises SparseLayoutError,
+    and so does a level's page in a compression that might decode an absent tile silently (ABSENT_TILE_FAILS)."""
     tiled = [p for p in layout.pages if p.tiled]
     out = []
     for k, (w, h) in enumerate(level_dims):
@@ -134,6 +144,9 @@ def map_levels(level_dims, layout: TiffLayout, vendor: str) -> list[PageLayout]:
         if len(p.offsets) != p.tiles_across * p.tiles_down:
             raise SparseLayoutError(f"level {k}: {len(p.offsets)} tile offsets for a grid of "
                                     f"{p.tiles_across} × {p.tiles_down} tiles")
+        if p.compression not in ABSENT_TILE_FAILS:
+            raise SparseLayoutError(f"level {k}: TIFF compression {p.compression}, not JPEG or JPEG 2000: an "
+                                    "absent tile might decode without an error")
     return out
 
 

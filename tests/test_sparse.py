@@ -342,6 +342,18 @@ def test_a_layout_it_cannot_map_falls_back_to_the_whole_file_with_its_md5_checke
     assert _leftovers(tmp_path / "bad") == []
 
 
+def test_a_slide_whose_levels_are_not_jpeg_falls_back_to_the_whole_file(tmp_path):
+    """An absent Deflate or uncompressed tile need not fail to decode, so the sparse copy's invariant would not
+    hold: the whole file, MD5-checked, instead."""
+    src = write_pyramid_tiff(tmp_path / "s.tif", synthetic_he(1536, 2048, seed=2), 0.25, compression="zlib")
+    md5 = hashlib.md5(src.read_bytes()).hexdigest()
+    with serve_file(src) as (url, _):
+        out = sparse.fetch_sparse(url, tmp_path / "out" / "s.tif", expected_md5=md5)
+    info = sparse.read_sidecar(out)
+    assert out.read_bytes() == src.read_bytes() and info["fetch"] == "whole" and info["md5_verified"] is True
+    assert info["fallback_reason"].startswith("level 0: TIFF compression 8, not JPEG or JPEG 2000")
+
+
 def test_an_object_that_is_not_a_tiff_falls_back_to_the_whole_file(tmp_path):
     payload = b"II*\x00" + bytes(range(256)) * 40                    # a TIFF signature, then garbage
     with serve(payload) as (url, _):

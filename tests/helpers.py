@@ -76,17 +76,19 @@ def fake_bucket(keys, payloads):
     return fake
 
 
-def write_pyramid_tiff(path, img: np.ndarray, mpp0: float, levels: int = 4, tile: int = 256,
-                       bigtiff: bool = True):
-    """A tiled JPEG pyramid with 2× steps that OpenSlide reads as "generic-tiff", at mpp0 µm/px."""
+def write_pyramid_tiff(path, img: np.ndarray, mpp0: float | None, levels: int = 4, tile: int = 256,
+                       bigtiff: bool = True, compression: str | None = "jpeg"):
+    """A tiled pyramid (JPEG by default) with 2× steps that OpenSlide reads as "generic-tiff", at mpp0 µm/px.
+    mpp0=None writes no resolution, so OpenSlide reports no µm/px."""
     from PIL import Image
 
     with tifffile.TiffWriter(path, bigtiff=bigtiff) as tw:
         level = img
         for k in range(levels):
-            tw.write(level, tile=(tile, tile), compression="jpeg", photometric="rgb",
-                     resolution=(1e4 / (mpp0 * 2 ** k), 1e4 / (mpp0 * 2 ** k)), resolutionunit="CENTIMETER",
-                     subfiletype=0 if k == 0 else 1)
+            res = {} if mpp0 is None else {"resolution": (1e4 / (mpp0 * 2 ** k), 1e4 / (mpp0 * 2 ** k)),
+                                           "resolutionunit": "CENTIMETER"}
+            tw.write(level, tile=(tile, tile), compression=compression, photometric="rgb",
+                     subfiletype=0 if k == 0 else 1, **res)
             level = np.asarray(Image.fromarray(level).resize((level.shape[1] // 2, level.shape[0] // 2), Image.BOX))
     return path
 
