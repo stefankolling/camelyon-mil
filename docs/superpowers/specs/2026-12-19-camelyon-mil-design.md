@@ -63,7 +63,7 @@ All data come from the AWS open-data bucket `s3://camelyon-dataset` (public, CC0
 |---|---|---|
 | `manifest` | One table of all slides: ID, dataset, hospital, patient, label, size, MD5 | bucket listing, `reference.csv`, `stages.csv`, `checksums.md5` → `manifest.csv`. Test labels go into a sealed file that only `evaluate` opens. |
 | `split` | CAMELYON17 split by patient: per hospital 5 adaptation / 15 held-out, stratified by node status (pN ≥ pN1mi), fixed seed | manifest → `c17_split.csv` (stamped with the SAP) |
-| `fetch` | Parallel ranged download (8 streams), MD5 check, prefetch the next 2 slides, delete after use | slide ID → local file |
+| `fetch` | Parallel ranged download (8 streams), MD5 check, prefetch the next 2 slides, delete after use. *2026-12-19: by default only the bytes extraction reads are fetched (range reads, decision 8), and their MD5 cannot be checked; whole downloads (kept slides, fallbacks, `--fetch whole`) are still MD5-checked. Each feature file records `fetch` and `md5_verified`; see `docs/notes/range-reads.md`* | slide ID → local file |
 | `tissue` | Tissue mask: saturation, Otsu with a floor, holes filled, at ~16 µm/px. A tile is kept if ≥ 25% of it is tissue. *2026-12-20: Otsu replaced by CLAM's saturation threshold (median 7 px, > 8/255) after the pilot; see `docs/notes/tissue-mask.md`* | slide → mask, tile grid in µm |
 | `extract` | Read large regions, cut 112 µm tiles, resize to 224 px, encode in fixed fp16 batches of 64. Variants: raw (Phikon-v2 + ResNet-50), Macenko (Phikon-v2), 4 HED-augmented views (Phikon-v2, CAMELYON16 training slides only). Keeps the C16 test tiles as JPEG | slide → one HDF5 file per slide |
 | `mil` | Gated ABMIL and the mean-pool model; outer 5-fold CV with an inner early-stopping split; 5-fold ensemble | features, labels → models, out-of-fold predictions |
@@ -126,7 +126,7 @@ All data come from the AWS open-data bucket `s3://camelyon-dataset` (public, CC0
 
 ### 4.5 Data checks before any model sees a label
 
-1. The MD5 of every slide matches `checksums.md5`.
+1. The MD5 of every slide matches `checksums.md5`. *2026-12-19: this holds for whole downloads only (`fetch = "whole"`, `md5_verified = true`). For range-fetched slides (`fetch = "range"`, `md5_verified = false`) the integrity checks of `docs/notes/range-reads.md` replace it; their `md5` attr names the published file and is not a checksum of what was read, so the check reads `md5_verified`, never `md5`. The report counts both kinds (CAMELYON16: 1 whole and verified, 398 range-fetched; `docs/notes/fetch_provenance.py`).*
 2. The manifest reproduces the documented counts (§2).
 3. **Hospital mapping:** scanner and µm/px from each slide's metadata settle which `center` index is which hospital, in both datasets.
 4. **CAMELYON16/17 overlap:** perceptual hashes of thumbnails. CAMELYON17 patients with a near-duplicate CAMELYON16 slide move from held-out to excluded, and this is reported. The rule is fixed in the SAP.

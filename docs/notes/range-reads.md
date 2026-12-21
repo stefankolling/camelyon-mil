@@ -37,7 +37,8 @@ For each slide, in this order:
    data at their edges. A partly present tile is the one thing that could go wrong silently: OpenSlide decodes
    it without an error, with wrong pixels (`tests/test_tifflayout.py` shows it on a tile cut in half). So every
    tile of every tiled page that the copy holds in part is completed: on tumor_108, 12 tiles (2 on each of
-   pages 0–5, 153,593 bytes in 12 requests).
+   pages 0–5, 153,593 bytes in 12 requests, measured with the Otsu tissue mask; with CLAM's mask again 12
+   tiles, 2 on each of pages 0–5).
 
 The invariant of the finished copy: **every tile of every tiled page is either complete, all its bytes as on
 the server, or entirely absent, all zeros.** The tests check it tile by tile against the source, on the
@@ -50,14 +51,16 @@ region's box, so it needs nothing extra.
 
 The bytes are not repacked into a new file. The local file has the slide's full logical size, and every
 fetched byte is written at its original offset (`pwrite`). Everything else is a hole, which APFS does not
-store: tumor_108's copy takes 0.32 GB of disk for 2.15 GB of logical size. OpenSlide opens the copy like the
+store: tumor_108's copy takes 0.32 GB of disk for 2.15 GB of logical size (0.42 GB with CLAM's tissue mask,
+which keeps more tiles). OpenSlide opens the copy like the
 original, finds the same IFDs, and decodes exactly the same JPEG tiles. `extract_slide` runs on it unchanged.
 
 The copy is written as `<slide>.tif.part` and renamed to `<slide>.tif` only once complete. A sidecar
 `<slide>.tif.fetch.json` records how it was fetched: for a sparse copy the size, ETag, bytes and requests, the
-tiles completed per page, and the `region_tiles` and `allow_upsampling` it was planned for. The runner passes
-those two from each job's extraction options, and `extract_job` refuses a copy planned for others
-(`FetchPlanMismatch`). The runner deletes the sidecar together with the slide.
+tiles completed per page, and the `region_tiles`, `allow_upsampling` and tissue `mask_method` it was planned
+for. The runner passes the first two from each job's extraction options, and `extract_job` refuses a copy planned
+for others or with another tissue mask (`FetchPlanMismatch`); the fetcher fetches such a copy again. The runner
+deletes the sidecar together with the slide.
 
 ### Two corrections to the first design
 
@@ -100,9 +103,16 @@ bytes that are deliberately not fetched. Integrity rests on these checks instead
 
 What is lost: nobody checks that the bytes are the *published* file. Each feature file records this. The HDF5
 attrs get `fetch = "range"`, `md5_verified = false`, `bytes_fetched`, `fetch_fraction` and the `etag` (none if
-the server sent none). The `md5` attr stays: it names the published file the slide came from. A whole download
-records `fetch = "whole"` and `md5_verified = true` only when `download()` checked the MD5. A slide without a
-readable sidecar claims nothing: `fetch = "unknown"`, `md5_verified = false`.
+the server sent none). The `md5` attr stays: it names the published file the slide came from, and is not a
+checksum of what was read. A whole download records `fetch = "whole"` and `md5_verified = true` only when
+`download()` checked the MD5. A slide without a readable sidecar claims nothing: `fetch = "unknown"`,
+`md5_verified = false`. A check of the MD5s (spec §4.5, check 1) must therefore read `md5_verified`, never `md5`.
+
+**The ETags do not bring the check back.** An object uploaded in one part has S3's MD5 of the object as its
+ETag: comparing it with `checksums.md5` would prove that the object read under `If-Match` is the published file.
+But all 398 range-fetched slides of the full run record a multipart ETag (`"<hex>-N"`), with N from 39 to 474
+parts, always the size divided by 8 MiB and rounded up. Such an ETag is
+the MD5 of the parts' MD5s, so only the whole file can reproduce it (`docs/notes/fetch_provenance.py`).
 
 ## Equivalence: the proof is in the tests
 
@@ -119,7 +129,8 @@ readable sidecar claims nothing: `fetch = "unknown"`, `md5_verified = false`.
   raises `OpenSlideError`. No byte is fetched twice.
 - **tumor_108** (the `data` test, served locally): 333 of 333 regions are bit-identical to the whole file.
   The mask level image is identical, and `estimate_slide_macenko` gives exactly the same stain vectors. Every
-  one of the 69,524 tiles on the 9 pages is complete (4,427) or absent (65,097).
+  one of the 69,524 tiles on the 9 pages is complete (4,427) or absent (65,097). These counts are from the Otsu
+  tissue mask; with CLAM's mask the test passes too (2026-12-22), with 7,849 tiles complete and 61,675 absent.
 - **The real bucket** (the `network` test): `remote_layout` of the S3 object equals the local file's layout.
   It fetched 7.8 MB in 8 ranges, and every fetched byte equals the local file's.
 

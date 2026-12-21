@@ -12,7 +12,7 @@ The pilot ran on 2026-12-19/20 on the M5 Max (MPS, 4 reader workers).
 **The first tissue mask failed its QC.** It missed pale, infiltrating tumour, so it was replaced by CLAM's saturation threshold (owner decision, 2026-12-20; `docs/notes/tissue-mask.md`). The pilot was then re-extracted with the new mask, and passed:
 - `cm qc-tumour`: all **47 annotated lesions on the 8 tumour slides are touched by kept tiles**, with 100 % of the tumour area in tiles.
 
-**The full CAMELYON16 run passed:** 399 of 399 slides, 0 failed, in 30.2 h of work. On all 111 training tumour slides, `cm qc-tumour` found **2,171 lesions and 0 missed**. One test slide (test_116, tinted glass) is kept with a mask that covers the whole image, by owner decision. See *The full CAMELYON16 run* below.
+**The full CAMELYON16 run passed:** 399 of 399 slides, 0 failed, in 30.2 h of work. On all 111 training tumour slides, `cm qc-tumour` found **2,171 lesions and 0 missed**; 3 of them have no tumour pixel to measure (see *QC on all 399 slides*). One test slide (test_116, tinted glass) is kept with a mask that covers the whole image, by owner decision. See *The full CAMELYON16 run* below.
 
 ## Three attempts
 
@@ -88,7 +88,7 @@ The overlays show that most of the miss is pale perinodal fat and loose connecti
 **Coverage of annotated tumour is the check that matters for this task.** It was run on the 8 pilot tumour slides with their public training annotations, and it found a real defect:
 - **On tumor_004, 6 of the 7 annotated lesions lay entirely outside the kept tiles**, and only 51 % of the tumour area was encoded.
 - The cause: the tumour infiltrates a pale, loosely cellular area whose saturation lies below the Otsu threshold (0.139) that the dark node sets.
-- The other 7 slides were 98–100 % covered.
+- The other 7 slides were 97–100 % covered.
 
 Mask variants, measured on the 20 stored thumbnails (`docs/notes/mask_variants.py`):
 
@@ -135,6 +135,8 @@ The two weak ends, read on the overlays:
 
 **Wall time was 32.8 h.** Of that, the run was paused by hand for 2.9 h (the laptop moved to another network) and the laptop slept for 0.7 h. The remaining 29.2 h of wall time match the 29.1 h of summed per-slide work, so downloading never held extraction up. One slide, tumor_020, was paused mid-extraction; its `seconds` attr includes about 2,370 s of the pause, which the numbers here subtract.
 
+**How the slides were fetched.** MD5 verified: 1 of 399 (tumor_108, downloaded whole). Range-fetched: 398, with `md5_verified = false`; their integrity rests on the checks in `docs/notes/range-reads.md`. Whole-file fallbacks: 0 (no file records a `fallback_reason`, and no log line reports one). All 398 range-fetched slides record a multipart S3 ETag (39–474 parts), which is not the file's MD5, so it cannot stand in for the check. Counted from the HDF5 attrs with `docs/notes/fetch_provenance.py`.
+
 ### Why the projection was low: the pilot sampled one hospital
 
 The pilot took the first 8 `normal_` and the first 8 `tumor_` slides, and all of them come from Radboud. Utrecht's slides (`normal_101`–`160`, `tumor_071`–`111`) have tighter scan regions holding more tissue, so they carry about twice as many tiles:
@@ -158,6 +160,8 @@ The pilot took the first 8 `normal_` and the first 8 `tumor_` slides, and all of
 ### QC on all 399 slides
 
 **`cm qc-tumour`: 111 slides, 2,171 annotated lesions, 0 missed.** On 95 slides, 100.0 % of the tumour area lies in kept tiles. The lowest is 99.3 % (tumor_057, then tumor_049 at 99.3 % and tumor_054 at 99.4 %). What is missing lies at the edge of the tissue. It falls either outside the mask (`pct_in_mask`) or in tiles below the 25 % tissue threshold (`pct_in_tiles`); the CSV has both columns.
+
+**3 lesions are unmeasured.** `cm qc-tumour` now also counts lesions with no tumour pixel to measure, and its criterion needs 0 of them as well as 0 missed. That count was added after the run, and recomputed offline on the run's files: the other columns match the CSV exactly. Each of the 3 is a small tumour annotation lying wholly inside a larger exclusion (tumor_088: 1; tumor_110: 2), so subtracting the exclusions leaves nothing. With the exclusions ignored, all three lie entirely in kept tiles: no tumour is at risk. On these files `cm qc-tumour` therefore reports 0 missed, 3 unmeasured, and the criterion not met. Whether tumour annotated inside an exclusion counts as tumour is an open question for the owner.
 
 **`cm qc-tissue`:**
 
@@ -213,7 +217,7 @@ The pilot took the first 8 `normal_` and the first 8 `tumor_` slides, and all of
 
   Every one recovered without a failure, in 4 s at the median and 20 s at most (590 s in all).
 - **Second Wi-Fi:** from 2026-12-21 11:52 UTC the laptop ran on another network, 2.4 GHz at about −73 dBm, giving about 3 MB/s on one stream and 2 MB/s on 8. The pace did not change. On the tumour slides the run needs only about 1.1 MB/s on average, and the next slide downloads during the current one.
-- **Power:** under full GPU load the charger falls about 8 W short, so the battery sinks slowly even on AC (62 % to 43 % over two hours one night). A guard script, `docs/notes/power_guard.sh`, watched the run. It pauses the extraction (SIGSTOP) at 20 % battery and resumes it (SIGCONT) at 45 %, or after 40 minutes at most. It never had to act.
+- **Power:** under full GPU load the charger falls about 8 W short, so the battery sinks slowly even on AC (62 % to 43 % over two hours one night). A guard script, `docs/notes/power_guard.sh`, watched the run. It pauses the extraction (SIGSTOP) at 20 % battery and resumes it (SIGCONT) at 45 %, or after 40 minutes at most in this run. It never had to act. Since then its longest pause defaults to 25 minutes: the downloader's 30-minute outage budget runs on while the process is stopped. It now takes the PID from the lock that `cm extract` holds, which also stops a second run of the same set, and writes its pauses into the run's log as well.
 - **Sleep and pauses:** after each of them the run resumed by itself without an error. The per-slide `seconds` come from a monotonic clock, which stops during sleep but not while a process is stopped.
 
 **CAMELYON17** (500 labelled slides): at the C16 test pace, scaled by slide size, it projects to about 32 h, fetching about 208 GB of 1,461 GB (at the full run's 14.2 %, up from the pilot's 10.7 %). It needs its own go, and a 5-slide smoke run first, one slide per hospital, because its scanners are untested. The open question on tinted glass goes with that go.
