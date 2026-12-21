@@ -273,15 +273,43 @@ def test_qc_tumour_reads_only_train_tumour_annotations_and_reports_the_missed_le
     assert sorted(p.name for p in (paths.qc / "annotations").iterdir()) == ["tumor_001.xml", "tumor_002.xml"]
     out = capsys.readouterr().out
     assert "tumor_003: no annotation file (HTTP 404), skipped" in out
-    assert "2 slides, 2 lesions: 1 missed (tumor_002: 1); min 0.0 % of the tumour area in tiles (tumor_002)" in out
+    assert ("2 slides, 2 lesions: 1 missed (tumor_002: 1), 0 unmeasured; min 0.0 % of the tumour area in tiles "
+            "(tumor_002)") in out
+    assert "criterion NOT met: 1 lesions missed, 0 unmeasured, 1 slides not measured" in out
     with open(paths.qc / "tumour_coverage.csv") as f:
         rows = list(csv.DictReader(f))
-    assert [(r["slide_id"], r["mask_method"], r["lesions"], r["lesions_missed"]) for r in rows] == [
-        ("tumor_001", config.MASK_METHOD, "1", "0"), ("tumor_002", config.MASK_METHOD, "1", "1")]
+    assert [(r["slide_id"], r["mask_method"], r["lesions"], r["lesions_missed"], r["lesions_unmeasured"])
+            for r in rows] == [("tumor_001", config.MASK_METHOD, "1", "0", "0"),
+                               ("tumor_002", config.MASK_METHOD, "1", "1", "0")]
     assert float(rows[0]["pct_in_tiles"]) == 100.0 and float(rows[1]["pct_in_mask"]) == 100.0
     requested.clear()
     assert cli.main(["qc-tumour"]) == 0                       # the annotations on disk are reused
     assert requested == ["CAMELYON16/annotations/tumor_003.xml"]
+
+
+def test_qc_tumour_meets_its_criterion_only_with_no_lesion_missed_and_none_unmeasured(tmp_path, monkeypatch, capsys):
+    """A lesion outside the mask's raster (e.g. after a scale error) is neither missed nor covered: it is counted
+    as unmeasured, its slide has no tumour area, and the criterion is not met."""
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    paths = config.project_paths(tmp_path)
+    for sid in ("tumor_001", "tumor_002"):
+        _feature_file(paths.features / "c16" / f"{sid}.h5", np.ones((40, 60), bool))       # 1920 × 1280 px
+    bucket._write_atomic(paths.qc / "annotations" / "tumor_001.xml", _annotation(10, 10, 200, 200))
+    bucket._write_atomic(paths.qc / "annotations" / "tumor_002.xml", _annotation(5000, 5000, 5400, 5400))
+    monkeypatch.setattr(bucket, "download_small", lambda key, dest: pytest.fail(f"requested {key}"))
+    assert cli.main(["qc-tumour"]) == 0
+    out = capsys.readouterr().out
+    assert "2 slides, 2 lesions: 0 missed, 1 unmeasured (tumor_002: 1); min 100.0 % of the tumour area" in out
+    assert "no annotated tumour to measure on 1 slides: tumor_002" in out
+    assert "criterion NOT met: 0 lesions missed, 1 unmeasured, 1 slides not measured" in out
+    with open(paths.qc / "tumour_coverage.csv") as f:
+        assert [(r["slide_id"], r["pct_in_tiles"], r["lesions_unmeasured"]) for r in csv.DictReader(f)] == [
+            ("tumor_001", "100.00", "0"), ("tumor_002", "nan", "1")]
+    (paths.features / "c16" / "tumor_002.h5").unlink()
+    assert cli.main(["qc-tumour"]) == 0
+    out = capsys.readouterr().out
+    assert "criterion met: all 1 lesions on 1 slides are touched by a kept tile (0 missed, 0 unmeasured)" in out
+    assert "NOT met" not in out
 
 
 def test_qc_tumour_without_train_tumour_slides_says_so(tmp_path, monkeypatch, capsys):

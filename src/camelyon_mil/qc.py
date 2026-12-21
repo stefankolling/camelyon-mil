@@ -148,6 +148,7 @@ class TumourCoverage:
     pct_in_mask: float        # % of that area inside the tissue mask (nan without tumour area)
     pct_in_tiles: float       # % inside the kept tiles
     lesions_missed: int       # lesions that no kept tile touches
+    lesions_unmeasured: int   # lesions without a tumour pixel to measure: outside the raster, or wholly excluded
 
 
 def _window(pts: np.ndarray, w: int, h: int) -> tuple[int, int, int, int]:
@@ -177,13 +178,15 @@ def _raster(polygons: list[np.ndarray], size: tuple[int, int], origin: tuple[int
 
 
 def tumour_coverage(ann: Annotation, mask: np.ndarray, mask_mpp: float, coords0: np.ndarray, tile_size0: float,
-                    mpp0: float, factor: int = RASTER_FACTOR) -> tuple[int, float, float, float, int]:
-    """(lesions, tumour mm², % in mask, % in tiles, lesions missed) of the annotation against a tissue mask (at
-    mask_mpp µm/px) and the kept tiles (level-0 top-left corners coords0, edge tile_size0 level-0 px).
+                    mpp0: float, factor: int = RASTER_FACTOR) -> tuple[int, float, float, float, int, int]:
+    """(lesions, tumour mm², % in mask, % in tiles, lesions missed, lesions unmeasured) of the annotation against a
+    tissue mask (at mask_mpp µm/px) and the kept tiles (level-0 top-left corners coords0, edge tile_size0 level-0 px).
 
     The tumour (exclusions subtracted) is rasterised at factor × the mask resolution, over the window its lesions
     span. A raster pixel is in a tile if it overlaps the tile at all; a lesion is missed if none of its tumour pixels
-    is in a tile."""
+    is in a tile. A lesion with no tumour pixel at all is unmeasured, neither missed nor covered: it lies outside the
+    mask's raster (coordinates beyond the slide, e.g. after a scale error) or wholly under exclusions. A gate on the
+    missed lesions alone would pass it unseen, so `cm qc-tumour` requires 0 of both."""
     scale = mpp0 / mask_mpp * factor                       # raster pixels per level-0 pixel
     h, w = mask.shape[0] * factor, mask.shape[1] * factor
     tumour_px = [p * scale for p in ann.tumour]
@@ -191,7 +194,7 @@ def tumour_coverage(ann: Annotation, mask: np.ndarray, mask_mpp: float, coords0:
     n = len(tumour_px)
     x0, y0, x1, y1 = _window(np.concatenate(tumour_px) if n else np.zeros((0, 2)), w, h)
     if x1 <= x0 or y1 <= y0:
-        return n, 0.0, math.nan, math.nan, 0
+        return n, 0.0, math.nan, math.nan, 0, n
     tumour = _raster(tumour_px, (x1 - x0, y1 - y0), (x0, y0), exclusion_px)
     tiles = np.zeros_like(tumour)
     for tx, ty in np.asarray(coords0, float).reshape(-1, 2):
@@ -199,21 +202,24 @@ def tumour_coverage(ann: Annotation, mask: np.ndarray, mask_mpp: float, coords0:
         r0, r1 = math.floor(ty * scale) - y0, math.ceil((ty + tile_size0) * scale) - y0
         if c1 > 0 and r1 > 0 and c0 < tiles.shape[1] and r0 < tiles.shape[0]:
             tiles[max(r0, 0):r1, max(c0, 0):c1] = True
-    missed = 0
+    missed = unmeasured = 0
     for p in tumour_px:
         a0, b0, a1, b1 = _window(p, w, h)
         a0, b0, a1, b1 = max(a0, x0) - x0, max(b0, y0) - y0, min(a1, x1) - x0, min(b1, y1) - y0
-        if a1 <= a0 or b1 <= b0:
-            continue
-        lesion = _raster([p], (a1 - a0, b1 - b0), (x0 + a0, y0 + b0)) & tumour[b0:b1, a0:a1]
-        missed += bool(lesion.any() and not (lesion & tiles[b0:b1, a0:a1]).any())
+        lesion = (_raster([p], (a1 - a0, b1 - b0), (x0 + a0, y0 + b0)) & tumour[b0:b1, a0:a1]
+                  if a1 > a0 and b1 > b0 else None)
+        if lesion is None or not lesion.any():
+            unmeasured += 1
+        else:
+            missed += not (lesion & tiles[b0:b1, a0:a1]).any()
     rr, cc = np.nonzero(tumour)
     area = len(rr)
     if not area:
-        return n, 0.0, math.nan, math.nan, missed
+        return n, 0.0, math.nan, math.nan, missed, unmeasured
     in_mask = int(mask[(rr + y0) // factor, (cc + x0) // factor].sum())
     in_tiles = int(tiles[rr, cc].sum())
-    return n, area * (mask_mpp / factor / 1000) ** 2, 100.0 * in_mask / area, 100.0 * in_tiles / area, missed
+    return (n, area * (mask_mpp / factor / 1000) ** 2, 100.0 * in_mask / area, 100.0 * in_tiles / area, missed,
+            unmeasured)
 
 
 def slide_tumour_coverage(h5_path: Path, annotation_path: Path, factor: int = RASTER_FACTOR) -> TumourCoverage:
@@ -221,9 +227,9 @@ def slide_tumour_coverage(h5_path: Path, annotation_path: Path, factor: int = RA
     _, mask = read_mask_and_thumbnail(h5_path)
     attrs = read_attrs(h5_path)
     coords0, tile_size0 = read_coords(h5_path)
-    n, mm2, in_mask, in_tiles, missed = tumour_coverage(read_annotation(annotation_path), mask, attrs["mask_mpp"],
-                                                        coords0, tile_size0, attrs["mpp0"], factor)
-    return TumourCoverage(Path(h5_path).stem, attrs.get("mask_method") or "none", n, mm2, in_mask, in_tiles, missed)
+    cov = tumour_coverage(read_annotation(annotation_path), mask, attrs["mask_mpp"], coords0, tile_size0,
+                          attrs["mpp0"], factor)
+    return TumourCoverage(Path(h5_path).stem, attrs.get("mask_method") or "none", *cov)
 
 
 def _grid_sheet(cells: list[Image.Image], cols: int, cell_w: int, cell_h: int) -> Image.Image:
