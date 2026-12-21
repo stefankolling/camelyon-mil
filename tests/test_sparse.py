@@ -654,7 +654,22 @@ def test_fetch_whole_records_a_checked_md5_and_never_reuses_a_sparse_copy(small,
         assert sparse.read_sidecar(tmp_path / "r.tif")["region_tiles"] == 4
 
 
-# ---------------------------------------------------------------- the real slide
+# ---------------------------------------------------------------- the library versions and the real slide
+
+# The versions the sparse fetch's tile model was verified with: OpenSlide's compute_region and Philips clipping
+# (tifflayout.box_tiles, map_levels) and tifffile's parse, including the OSError it swallows while it walks the
+# IFD chain (sparse.remote_layout). Another version fails loudly, not silently (an absent tile is not a JPEG), but
+# it could fail or fall back slides that work today. Not a pin: a tripwire.
+TESTED_OPENSLIDE = "4.0.1"
+TESTED_TIFFFILE = "2026.12.12"
+
+
+def test_openslide_and_tifffile_are_the_versions_the_tile_model_was_verified_with():
+    assert (openslide.__library_version__, tifffile.__version__) == (TESTED_OPENSLIDE, TESTED_TIFFFILE), (
+        f"OpenSlide {openslide.__library_version__} and tifffile {tifffile.__version__}, but the sparse fetch was "
+        f"verified with OpenSlide {TESTED_OPENSLIDE} and tifffile {TESTED_TIFFFILE}: run the data tests on "
+        "tumor_108 (uv run pytest -m 'data and not model and not network'), and if they pass, update TESTED_*")
+
 
 
 @pytest.mark.data
