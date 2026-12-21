@@ -113,8 +113,9 @@ How `cm qc-tumour` measures, per slide: groups `Tumor`, `_0` and `_1` are tumour
 subtracted; the tumour is rasterised at 4 × the mask resolution (~4 µm/px); a raster pixel is in the tiles when
 it overlaps a kept tile. Each lesion then falls into one of three classes:
 - **Measured:** some of its tumour pixels survive the exclusions. It is missed when none of them is in a tile.
-- **Excluded:** its own outline has pixels in the raster, but none survive the exclusions. It is not tumour (see
-  below) and adds no area, but it fails the criterion if no tile touches its own outline, exclusions ignored.
+- **Excluded:** its own outline has pixels in the raster, but none survive the exclusions. It adds no tumour
+  area, but it counts as tumour for the criterion (see below): it fails if no tile touches its own outline,
+  exclusions ignored.
 - **Unmeasured:** its outline has no pixel in the raster at all (coordinates beyond the slide, e.g. after a scale
   error). It is neither missed nor covered, so a count of the missed alone would pass it unseen; the criterion
   fails on it, as on a slide with no tumour to measure or one skipped for its annotation.
@@ -122,16 +123,16 @@ it overlaps a kept tile. Each lesion then falls into one of three classes:
 The reference script of the pilot gave the same numbers, except tumor_002's tiles (98.0 % there, 97.3 % here: it
 drew each tile one pixel larger).
 
-**Tumour drawn wholly inside an exclusion is not tumour.** The challenge made its reference masks with ASAP's
-`AnnotationToMask`, label map `_0`, `_1` → tumour and `_2` → 0, in the conversion order `_0, _1, _2`. The
-exclusions are painted last, so a tumour polygon lying wholly inside one is erased. `cm qc-tumour` follows the
-same order: tumour first, exclusions subtracted after. The bucket's 111 train annotation files name the groups
-`Tumor` (2,171 annotations) and `Exclusion` (425), not `_0`–`_2`; they take the places of `_0`/`_1` and `_2`.
-
-On the full run, 3 of the 2,171 lesions are excluded, none on the pilot: small tumour annotations lying wholly
-inside a larger exclusion (tumor_088: 1; tumor_110: 2). With the exclusions ignored, all three lie entirely in
-kept tiles, so the criterion is met: 0 missed, 0 unmeasured, 0 excluded ones untouched. The classes were added
-after the run and computed offline from its files.
+**Tumour drawn wholly inside an exclusion counts as tumour, for coverage.** On the full run, 3 of the 2,171
+lesions are excluded, none on the pilot: small tumour annotations lying wholly inside a larger exclusion
+(tumor_088: 1; tumor_110: 2). The challenge's reference masks disagree on them. tumor_088's mask erases its one:
+all of it carries the label that mask gives exclusions. tumor_110's mask keeps both as tumour (92.8 % and 84.6 %
+of their pixels, read at 16× downsampling). So the rule here is the conservative one: such a lesion is tumour,
+and fails the criterion when no kept tile touches its own outline. The tumour area and its % in tiles still
+subtract every exclusion. With the exclusions ignored, all three lie entirely in kept tiles, so the criterion is
+met: 0 missed, 0 unmeasured, 0 excluded ones untouched. The classes were added after the run and computed
+offline from its files. The bucket's 111 train annotation files name their groups `Tumor` (2,171 annotations)
+and `Exclusion` (425), none `_0`–`_2`.
 
 ## No mixing of masks
 
@@ -171,3 +172,7 @@ Code that reads the feature files later (Plan 2 on) follows the reader rule of t
   keeps large holes as holes; this mask keeps the post-processing of the Otsu mask, as decided.
 - Pen marks, debris and the edge of the cover glass are kept as tissue when saturated, as before (CLAM's
   defaults have no pen filter).
+- **The challenge's tumour reference masks are not uniform.** They encode their labels differently between
+  slides (tumor_088's uses 0/1/2 with 2 = tumour, tumor_110's uses 0/2) and treat tumour drawn inside an
+  exclusion inconsistently (see *The QC criterion*), so any later use of them, such as localisation in Plan 4,
+  must normalise the labels and settle that rule explicitly.

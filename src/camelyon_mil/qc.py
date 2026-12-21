@@ -150,8 +150,8 @@ class TumourCoverage:
     pct_in_tiles: float       # % inside the kept tiles
     lesions_missed: int       # lesions that no kept tile touches
     lesions_unmeasured: int   # lesions without a pixel in the mask's raster (e.g. after a scale error)
-    lesions_excluded: int     # lesions wholly inside exclusions: no tumour in the challenge's reference masks
-    lesions_excluded_missed: int  # of those, the ones whose own polygon no kept tile touches
+    lesions_excluded: int     # lesions wholly inside exclusions: counted as tumour for the criterion
+    lesions_excluded_missed: int  # of those, the ones whose own polygon no kept tile touches: they fail it
 
 
 class Coverage(NamedTuple):
@@ -201,8 +201,9 @@ def tumour_coverage(ann: Annotation, mask: np.ndarray, mask_mpp: float, coords0:
     span. A raster pixel is in a tile if it overlaps the tile at all. Each lesion falls into one of three classes:
     - measured: some of its tumour pixels survive the exclusions; it is missed if none of them is in a tile;
     - excluded: its own polygon has pixels in the raster, but none survive the exclusions. The challenge's reference
-      masks paint the exclusions last, so such a lesion is not tumour there; it is still counted as excluded-missed
-      if no tile touches its own polygon, exclusions ignored;
+      masks disagree on such lesions (tumor_088's erases its one, tumor_110's keeps both as tumour), so it is taken
+      as tumour for the criterion, conservatively: it is excluded-missed if no tile touches its own polygon,
+      exclusions ignored. It adds no tumour area;
     - unmeasured: its polygon has no pixel in the raster at all (coordinates beyond the slide, e.g. after a scale
       error). A gate on the missed lesions alone would pass it unseen, so `cm qc-tumour` requires 0 of these."""
     scale = mpp0 / mask_mpp * factor                       # raster pixels per level-0 pixel

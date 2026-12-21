@@ -224,8 +224,8 @@ def test_tumour_coverage_counts_area_in_the_mask_and_tiles_and_the_lesions_no_ti
 
 def test_each_lesion_is_measured_wholly_excluded_or_unmeasured(tmp_path):
     """Measured: some of its tumour survives the exclusions, and it is covered or missed. Wholly inside exclusions:
-    not tumour in the challenge's reference masks (they paint the exclusions last), so it adds no area; it counts as
-    excluded-missed only if no tile touches its own polygon. Outside the mask's raster: nothing to measure at all,
+    it adds no area, and, as the reference masks disagree on such lesions, it counts as tumour for the criterion:
+    excluded-missed if no tile touches its own polygon. Outside the mask's raster: nothing to measure at all,
     counted apart so that a gate on the missed lesions cannot pass it unseen."""
     h5, _ = _coverage_slide(tmp_path)
     xml = _asap_xml(tmp_path / "tumor_001.xml", [

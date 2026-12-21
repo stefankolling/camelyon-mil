@@ -215,9 +215,10 @@ def _qc_tumour(paths, any_mask: bool = False) -> int:
             line += f"; min {worst.pct_in_tiles:.1f} % of the tumour area in tiles ({worst.slide_id})"
         print(line)
     if n_excluded:
-        print(f"{n_excluded} lesions lie wholly inside exclusions{excluded}, erased in the challenge's reference "
-              "masks: " + (f"{n_excluded_missed} touched by no kept tile{excluded_missed}" if n_excluded_missed
-                           else "all touched by kept tiles"))
+        print(f"{n_excluded} lesions lie wholly inside exclusions{excluded}, counted as tumour (the challenge's "
+              "reference masks treat such lesions inconsistently): "
+              + (f"{n_excluded_missed} touched by no kept tile{excluded_missed}" if n_excluded_missed
+                 else "all touched by kept tiles"))
     if no_area:
         print(f"no annotated tumour to measure on {len(no_area)} slides: {', '.join(no_area)}")
     if skipped:
@@ -226,7 +227,8 @@ def _qc_tumour(paths, any_mask: bool = False) -> int:
         print(f"skipped {len(unreadable)} slides with an unreadable annotation: {', '.join(unreadable)}")
     # The criterion (docs/notes/tissue-mask.md): every annotated lesion touched by a kept tile. A lesion or slide
     # that could not be measured would pass a count of the missed alone unseen, so it fails the criterion too. A
-    # lesion wholly inside exclusions is not tumour in the reference masks: it fails only if no tile touches it.
+    # lesion wholly inside exclusions counts as tumour, as the reference masks disagree on such lesions: it fails
+    # if no tile touches its own outline.
     not_measured = len(no_area) + len(skipped) + len(unreadable)
     if rows and not (n_missed or n_unmeasured or n_excluded_missed or not_measured):
         print(f"criterion met: all {sum(r.lesions for r in rows)} lesions on {len(rows)} slides are touched by a kept "

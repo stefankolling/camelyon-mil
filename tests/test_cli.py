@@ -323,8 +323,8 @@ def test_qc_tumour_meets_its_criterion_only_with_no_lesion_missed_and_none_unmea
 
 def test_qc_tumour_passes_a_lesion_wholly_inside_exclusions_only_if_a_kept_tile_touches_it(tmp_path, monkeypatch,
                                                                                             capsys):
-    """Tumour drawn wholly inside an exclusion is erased in the challenge's reference masks: it is reported, and
-    fails the criterion only when no kept tile touches its own outline."""
+    """Tumour drawn wholly inside an exclusion, on which the challenge's reference masks disagree, counts as tumour:
+    it is reported apart, and fails the criterion when no kept tile touches its own outline."""
     monkeypatch.setenv("CM_ROOT", str(tmp_path))
     paths = config.project_paths(tmp_path)
     for sid in ("tumor_001", "tumor_002"):                    # one kept tile each, over level-0 px 0–224
@@ -337,8 +337,8 @@ def test_qc_tumour_passes_a_lesion_wholly_inside_exclusions_only_if_a_kept_tile_
     assert cli.main(["qc-tumour"]) == 0
     out = capsys.readouterr().out
     assert "2 slides, 3 lesions: 0 missed, 0 unmeasured; min 100.0 % of the tumour area in tiles" in out
-    assert ("1 lesions lie wholly inside exclusions (tumor_002: 1), erased in the challenge's reference masks: all "
-            "touched by kept tiles") in out
+    assert ("1 lesions lie wholly inside exclusions (tumor_002: 1), counted as tumour (the challenge's reference "
+            "masks treat such lesions inconsistently): all touched by kept tiles") in out
     assert ("criterion met: all 3 lesions on 2 slides are touched by a kept tile (0 missed, 0 unmeasured, "
             "1 wholly inside exclusions)") in out
     with open(paths.qc / "tumour_coverage.csv") as f:
@@ -349,8 +349,8 @@ def test_qc_tumour_passes_a_lesion_wholly_inside_exclusions_only_if_a_kept_tile_
                                           ("Exclusion", 900, 500, 1200, 800)))          # away from the tile
     assert cli.main(["qc-tumour"]) == 0
     out = capsys.readouterr().out
-    assert ("1 lesions lie wholly inside exclusions (tumor_002: 1), erased in the challenge's reference masks: "
-            "1 touched by no kept tile (tumor_002: 1)") in out
+    assert ("1 lesions lie wholly inside exclusions (tumor_002: 1), counted as tumour (the challenge's reference "
+            "masks treat such lesions inconsistently): 1 touched by no kept tile (tumor_002: 1)") in out
     assert ("criterion NOT met: 0 lesions missed, 0 unmeasured, 1 inside exclusions and touched by no tile, "
             "0 slides not measured") in out
 

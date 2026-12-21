@@ -3240,9 +3240,9 @@ After the failed pilot (the network in the neighbour's flat gives 2–6 MB/s wit
 ## Addendum: Task 16 — tissue mask = CLAM's saturation threshold, plus a tumour-coverage QC (pilot finding 2026-12-20)
 
 Adopted by the owner on 2026-12-20; the pilot was re-extracted and confirmed (47 of 47 lesions touched by kept
-tiles); the full CAMELYON16 run found 2,171 lesions and 0 missed, 3 of them wholly inside an exclusion (not
-tumour in the challenge's reference masks) and touched by kept tiles (`docs/pilot-report.md`). Details and numbers:
-`docs/notes/tissue-mask.md`.
+tiles); the full CAMELYON16 run found 2,171 lesions and 0 missed, 3 of them wholly inside an exclusion (the
+challenge's reference masks disagree on these; counted as tumour) and touched by kept tiles (`docs/pilot-report.md`).
+Details and numbers: `docs/notes/tissue-mask.md`.
 - **Why.** The pilot's mask (saturation above max(Otsu, 0.05)) gave a median Dice of 0.576: precision ~1.0, recall
   0.41. On tumor_004, 6 of 7 annotated lesions (pale infiltrating tumour, below the Otsu threshold of 0.139 that
   the dark node sets) lay outside every kept tile; 51 % of its tumour area was in tiles.
