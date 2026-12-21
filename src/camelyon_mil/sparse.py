@@ -23,6 +23,7 @@ from __future__ import annotations
 import bisect
 import concurrent.futures
 import contextlib
+import fcntl
 import io
 import json
 import logging
@@ -336,6 +337,19 @@ def _fill(remote: RemoteFile, region_tiles: int, allow_upsampling: bool, n_strea
     return _complete_tiles(remote, layout, n_streams)
 
 
+def _flush(path: Path) -> None:
+    """Write the file's data through to the disk: os.fsync, and on macOS also F_FULLFSYNC, without which the drive
+    may still hold it in its cache. A sparse copy has no MD5: a tile half written before a crash or a power loss
+    would decode silently, so the copy is flushed before it is renamed into place and its sidecar written."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+        if hasattr(fcntl, "F_FULLFSYNC"):
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+    finally:
+        os.close(fd)
+
+
 def sidecar_path(dest: Path) -> Path:
     """`<slide>.fetch.json`: how the local slide was fetched. Deleted together with the slide."""
     return dest.with_name(dest.name + SIDECAR_SUFFIX)
@@ -469,6 +483,8 @@ def fetch_sparse(url: str, dest: Path, *, expected_md5: str | None = None, expec
             _write_sidecar(dest, {"fetch": "whole", "md5_verified": expected_md5 is not None,
                                   "fallback_reason": str(e)})
             return dest
+        with fetch._local(part, "flush"):
+            _flush(part)
         os.replace(part, dest)
     finally:
         part.unlink(missing_ok=True)

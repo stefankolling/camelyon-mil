@@ -468,6 +468,21 @@ def test_a_complete_copy_or_a_matching_whole_file_is_reused_without_a_request(sm
         assert sparse.read_sidecar(whole)["fetch"] == "range" and whole.stat().st_size == small.src.stat().st_size
 
 
+def test_the_sparse_copy_is_flushed_to_disk_before_it_is_renamed_into_place(small, tmp_path, monkeypatch):
+    real, seen = sparse._flush, []
+    dest = tmp_path / "s.tif"
+
+    def spy(path):
+        seen.append((path.name, path.stat().st_size, dest.exists(), sparse.sidecar_path(dest).exists()))
+        real(path)
+
+    monkeypatch.setattr(sparse, "_flush", spy)
+    with serve_file(small.src) as (url, _):
+        sparse.fetch_sparse(url, dest)
+    assert seen == [("s.tif.part", small.src.stat().st_size, False, False)]     # the whole copy, before the rename
+    assert dest.exists() and sparse.read_sidecar(dest)["fetch"] == "range"
+
+
 def test_a_size_other_than_the_manifests_is_refused_before_any_byte(small, tmp_path, fake_time):
     with serve_file(small.src) as (url, st), pytest.raises(ValueError, match="manifest"):
         sparse.fetch_sparse(url, tmp_path / "s.tif", expected_size=123)
