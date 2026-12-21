@@ -379,6 +379,63 @@ def test_a_slide_extraction_refuses_is_fetched_without_error_and_refused_by_extr
                               extract.ExtractOptions(num_workers=0), device=torch.device("cpu"))
 
 
+def test_a_vendor_outside_the_simple_grid_drivers_falls_back_to_the_whole_file(small, tmp_path, monkeypatch):
+    """Only drivers whose region reads follow a plain tile grid are planned tile by tile; any other is fetched
+    whole. Here generic-tiff is taken off the allow-list."""
+    monkeypatch.setattr(sparse, "_SIMPLE_GRID_VENDORS", frozenset({"philips"}))
+    with serve_file(small.src) as (url, _):
+        out = sparse.fetch_sparse(url, tmp_path / "s.tif", expected_md5=small.md5)
+    info = sparse.read_sidecar(out)
+    assert out.read_bytes() == small.src.read_bytes() and info["fetch"] == "whole" and info["md5_verified"] is True
+    assert info["fallback_reason"] == "OpenSlide reads the slide as 'generic-tiff', not one of ['philips']"
+
+
+def _spy(monkeypatch, name):
+    """Record the calls of sparse.<name>, which still runs."""
+    real, calls = getattr(sparse, name), []
+
+    def wrapped(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sparse, name, wrapped)
+    return calls
+
+
+def test_a_mask_level_over_the_pixel_limit_is_not_fetched_and_extraction_refuses_the_slide(small, tmp_path,
+                                                                                            monkeypatch):
+    """A slide without a coarse enough level (here: a limit below the mask level's size): the fetcher skips the
+    mask pages, which could be gigabytes, and hands the copy over; extract_slide raises MaskLevelError."""
+    for module in (tissue, sparse):
+        monkeypatch.setattr(module, "MAX_MASK_LEVEL_PX", 1000)
+    whole_pages, boxes = _spy(monkeypatch, "page_ranges"), _spy(monkeypatch, "box_tiles")
+    with serve_file(small.src) as (url, _):
+        out = sparse.fetch_sparse(url, tmp_path / "out" / "s.tif")
+    assert whole_pages == [] and boxes == []                       # neither the mask pages nor any region
+    assert sparse.read_sidecar(out)["fetch"] == "range"
+    assert_tiles_whole_or_absent(out, small.src)
+    with pytest.raises(tissue.MaskLevelError, match="the slide has no coarse enough level"):
+        extract.extract_slide(out, "x", tmp_path / "x.h5", {"phikon": StubEncoder()},
+                              extract.ExtractOptions(num_workers=0), device=torch.device("cpu"))
+
+
+def test_a_slide_without_a_resolution_is_handed_over_after_its_metadata(tmp_path, monkeypatch):
+    """No µm/px in the metadata: OpenSlide opens the copy but the reader refuses it (sparse._open gives None), so
+    nothing past the metadata is planned, and extract_slide refuses the slide from its metadata alone."""
+    monkeypatch.setattr(sparse, "_BLOCK", 4 * KIB)
+    src = write_pyramid_tiff(tmp_path / "s.tif", synthetic_he(1536, 2048, seed=2), None)
+    vendors, whole_pages = _spy(monkeypatch, "map_levels"), _spy(monkeypatch, "page_ranges")
+    with serve_file(src) as (url, _):
+        out = sparse.fetch_sparse(url, tmp_path / "out" / "s.tif", max_gap=0)
+    assert vendors == [] and whole_pages == []
+    info = sparse.read_sidecar(out)
+    assert info["fetch"] == "range" and info["bytes_fetched"] < src.stat().st_size / 2
+    assert_tiles_whole_or_absent(out, src)
+    with pytest.raises(ValueError, match="no µm/px in the slide metadata"):
+        extract.extract_slide(out, "x", tmp_path / "x.h5", {"phikon": StubEncoder()},
+                              extract.ExtractOptions(num_workers=0), device=torch.device("cpu"))
+
+
 def test_a_complete_copy_or_a_matching_whole_file_is_reused_without_a_request(small, tmp_path):
     dest = tmp_path / "s.tif"
     with serve_file(small.src) as (url, st):
