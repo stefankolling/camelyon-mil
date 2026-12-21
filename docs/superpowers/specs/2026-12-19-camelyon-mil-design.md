@@ -135,6 +135,8 @@ All data come from the AWS open-data bucket `s3://camelyon-dataset` (public, CC0
 
 All of these go into a generated data-validation report.
 
+**Reading the features.** Every consumer of the feature files (the data-validation report, `mil`, `adapt`, `explain`) reads `data/features/<set>/*.h5`, not recursively, and requires `mask_method == config.MASK_METHOD` of every file. Files made with an earlier tissue mask lie in `data/features/superseded/<set>/` and are never features (`docs/notes/tissue-mask.md`, *No mixing of masks*).
+
 ## 5. Analysis plan (content fixed here; the SAP document itself is written in step 2)
 
 Structure: the JAMA SAP guideline (Gamble et al. 2017), plus the TRIPOD+AI reporting items.

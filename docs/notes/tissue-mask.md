@@ -117,9 +117,12 @@ Every feature file records `mask_method`. What is guaranteed:
 
 - `cm extract` counts a complete file as done only if it records the current method (`runner.is_done`). Before it
   fetches anything, it moves every file of its jobs made with another mask, or recording none (the 20 pilot
-  files), to `features/<set>/superseded/<id>.<method or "unknown">.h5`, logs it, and extracts the slide again. So
-  from the start of a run, each of its slides has in `features/<set>/` a file made with the current mask or no
-  file at all, even if a re-extraction fails or the run stops.
+  files), to `features/superseded/<set>/<id>.<method or "unknown">.h5`, logs it, and extracts the slide again. A
+  slide superseded again with the same method gets `<id>.<method>.2.h5`, then `.3.h5`, and so on: no old file is
+  overwritten. So from the start of a run, each of its slides has in `features/<set>/` a file made with the
+  current mask or no file at all, even if a re-extraction fails or the run stops. The superseded files lie
+  outside `features/<set>/`, so a reader of the set's features cannot take them in, not even one that searches
+  recursively.
 - A run with `--only` touches only its own slides: the files of other slides stay where they are, whatever their
   mask, until a run includes them.
 - `cm qc-tissue` and `cm qc-tumour` read only files made with the current mask. Each other one gets a warning
@@ -127,7 +130,8 @@ Every feature file records `mask_method`. What is guaranteed:
   `mask_method`.
 - A sparse slide copy records the mask it was planned with, and is fetched again for another one.
 
-Not covered here: code that reads the feature files later (Plan 2) must check `mask_method` itself.
+Code that reads the feature files later (Plan 2 on) follows the reader rule of the spec (§4.5): it reads
+`features/<set>/*.h5`, not recursively, and requires `mask_method == config.MASK_METHOD` of every file.
 
 ## Known limits
 

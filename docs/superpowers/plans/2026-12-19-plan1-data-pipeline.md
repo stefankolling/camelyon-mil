@@ -3250,7 +3250,7 @@ numbers: `docs/notes/tissue-mask.md`.
   (`docs/notes/mask_variants.py`): 0 of 47 lesions missed, 1.63× the tiles; tumor_108 27,839 tiles (was 10,557).
 - **No mixing.** `extract_slide` writes `mask_method` and `mask_fraction` (the runner warns above 0.6). `run_jobs`
   counts a file as done only if it records the current method (`runner.is_done`); before fetching, it moves each
-  file of its jobs made otherwise (the 20 pilot files record none) to `features/<set>/superseded/`, then extracts
+  file of its jobs made otherwise (the 20 pilot files record none) to `features/superseded/<set>/`, then extracts
   the slide again. `cm qc-tissue` and `cm qc-tumour` skip files made otherwise, with a warning (`--any-mask`
   includes them). A sparse copy's sidecar records the mask it was planned with.
 - **Task 14 Step 6's criterion is replaced.** Median Dice ≥ 0.85 was miscalibrated: the official masks count very

@@ -21,7 +21,7 @@ The pilot ran on 2026-12-19/20 on the M5 Max (MPS, 4 reader workers).
    - **Task 15, range reads.** The router is in a neighbour's flat, which gives 2–6 MB/s with drops, so whole-file downloads of CAMELYON16 (753 GB) would take 1.5–3 days. Now only the bytes extraction reads are fetched, into a sparse local copy that OpenSlide reads unchanged (`docs/notes/range-reads.md`).
 2. **2026-12-20 01:30–02:14, Otsu mask: 20 of 20 slides, 0 failed.** There were 10 transient network errors: 8 connection resets and 2 TLS handshake timeouts. Each recovered in 3–9 s.
 3. **2026-12-20 11:00–13:36, CLAM mask: 20 of 20 slides, 0 failed, about 66 minutes of work.**
-   - **Old files:** the runner moved the 20 Otsu files to `features/c16/superseded/`.
+   - **Old files:** the runner moved the 20 Otsu files to `features/c16/superseded/`. They have since moved to `features/superseded/c16/`, where the runner now puts superseded files: outside the set's directory, so that no reader of the set's features can take them in.
    - **Network:** there were 11 transient errors: 4 connection resets, 4 read timeouts, 2 TLS handshake timeouts and 1 remote disconnect. Each recovered in 3–5 s.
    - **Sleep:** the laptop slept from 11:57 to 13:27 UTC, after its charger had been unplugged at 10:46. `caffeinate -i` prevents idle sleep, not sleep on a flat battery. The run resumed without an error when power came back. The per-slide seconds come from a monotonic clock that stops during sleep, so they exclude it.
 

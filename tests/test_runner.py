@@ -111,15 +111,16 @@ def test_a_feature_file_made_with_another_tissue_mask_is_moved_aside_and_extract
     assert extracted == ["tumor_001", "tumor_002", "tumor_003"]
     assert (summary.done, summary.skipped, summary.failed) == (2, 1, 1)
     assert (f"tumor_001: extracted again: its tissue mask method changed from otsu_floor05 to {MASK_METHOD}; "
-            "the old file is now superseded/tumor_001.otsu_floor05.h5") in logs
+            "the old file is now features/superseded/c16/tumor_001.otsu_floor05.h5") in logs
     assert (f"tumor_002: extracted again: its tissue mask method changed from none recorded to {MASK_METHOD}; "
-            "the old file is now superseded/tumor_002.unknown.h5") in logs
+            "the old file is now features/superseded/c16/tumor_002.unknown.h5") in logs
     assert "3 to do (2 of them for the new tissue mask), 1 already complete" in logs
-    assert sorted(p.name for p in c16.iterdir()) == ["superseded", "tumor_000.h5", "tumor_001.h5", "tumor_003.h5"]
+    assert sorted(p.name for p in c16.iterdir()) == ["tumor_000.h5", "tumor_001.h5", "tumor_003.h5"]   # flat
     assert all(runner.is_done(c16 / f"tumor_00{i}.h5") for i in (0, 1, 3))      # the failed one left nothing
-    old = {p.name: store.read_attrs(p).get("mask_method") for p in (c16 / "superseded").iterdir()}
+    assert sorted(p.name for p in paths.features.iterdir()) == ["c16", "superseded"]
+    old = {p.name: store.read_attrs(p).get("mask_method") for p in (paths.features / "superseded" / "c16").iterdir()}
     assert old == {"tumor_001.otsu_floor05.h5": "otsu_floor05", "tumor_002.unknown.h5": None}
-    assert runner.superseded_path(c16 / "x.h5", "a/b c") == c16 / "superseded" / "x.a_b_c.h5"
+    assert runner.superseded_path(c16 / "x.h5", "a/b c") == paths.features / "superseded" / "c16" / "x.a_b_c.h5"
 
 
 def test_a_mask_covering_most_of_the_image_gets_a_warning(tmp_path):
@@ -137,7 +138,7 @@ def test_a_mask_covering_most_of_the_image_gets_a_warning(tmp_path):
 def test_a_slide_superseded_twice_with_the_same_method_keeps_both_old_files(tmp_path):
     paths = project_paths(tmp_path)
     (job,) = runner.plan_jobs([_rec("tumor_001")], paths, "c16")
-    superseded = paths.features / "c16" / "superseded"
+    superseded = paths.features / "superseded" / "c16"
     logs = []
 
     def fail(job):
@@ -152,7 +153,7 @@ def test_a_slide_superseded_twice_with_the_same_method_keeps_both_old_files(tmp_
     assert [len(store.read_coords(superseded / name)[0]) for name in
             ("tumor_001.otsu_floor05.h5", "tumor_001.otsu_floor05.2.h5")] == [1, 2]    # neither overwritten
     assert [m.rsplit("the old file is now ", 1)[1] for m in logs if "the old file is now" in m] == [
-        "superseded/tumor_001.otsu_floor05.h5", "superseded/tumor_001.otsu_floor05.2.h5"]
+        "features/superseded/c16/tumor_001.otsu_floor05.h5", "features/superseded/c16/tumor_001.otsu_floor05.2.h5"]
     assert not job.out_path.exists()
 
 
