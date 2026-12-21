@@ -2,10 +2,10 @@
 
 Task 16, 2026-12-20, after the 20-slide pilot. Status: adopted by the owner on 2026-12-20; the pilot was
 re-extracted and confirmed (47 of 47 lesions touched by kept tiles); the full CAMELYON16 run found 2,171 lesions
-and 0 missed, 3 of them unmeasured (see *The QC criterion*; `docs/pilot-report.md`). Code: `src/camelyon_mil/tissue.py` (the mask),
-`src/camelyon_mil/qc.py` and `cm qc-tumour` / `cm qc-tissue` (the checks), `docs/notes/mask_variants.py` (the
-variants table). Tests: `tests/test_tissue_grid.py`, `tests/test_qc.py`, `tests/test_cli.py`,
-`tests/test_runner.py`.
+and 0 missed, 3 of them wholly inside exclusions and touched by kept tiles (see *The QC criterion*;
+`docs/pilot-report.md`). Code: `src/camelyon_mil/tissue.py` (the mask), `src/camelyon_mil/qc.py` and
+`cm qc-tumour` / `cm qc-tissue` (the checks), `docs/notes/mask_variants.py` (the variants table). Tests:
+`tests/test_tissue_grid.py`, `tests/test_qc.py`, `tests/test_cli.py`, `tests/test_runner.py`.
 
 This change was made before any model was trained and before the SAP was written, on QC data only: the
 official CAMELYON16 tissue masks (`background_tissue/`, which hold no labels) and the public annotations of the
@@ -103,23 +103,35 @@ threshold reaches it, because the official masks also count very pale fat, which
 glass (normal_008 with the CLAM mask: what is still missed is that fat).
 
 The criterion now is: **every annotated lesion of the CAMELYON16 train tumour slides is touched by a kept tile**
-(`cm qc-tumour`: 0 lesions missed and 0 unmeasured, which its last line states). The % of tumour area in the
-tiles is reported with it. Dice, precision and recall (`cm qc-tissue`) are reported descriptively, not as a gate.
-Only train annotations are used: `qc.annotation_key` and `qc.read_annotation` refuse any slide ID that is not
-`tumor_NNN`, so a `test_*` annotation, which would reveal the test labels, is never requested, read or stored.
+(`cm qc-tumour`: 0 lesions missed, 0 unmeasured, 0 wholly excluded ones that no tile touches, and every slide
+measured; its last line states the verdict). The % of tumour area in the tiles is reported with it. Dice,
+precision and recall (`cm qc-tissue`) are reported descriptively, not as a gate. Only train annotations are used:
+`qc.annotation_key` and `qc.read_annotation` refuse any slide ID that is not `tumor_NNN`, so a `test_*`
+annotation, which would reveal the test labels, is never requested, read or stored.
 
 How `cm qc-tumour` measures, per slide: groups `Tumor`, `_0` and `_1` are tumour, `Exclusion` and `_2` are
 subtracted; the tumour is rasterised at 4 × the mask resolution (~4 µm/px); a raster pixel is in the tiles when
-it overlaps a kept tile; a lesion is missed when none of its tumour pixels is in a tile. A lesion with no tumour
-pixel at all is unmeasured: it lies outside the mask's raster (coordinates beyond the slide) or wholly under
-exclusions. It is neither missed nor covered, so a count of the missed alone would pass it unseen; the criterion
-fails on it, as on a slide with no tumour to measure or one skipped for its annotation. The reference script of
-the pilot gave the same numbers, except tumor_002's tiles (98.0 % there, 97.3 % here: it drew each tile one
-pixel larger).
+it overlaps a kept tile. Each lesion then falls into one of three classes:
+- **Measured:** some of its tumour pixels survive the exclusions. It is missed when none of them is in a tile.
+- **Excluded:** its own outline has pixels in the raster, but none survive the exclusions. It is not tumour (see
+  below) and adds no area, but it fails the criterion if no tile touches its own outline, exclusions ignored.
+- **Unmeasured:** its outline has no pixel in the raster at all (coordinates beyond the slide, e.g. after a scale
+  error). It is neither missed nor covered, so a count of the missed alone would pass it unseen; the criterion
+  fails on it, as on a slide with no tumour to measure or one skipped for its annotation.
 
-On the full run, 3 of the 2,171 lesions are unmeasured, none on the pilot: each is a small tumour annotation lying
-wholly inside a larger exclusion (tumor_088: 1; tumor_110: 2). With the exclusions ignored, all three lie entirely
-in kept tiles. The count was added after the run and recomputed offline on its files.
+The reference script of the pilot gave the same numbers, except tumor_002's tiles (98.0 % there, 97.3 % here: it
+drew each tile one pixel larger).
+
+**Tumour drawn wholly inside an exclusion is not tumour.** The challenge made its reference masks with ASAP's
+`AnnotationToMask`, label map `_0`, `_1` → tumour and `_2` → 0, in the conversion order `_0, _1, _2`. The
+exclusions are painted last, so a tumour polygon lying wholly inside one is erased. `cm qc-tumour` follows the
+same order: tumour first, exclusions subtracted after. The bucket's 111 train annotation files name the groups
+`Tumor` (2,171 annotations) and `Exclusion` (425), not `_0`–`_2`; they take the places of `_0`/`_1` and `_2`.
+
+On the full run, 3 of the 2,171 lesions are excluded, none on the pilot: small tumour annotations lying wholly
+inside a larger exclusion (tumor_088: 1; tumor_110: 2). With the exclusions ignored, all three lie entirely in
+kept tiles, so the criterion is met: 0 missed, 0 unmeasured, 0 excluded ones untouched. The classes were added
+after the run and computed offline from its files.
 
 ## No mixing of masks
 

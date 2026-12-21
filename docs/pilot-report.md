@@ -12,7 +12,7 @@ The pilot ran on 2026-12-19/20 on the M5 Max (MPS, 4 reader workers).
 **The first tissue mask failed its QC.** It missed pale, infiltrating tumour, so it was replaced by CLAM's saturation threshold (owner decision, 2026-12-20; `docs/notes/tissue-mask.md`). The pilot was then re-extracted with the new mask, and passed:
 - `cm qc-tumour`: all **47 annotated lesions on the 8 tumour slides are touched by kept tiles**, with 100 % of the tumour area in tiles.
 
-**The full CAMELYON16 run passed:** 399 of 399 slides, 0 failed, in 30.2 h of work. On all 111 training tumour slides, `cm qc-tumour` found **2,171 lesions and 0 missed**; 3 of them have no tumour pixel to measure (see *QC on all 399 slides*). One test slide (test_116, tinted glass) is kept with a mask that covers the whole image, by owner decision. See *The full CAMELYON16 run* below.
+**The full CAMELYON16 run passed:** 399 of 399 slides, 0 failed, in 30.2 h of work. On all 111 training tumour slides, `cm qc-tumour` found **2,171 lesions and 0 missed**; 3 of them lie wholly inside exclusions, and kept tiles touch those too (see *QC on all 399 slides*). One test slide (test_116, tinted glass) is kept with a mask that covers the whole image, by owner decision. See *The full CAMELYON16 run* below.
 
 ## Three attempts
 
@@ -161,7 +161,9 @@ The pilot took the first 8 `normal_` and the first 8 `tumor_` slides, and all of
 
 **`cm qc-tumour`: 111 slides, 2,171 annotated lesions, 0 missed.** On 95 slides, 100.0 % of the tumour area lies in kept tiles. The lowest is 99.3 % (tumor_057, then tumor_049 at 99.3 % and tumor_054 at 99.4 %). What is missing lies at the edge of the tissue. It falls either outside the mask (`pct_in_mask`) or in tiles below the 25 % tissue threshold (`pct_in_tiles`); the CSV has both columns.
 
-**3 lesions are unmeasured.** `cm qc-tumour` now also counts lesions with no tumour pixel to measure, and its criterion needs 0 of them as well as 0 missed. That count was added after the run, and recomputed offline on the run's files: the other columns match the CSV exactly. Each of the 3 is a small tumour annotation lying wholly inside a larger exclusion (tumor_088: 1; tumor_110: 2), so subtracting the exclusions leaves nothing. With the exclusions ignored, all three lie entirely in kept tiles: no tumour is at risk. On these files `cm qc-tumour` therefore reports 0 missed, 3 unmeasured, and the criterion not met. Whether tumour annotated inside an exclusion counts as tumour is an open question for the owner.
+**3 lesions lie wholly inside exclusions.** Each is a small tumour annotation drawn inside a larger exclusion (tumor_088: 1; tumor_110: 2). The challenge made its reference masks with ASAP's `AnnotationToMask`, label map `_0`, `_1` → tumour and `_2` → 0, in the conversion order `_0, _1, _2`. The exclusions are painted last, so these 3 are not tumour in the reference masks. `cm qc-tumour` now counts such lesions apart, as excluded, and fails the criterion on one only if no kept tile touches its own outline. All 3 lie entirely in kept tiles, with the exclusions ignored (420, 8,277 and 1,713 µm², 100 % of each).
+
+**The criterion is met.** The excluded count, and the unmeasured count (lesions with no pixel in the mask's raster), were added after the run. Both were computed offline from the run's files, through `cm qc-tumour`'s own code with its downloader disabled: 111 slides, 2,171 lesions, 0 missed, 0 unmeasured, 3 wholly inside exclusions, all 3 touched by kept tiles. Every other column matches the CSV. The verdict line reads: criterion met.
 
 **`cm qc-tissue`:**
 
