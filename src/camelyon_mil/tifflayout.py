@@ -20,9 +20,9 @@ class SparseLayoutError(RuntimeError):
 
 
 # TIFF compressions whose decoder refuses an absent (all-zero) tile: JPEG ("Not a JPEG file", tested) and Aperio's
-# JPEG 2000 (no codestream marker; no CAMELYON16 slide has it). An uncompressed tile of zeros decodes silently, as
-# black, and other codecs may too: a page in any other compression would break the sparse copy's invariant
-# (sparse.py), so map_levels refuses it.
+# JPEG 2000 (no codestream marker; not tested here). An uncompressed tile of zeros decodes silently, as black (tested),
+# and other codecs may too: a page in any other compression would break the sparse copy's invariant (sparse.py), so
+# map_levels refuses it.
 ABSENT_TILE_FAILS = frozenset({7, 33003, 33005})
 
 
