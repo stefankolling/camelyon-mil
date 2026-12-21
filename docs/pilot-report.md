@@ -12,7 +12,7 @@ The pilot ran on 2026-12-19/20 on the M5 Max (MPS, 4 reader workers).
 **The first tissue mask failed its QC.** It missed pale, infiltrating tumour, so it was replaced by CLAM's saturation threshold (owner decision, 2026-12-20; `docs/notes/tissue-mask.md`). The pilot was then re-extracted with the new mask, and passed:
 - `cm qc-tumour`: all **47 annotated lesions on the 8 tumour slides are touched by kept tiles**, with 100 % of the tumour area in tiles.
 
-The full CAMELYON16 run started on 2026-12-20 at 13:38 UTC with the new mask.
+**The full CAMELYON16 run passed:** 399 of 399 slides, 0 failed, in 30.2 h of work. On all 111 training tumour slides, `cm qc-tumour` found **2,171 lesions and 0 missed**. One test slide (test_116, tinted glass) is kept with a mask that covers the whole image, by owner decision. See *The full CAMELYON16 run* below.
 
 ## Three attempts
 
@@ -124,17 +124,99 @@ The two weak ends, read on the overlays:
 
 ## The full CAMELYON16 run (CLAM)
 
-The pilot pace, scaled by slide size, gives these projections:
+**399 of 399 slides are complete, 0 failed.** Every file carries the mask method `clam_sat8_med7_min64_fill_16um`, and no failures CSV was written. The run started on 2026-12-20 at 13:38 UTC and ended on 2026-12-21 at 22:24 UTC. It extracted 379 slides; the 20 pilot slides were already complete and were skipped.
 
-| Item | Projection |
-|---|---|
-| Time | about 21 h for 399 slides |
-| Fetched | about 81 GB |
-| HDF5 | about 67 GB; test slides carry their JPEG tiles. Free disk: 959 GB |
+| Item | Projection from the pilot | Actual |
+|---|---|---|
+| Work | about 21 h for 399 slides | 30.2 h for 399 (29.1 h for the 379 of this run) |
+| Fetched | about 81 GB | 107 GB of 753 GB (14.2 %) |
+| HDF5 | about 67 GB | 101 GB |
+| Tiles | — | 5,694,812 |
 
-Started 2026-12-20 13:38 UTC: 379 slides to do, the 20 pilot slides already complete.
+**Wall time was 32.8 h.** Of that, the run was paused by hand for 2.9 h (the laptop moved to another network) and the laptop slept for 0.7 h. The remaining 29.2 h of wall time match the 29.1 h of summed per-slide work, so downloading never held extraction up. One slide, tumor_020, was paused mid-extraction; its `seconds` attr includes about 2,370 s of the pause, which the numbers here subtract.
 
-**CAMELYON17** (500 labelled slides) projects to about 32 h, fetching about 157 GB. It needs its own go, and a 5-slide smoke run first, one slide per hospital, because its scanners are untested.
+### Why the projection was low: the pilot sampled one hospital
+
+The pilot took the first 8 `normal_` and the first 8 `tumor_` slides, and all of them come from Radboud. Utrecht's slides (`normal_101`–`160`, `tumor_071`–`111`) have tighter scan regions holding more tissue, so they carry about twice as many tiles:
+
+| Group | Slides | Tiles, median | Tiles, total | Work, h | Tiles/s | Fetched | HDF5, GB | Mask fraction, median |
+|---|---|---|---|---|---|---|---|---|
+| normal, Radboud | 99 | 7,657 | 922,111 | 6.3 | 41.0 | 11.5 % | 13.7 | 0.07 |
+| normal, Utrecht | 60 | 18,024 | 1,152,962 | 7.6 | 42.3 | 15.9 % | 16.9 | 0.37 |
+| tumor, Radboud | 70 | 11,738 | 870,983 | 5.8 | 41.5 | 12.3 % | 12.9 | 0.11 |
+| tumor, Utrecht | 41 | 19,024 | 826,300 | 5.7 | 39.9 | 19.2 % | 12.1 | 0.38 |
+| test (both) | 129 | 12,958 | 1,922,456 | 4.8 | 111.4 | 15.1 % | 45.6 | 0.17 |
+| **all** | **399** | **13,224** | **5,694,812** | **30.2** | **52.4** | **14.2 %** | **101.2** | **0.15** |
+
+- **Training slides run at about 41 tiles/s** because each tile is encoded 5 times (the original and 4 HED views). Test slides run at about 111 tiles/s, with no views.
+- **Test slides carry their JPEG tiles,** for the demo and the heatmaps, so they take 45.6 of the 101 GB.
+- **The extremes:** test_069 has the most tiles (61,695) and normal_042 the fewest (332).
+- **tumor_108 counts as fetched whole.** It was downloaded whole earlier, for its MD5 check.
+
+**Lesson for later pilots:** sample across hospitals, not the first N slides of a sorted list.
+
+### QC on all 399 slides
+
+**`cm qc-tumour`: 111 slides, 2,171 annotated lesions, 0 missed.** On 95 slides, 100.0 % of the tumour area lies in kept tiles. The lowest is 99.3 % (tumor_057, then tumor_049 at 99.3 % and tumor_054 at 99.4 %). What is missing lies at the edge of the tissue. It falls either outside the mask (`pct_in_mask`) or in tiles below the 25 % tissue threshold (`pct_in_tiles`); the CSV has both columns.
+
+**`cm qc-tissue`:**
+
+| Group | Slides | Dice, median | Precision, median | Recall, median |
+|---|---|---|---|---|
+| normal, Radboud | 99 | 0.761 | 0.973 | 0.619 |
+| normal, Utrecht | 60 | 0.957 | 0.946 | 0.980 |
+| tumor, Radboud | 70 | 0.822 | 0.974 | 0.718 |
+| tumor, Utrecht | 41 | 0.942 | 0.948 | 0.963 |
+| test | 129 | 0.880 | 0.950 | 0.822 |
+| **all** | **399** | **0.866** (min 0.254, normal_045) | **0.961** (min 0.367, test_116) | **0.797** (min 0.146, normal_045) |
+
+- **Low recall is perinodal fat, as in the pilot.** The official masks include large fat lobules around the node, almost colourless at mask resolution. Our mask keeps the node, the stroma strands and the vessel walls, and drops the fat between them (normal_045 is the extreme case). This is mostly a Radboud pattern; on Utrecht's slides recall is about 0.97. The coverage check above is the criterion that matters here, and it found no lesion missed.
+- **normal_042's low precision (0.72) is a size effect.** Its tissue is a single small node (332 tiles), so a few specks along the scan-region edge weigh heavily.
+
+**The `mask_fraction` warning (mask over 60 % of the image) fired on 15 slides.** Each was checked against the official mask:
+
+| Slide | Mask fraction | Dice | Precision | Recall | Reading |
+|---|---|---|---|---|---|
+| normal_123 | 0.74 | 0.969 | 0.946 | 0.994 | large tissue filling the scan region; filled gaps |
+| normal_125 | 0.62 | 0.967 | 0.942 | 0.994 | large tissue filling the scan region; filled gaps |
+| test_001 | 0.61 | 0.931 | 0.871 | 0.999 | glass between pieces (pilot) |
+| test_012 | 0.60 | 0.942 | 0.899 | 0.989 | two sections; filled gaps in fibrofatty tissue |
+| test_014 | 0.63 | 0.946 | 0.900 | 0.996 | large tissue; filled gaps |
+| test_016 | 0.62 | 0.974 | 0.949 | 1.000 | large tissue; filled gaps |
+| test_033 | 0.65 | 0.877 | 0.783 | 0.997 | glass between pieces, coverslip edge |
+| test_037 | 0.74 | 0.936 | 0.881 | 0.998 | large tissue; filled gaps, scan-region edge |
+| test_042 | 0.66 | 0.945 | 0.900 | 0.994 | glass between pieces, scan-region edge |
+| test_048 | 0.75 | 0.911 | 0.838 | 0.999 | glass between pieces |
+| test_055 | 0.63 | 0.943 | 0.894 | 0.999 | large tissue; filled gaps |
+| test_069 | 0.67 | 0.868 | 0.769 | 0.996 | glass between pieces, coverslip edge |
+| test_099 | 0.60 | 0.936 | 0.881 | 0.999 | glass between pieces |
+| test_105 | 0.68 | 0.968 | 0.944 | 0.994 | one large node; a rim along its capsule |
+| **test_116** | **1.00** | **0.537** | **0.367** | **1.000** | **tinted glass: the whole slide is "tissue"** |
+
+- **14 of the 15 are benign, read on the overlays.** Recall is 0.989 or more on all of them. Most are simply large: the tissue fills much of the scan region. The extra area outside the official mask is of two kinds:
+  - gaps between fat lobules and strands that hole filling closes;
+  - on the multi-piece slides (test_001, test_033, test_042, test_048, test_069, test_099), glass enclosed between pieces, plus strips along the scan-region or coverslip edge.
+
+  That costs some glass tiles, not tissue.
+- **test_116 is the one failure of the threshold.** Its glass has a beige tint with a saturation of about 34/255, above the 8/255 threshold, so the mask covers the whole image. All of its tissue is kept, but about 63 % of its 25,488 tiles are glass.
+- **What a fix would cost.** A threshold set relative to the slide's own glass (the glass's saturation plus a margin) brings test_116 to Dice 0.86–0.90. It does so by dropping the pale fatty rim of the nodes and most of a small pale piece: recall 0.75–0.87.
+- **Owner decision, 2026-12-21: keep test_116 as extracted.** Losing tissue is worse than encoding glass, and the training bags hold glass tiles too, from the multi-piece slides. A guard against tinted glass will be decided at the CAMELYON17 go.
+
+### Operations
+
+- **Network:** 149 transient errors over the run:
+  - 96 connection resets
+  - 27 TLS handshake timeouts
+  - 22 read timeouts
+  - 3 remote disconnects
+  - 1 HTTP 503
+
+  Every one recovered without a failure, in 4 s at the median and 20 s at most (590 s in all).
+- **Second Wi-Fi:** from 2026-12-21 11:52 UTC the laptop ran on another network, 2.4 GHz at about −73 dBm, giving about 3 MB/s on one stream and 2 MB/s on 8. The pace did not change. On the tumour slides the run needs only about 1.1 MB/s on average, and the next slide downloads during the current one.
+- **Power:** under full GPU load the charger falls about 8 W short, so the battery sinks slowly even on AC (62 % to 43 % over two hours one night). A guard script, `docs/notes/power_guard.sh`, watched the run. It pauses the extraction (SIGSTOP) at 20 % battery and resumes it (SIGCONT) at 45 %, or after 40 minutes at most. It never had to act.
+- **Sleep and pauses:** after each of them the run resumed by itself without an error. The per-slide `seconds` come from a monotonic clock, which stops during sleep but not while a process is stopped.
+
+**CAMELYON17** (500 labelled slides): at the C16 test pace, scaled by slide size, it projects to about 32 h, fetching about 208 GB of 1,461 GB (at the full run's 14.2 %, up from the pilot's 10.7 %). It needs its own go, and a 5-slide smoke run first, one slide per hospital, because its scanners are untested. The open question on tinted glass goes with that go.
 
 ## Other observations
 
@@ -142,4 +224,4 @@ Started 2026-12-20 13:38 UTC: 379 slides to do, the 20 pilot slides already comp
 - **Philips padding.** CAMELYON16 TIFFs from the ASAP writer report vendor "philips" and store levels 2–8 padded to whole tiles. Range reads map levels to pages with this in mind.
 - **Partial tiles.** A partly fetched JPEG tile decodes without an error but gives wrong pixels. Range reads therefore complete every partly fetched tile, so each tile is either complete or entirely absent. Reading an absent tile raises an error.
 - **Network.** 5 GHz at −63 to −72 dBm through the neighbour's router. Resets are frequent (10–11 per hour of fetching) but brief.
-- **Power.** A long run needs the charger connected. On battery, the M5 Max under this load lasts about 70 minutes, then sleeps.
+- **Power.** A long run needs the charger connected. On battery, the M5 Max under this load lasts about 70 minutes, then sleeps. Even on AC the charger falls about 8 W short, so a run longer than a day needs the power guard (see *Operations* above).
