@@ -1,7 +1,10 @@
 import csv
 import functools
 import logging
+import os
 import socket
+import subprocess
+import sys
 import urllib.error
 from pathlib import Path
 
@@ -61,6 +64,45 @@ def _one_record(monkeypatch, tmp_path):
     rec = manifest.SlideRecord("tumor_001", "c16", "train", 0, "tumor_001", "CAMELYON16/images/tumor_001.tif",
                                1, "m", "micro")
     monkeypatch.setattr(manifest, "read_records", lambda path: [rec])
+
+
+# Holds the lock of argv[1] through cli._single_instance, in another process, until its stdin closes.
+_HOLD_LOCK = ("import sys\nfrom pathlib import Path\nfrom camelyon_mil import cli\n"
+              "with cli._single_instance(Path(sys.argv[1]), 'cm extract --set c16'):\n"
+              "    print('locked', flush=True)\n    sys.stdin.read()\n")
+
+
+def test_a_second_extract_of_a_set_exits_while_another_process_holds_its_lock(tmp_path, monkeypatch, capsys):
+    """Two runs of one set would fetch into the same .part files. The second exits before it loads a model or
+    touches a file; another set is not blocked; the lock goes with the process that held it."""
+    _one_record(monkeypatch, tmp_path)
+    lock = tmp_path / "data" / "logs" / "extract-c16.lock"
+    runs = []
+
+    def fake_run(jobs, extract_fn, failures_csv, log, keep_ids, fetch_mode):
+        own = failures_csv.with_name(failures_csv.name.replace("failures-", "extract-").replace(".csv", ".lock"))
+        runs.append((own.name, own.read_text().strip()))                      # the run's own lock, while it runs
+        return runner.RunSummary()
+
+    monkeypatch.setattr(runner, "run_jobs", fake_run)
+    monkeypatch.setattr(cli, "_encoders", lambda: {})
+    holder = subprocess.Popen([sys.executable, "-c", _HOLD_LOCK, str(lock)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        assert lock.read_text().strip() == str(holder.pid)                   # the holder wrote its PID
+        assert cli.main(["extract", "--set", "c16"]) == 2
+        err = capsys.readouterr().err
+        assert f"another `cm extract --set c16` is running (pid {holder.pid})" in err and str(lock) in err
+        assert runs == [] and not (tmp_path / "data" / "logs" / "extract-c16.log").exists()
+        assert cli.main(["extract", "--set", "c17"]) == 0                    # another set has its own lock
+        assert runs == [("extract-c17.lock", str(os.getpid()))]
+    finally:
+        holder.stdin.close()
+        holder.wait(10)
+    assert cli.main(["extract", "--set", "c16"]) == 0                        # released when the holder ended
+    assert runs[-1] == ("extract-c16.lock", str(os.getpid()))
+    assert lock.read_text() == ""                                            # the PID is cleared after the run
 
 
 def test_pilot_is_only_for_c16(capsys):

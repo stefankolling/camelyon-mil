@@ -3,24 +3,61 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import functools
 import json
 import logging
 import math
+import os
 import statistics
+import sys
 import urllib.error
 from datetime import UTC, datetime
+from pathlib import Path
 
 from .config import NUM_WORKERS, TUMOR_108_MD5, project_paths
 
 KEEP = frozenset({"tumor_108"})   # the benchmark slide stays on disk
 
 
+class AlreadyRunning(RuntimeError):
+    """Another process holds the lock of `cm extract --set <set>` (_single_instance)."""
+
+
+@contextlib.contextmanager
+def _single_instance(path: Path, what: str):
+    """Hold an exclusive flock on `path` (data/logs/extract-<set>.lock) while the block runs, with this process's PID
+    in the file; raise AlreadyRunning, naming the holder's PID, if another process holds it.
+
+    Two runs of one set would fetch the same slides into the same `<id>.tif.part` and one would zero the bytes the
+    other had fetched: tiles cut that way can decode silently, and a sparse copy has no MD5 to catch them. A stopped
+    process (SIGSTOP) keeps the lock; the kernel releases it when the process ends, however it ends. On release the
+    PID is cleared, but the file stays: deleting it would let a third run lock a new file while a second still holds
+    the old one. docs/notes/power_guard.sh reads the PID from the file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)      # not inherited by child processes (PEP 446)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pid = os.pread(fd, 64, 0).decode(errors="replace").strip() or "unknown"
+            raise AlreadyRunning(f"another `{what}` is running (pid {pid}); it holds {path}. Let it finish or stop "
+                                 "it, then run the command again: complete slides are skipped.") from None
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
+        try:
+            yield
+        finally:
+            os.ftruncate(fd, 0)
+    finally:
+        os.close(fd)                                       # releases the lock
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="cm", description="CAMELYON MIL pipeline")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("metadata", help="list the bucket, download the label files, build and check the manifest")
-    ex = sub.add_parser("extract", help="download slides and extract features")
+    ex = sub.add_parser("extract", help="download slides and extract features (one run per set at a time)")
     ex.add_argument("--set", choices=["c16", "c17"], required=True)
     pick = ex.add_mutually_exclusive_group()
     pick.add_argument("--pilot", action="store_true", help="20 CAMELYON16 slides: 8 normal, 8 tumour, 4 test")
@@ -175,6 +212,31 @@ def _qc_tumour(paths, any_mask: bool = False) -> int:
     return 0
 
 
+def _extract(args, parser, paths) -> int:
+    """`cm extract`, run under the set's lock (_single_instance)."""
+    from .manifest import read_records
+    from .runner import RunStopped, extract_job, pilot_ids, plan_jobs, run_jobs
+    records = read_records(paths.manifest)
+    only = pilot_ids(records) if args.pilot else (set(args.only) if args.only else None)
+    try:
+        jobs = plan_jobs(records, paths, args.set, only)
+    except ValueError as e:                   # unknown --only IDs
+        parser.error(str(e))
+    encoders = _encoders()
+    run_one = functools.partial(extract_job, encoders=encoders, workers=args.workers)
+    log = _logger(paths.logs / f"extract-{args.set}.log")
+    with _forward_package_logs(log):
+        log(f"fetch mode: {args.fetch} ("
+            + ("only the bytes extraction reads, MD5 not checked, kept slides whole; docs/notes/range-reads.md)"
+               if args.fetch == "range" else "whole slides, MD5 checked)"))
+        try:
+            summary = run_jobs(jobs, run_one, paths.logs / f"failures-{args.set}.csv", log=log, keep_ids=KEEP,
+                               fetch_mode=args.fetch)
+        except RunStopped:
+            return 3                          # already logged: why, and that the same command resumes
+    return 0 if summary.failed == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -191,27 +253,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if problems else 0
 
     if args.cmd == "extract":
-        from .manifest import read_records
-        from .runner import RunStopped, extract_job, pilot_ids, plan_jobs, run_jobs
-        records = read_records(paths.manifest)
-        only = pilot_ids(records) if args.pilot else (set(args.only) if args.only else None)
         try:
-            jobs = plan_jobs(records, paths, args.set, only)
-        except ValueError as e:                   # unknown --only IDs
-            parser.error(str(e))
-        encoders = _encoders()
-        run_one = functools.partial(extract_job, encoders=encoders, workers=args.workers)
-        log = _logger(paths.logs / f"extract-{args.set}.log")
-        with _forward_package_logs(log):
-            log(f"fetch mode: {args.fetch} ("
-                + ("only the bytes extraction reads, MD5 not checked, kept slides whole; docs/notes/range-reads.md)"
-                   if args.fetch == "range" else "whole slides, MD5 checked)"))
-            try:
-                summary = run_jobs(jobs, run_one, paths.logs / f"failures-{args.set}.csv", log=log, keep_ids=KEEP,
-                                   fetch_mode=args.fetch)
-            except RunStopped:
-                return 3                          # already logged: why, and that the same command resumes
-        return 0 if summary.failed == 0 else 1
+            with _single_instance(paths.logs / f"extract-{args.set}.lock", f"cm extract --set {args.set}"):
+                return _extract(args, parser, paths)
+        except AlreadyRunning as e:
+            print(f"cm extract: {e}", file=sys.stderr)
+            return 2
 
     if args.cmd == "smoke":
         from .extract import ExtractOptions, extract_slide
