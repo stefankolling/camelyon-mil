@@ -82,9 +82,10 @@ bytes that are deliberately not fetched. Integrity rests on these checks instead
 
 - **TLS in transit.** The bucket is HTTPS, and TLS authenticates every record.
 - **Every response is the range asked for.** Each range must be answered `206 Partial Content`, with a
-  `Content-Range` that starts at the requested offset. A short read is retried from the first missing byte,
-  and the range is complete only when exactly the requested length has arrived (`fetch._fetch_range`, the
-  same code as the whole downloads).
+  `Content-Range` that starts at the requested offset and gives the size of the HEAD as its total (a server
+  without ETags cannot be held by If-Match; a replaced object then shows as another total). A short read is
+  retried from the first missing byte, and the range is complete only when exactly the requested length has
+  arrived (`fetch._fetch_range`, the same code as the whole downloads).
 - **The object cannot change mid-fetch.** The HEAD gives the ETag. Every range request carries
   `If-Match: <ETag>`, and S3 answers 412 if the object has changed. A 412 is not retried: the slide fails
   and its partial copy is deleted.

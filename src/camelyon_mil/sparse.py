@@ -159,7 +159,8 @@ class RemoteFile:
         return self.fetched.total()
 
     def _get(self, start: int, end: int) -> None:
-        fetch._fetch_range(self.url, self.part, start, end, self.policy, self.chunk, self.stops, self.headers)
+        fetch._fetch_range(self.url, self.part, start, end, self.policy, self.chunk, self.stops, self.headers,
+                           size=self.size)
         self.fetched.add(start, end + 1)
         with self._lock:
             self.n_requests += 1

@@ -9,7 +9,8 @@ Network policy (NetPolicy; the defaults are in config.py):
 - After NET_MAX_OUTAGE_S (30 min) of errors without a single byte, NetworkUnavailable is raised. The runner
   then stops the whole run, and the same command resumes it: nothing is lost.
 - Everything else fails at once, without a retry: HTTP 4xx, a server that ignores the Range header,
-  a missing Content-Length, and errors on the local `.part` file (LocalFileError, e.g. a full disk).
+  a missing Content-Length, a Content-Range whose total is not the size the HEAD gave (the object was replaced),
+  and errors on the local `.part` file (LocalFileError, e.g. a full disk).
 """
 from __future__ import annotations
 
@@ -161,12 +162,18 @@ def _write_at(fd: int, offset: int, data: bytes) -> None:
 _CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+|\*)")
 
 
-def _check_partial(r, pos: int) -> None:
+def _check_partial(r, pos: int, size: int | None = None) -> None:
+    """A 206 whose Content-Range starts at pos and, when `size` is known (the HEAD's), gives it as the total: a
+    total "*" (unknown) passes. Without an ETag to send in If-Match, the total is what shows that the object was
+    replaced since the HEAD."""
     if r.status != 206:
         raise BadResponse(f"asked for bytes from {pos}, got HTTP {r.status} instead of 206")
     m = _CONTENT_RANGE.fullmatch(r.headers.get("Content-Range", "").strip())
     if m is None or int(m.group(1)) != pos:
         raise BadResponse(f"asked for bytes from {pos}, got Content-Range {r.headers.get('Content-Range')!r}")
+    if size is not None and m.group(3) != "*" and int(m.group(3)) != size:
+        raise BadResponse(f"asked for bytes from {pos} of {size}, got Content-Range "
+                          f"{r.headers.get('Content-Range')!r}: the object changed after the HEAD")
 
 
 def _head(url: str, policy: NetPolicy, stops: tuple[threading.Event, ...]) -> tuple[int, str | None]:
@@ -191,11 +198,13 @@ def _head(url: str, policy: NetPolicy, stops: tuple[threading.Event, ...]) -> tu
 
 
 def _fetch_range(url: str, part: Path, start: int, end: int, policy: NetPolicy, chunk: int,
-                 stops: tuple[threading.Event, ...], headers: dict[str, str] | None = None) -> None:
+                 stops: tuple[threading.Event, ...], headers: dict[str, str] | None = None,
+                 size: int | None = None) -> None:
     """Write bytes start..end (inclusive) of url into the existing file `part`, at their own offsets.
 
     Resumes after transient errors at the first byte not yet written (see the module docstring).
-    `headers` go into every request (e.g. If-Match). Checks `stops` before every attempt and every block."""
+    `headers` go into every request (e.g. If-Match). `size`, the object's size from the HEAD, must be the total of
+    every Content-Range (_check_partial). Checks `stops` before every attempt and every block."""
     pos = start
     outage = _Outage(policy, stops, f"{part.name} bytes {start}-{end}")
     while pos <= end:
@@ -204,7 +213,7 @@ def _fetch_range(url: str, part: Path, start: int, end: int, policy: NetPolicy, 
         try:
             req = urllib.request.Request(url, headers={**(headers or {}), "Range": f"bytes={pos}-{end}"})
             with _urlopen(req, timeout=policy.timeout_s) as r:
-                _check_partial(r, pos)
+                _check_partial(r, pos, size)
                 with _local(part, "open"):
                     fd = os.open(part, os.O_WRONLY)
                 try:
@@ -261,7 +270,7 @@ def download(url: str, dest: Path, *, expected_md5: str | None = None, expected_
         with open(part, "wb") as f:
             f.truncate(size)
         with ThreadPoolExecutor(max_workers=n_streams) as ex:
-            futures = [ex.submit(_fetch_range, url, part, a, b, policy, chunk, stops) for a, b in ranges]
+            futures = [ex.submit(_fetch_range, url, part, a, b, policy, chunk, stops, size=size) for a, b in ranges]
             try:
                 done, _ = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_EXCEPTION)
             except BaseException:                  # e.g. Ctrl-C in the waiting thread

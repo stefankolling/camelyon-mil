@@ -167,7 +167,7 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
         else:
             b = min(b, size - 1)
             self.send_response(206)
-            self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+            self.send_header("Content-Range", f"bytes {a}-{b}/{size if st.total is None else st.total}")
         n_bytes = b - a + 1
         self.send_header("Content-Length", str(n_bytes))
         self.end_headers()
@@ -196,11 +196,12 @@ def serve(source: bytes | Path, name: str = "slide.tif", **knobs):
     - truncate_gets: the first N GETs send half their bytes, then close;
     - ignore_range: answer 200 with the whole object; not_found(a, b): answer 404;
     - slow_s: sleep before each written block of write_chunk bytes;
-    - etag: sent on HEAD (None: no ETag); a GET whose If-Match differs is answered 412.
+    - etag: sent on HEAD (None: no ETag); a GET whose If-Match differs is answered 412;
+    - total: the total each Content-Range gives (None: the real size; "*": unknown).
     What it saw: heads, gets, ranges (the Range headers), if_match, served (bytes), active (handlers running)."""
     st = SimpleNamespace(lock=threading.Lock(), heads=0, gets=0, ranges=[], if_match=[], served=0, active=0,
                          fail_heads=0, fail_gets=0, fail_next_gets=0, truncate_gets=0, ignore_range=False,
-                         not_found=lambda a, b: False, slow_s=0.0, write_chunk=1 << 16, etag=None)
+                         not_found=lambda a, b: False, slow_s=0.0, write_chunk=1 << 16, etag=None, total=None)
     for k, v in knobs.items():
         if not hasattr(st, k):
             raise TypeError(f"unknown server knob {k!r}")

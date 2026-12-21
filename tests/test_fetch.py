@@ -134,6 +134,19 @@ def test_a_200_answer_to_a_range_is_refused(server, tmp_path, fake_time):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_content_range_total_other_than_the_heads_size_is_refused(server, tmp_path, fake_time):
+    """The server sends no ETag (no If-Match is possible): an object replaced after the HEAD shows as another total
+    in Content-Range, which fails at once. A total of "*" (unknown) is accepted."""
+    size = len(server.payload)
+    for total in (size + 1, size - 1):
+        server.st.total = total
+        with pytest.raises(fetch.BadResponse, match="the object changed after the HEAD"):
+            fetch.download(server.url, tmp_path / "s.tif", n_streams=2)
+        assert fake_time.waits == [] and list(tmp_path.iterdir()) == []
+    server.st.total = "*"
+    assert fetch.download(server.url, tmp_path / "s.tif", expected_md5=server.md5).read_bytes() == server.payload
+
+
 def test_a_failed_range_stops_its_slow_siblings(server, tmp_path):
     size = len(server.payload)
     server.st.not_found = lambda a, b: b == size - 1       # the LAST range fails; the others are slow

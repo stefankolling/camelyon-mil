@@ -512,6 +512,18 @@ def test_an_etag_change_mid_fetch_gives_412_which_is_not_retried(small, tmp_path
     assert _leftovers(tmp_path) == []
 
 
+def test_an_object_replaced_mid_fetch_without_an_etag_is_refused_by_its_size(small, tmp_path, monkeypatch,
+                                                                             fake_time):
+    """Without an ETag there is no If-Match: the Content-Range total, checked against the HEAD's size, shows that
+    the object was replaced. Not retried, and nothing is left behind."""
+    monkeypatch.setattr(sparse, "_BLOCK", SMALL_BLOCK)                 # many ranges: not one block for the file
+    with serve_file(small.src, etag=None) as (url, st):
+        _after_first_range(monkeypatch, lambda: setattr(st, "total", small.src.stat().st_size + 512))
+        with pytest.raises(fetch.BadResponse, match="the object changed after the HEAD"):
+            sparse.fetch_sparse(url, tmp_path / "s.tif")
+    assert fake_time.waits == [] and _leftovers(tmp_path) == []
+
+
 def _at_the_tile_phase(monkeypatch, action):
     real = sparse.box_tiles
 
