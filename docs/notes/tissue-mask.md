@@ -1,7 +1,8 @@
 # Tissue mask: CLAM's saturation threshold replaces Otsu
 
-Task 16, 2026-12-20, after the 20-slide pilot. Status: prepared on branch `feat/plan1-clam-mask` as the
-recommended option; the owner has not chosen yet. Code: `src/camelyon_mil/tissue.py` (the mask),
+Task 16, 2026-12-20, after the 20-slide pilot. Status: adopted by the owner on 2026-12-20; the pilot was
+re-extracted and confirmed (47 of 47 lesions touched by kept tiles); the full CAMELYON16 run found 2,171 lesions
+and 0 missed, 3 of them unmeasured (see *The QC criterion*; `docs/pilot-report.md`). Code: `src/camelyon_mil/tissue.py` (the mask),
 `src/camelyon_mil/qc.py` and `cm qc-tumour` / `cm qc-tissue` (the checks), `docs/notes/mask_variants.py` (the
 variants table). Tests: `tests/test_tissue_grid.py`, `tests/test_qc.py`, `tests/test_cli.py`,
 `tests/test_runner.py`.
@@ -45,8 +46,9 @@ cannot be detected, whatever the model. The other 7 slides were at 97–100 %.
 
 On the 20 stored thumbnails (the mask level, ~16 µm/px), against the official masks; tiles from the 112 µm grid
 with the 25 % tissue rule, relative to the Otsu mask; lesions from the 8 tumour slides' train annotations (47
-lesions). `uv run python docs/notes/mask_variants.py` reproduces the table (2026-12-20: every number below; its
-Otsu variant equals the stored mask on all 20 pilot files):
+lesions). `uv run python docs/notes/mask_variants.py` reproduces the table from the pilot's Otsu-era files, now in
+`features/superseded/c16/` (on 2026-12-20, and again on 2026-12-22: every number below; its Otsu variant equals
+the stored mask on all 20 pilot files):
 
 | Variant | Median Dice | Min Dice | Median precision | Median recall | Tiles × | Normal slides × | Tumour lesions missed (8 slides) | Min % tumour area in tiles |
 |---|---|---|---|---|---|---|---|---|
@@ -85,9 +87,10 @@ tuned on this pilot. Sat > .05 still misses a lesion.
 With the CLAM mask recomputed from the pilot thumbnails (`docs/notes/mask_variants.py`, which measures through
 `qc.tumour_coverage`, the code of `cm qc-tumour`), all 47 lesions are touched by a kept tile and 100.0 % of the
 tumour area is in tiles on all 8 slides. Dice median 0.790 (min 0.305, normal_008), precision median 0.958 (min
-0.871, test_001), recall median 0.664 (min 0.185, normal_008). This is a recomputation on the stored thumbnails,
-with the grid rebuilt from them; the confirmation is `cm qc-tumour` on the pilot once it is re-extracted with this
-mask, which this branch has not run (expected: 0 lesions missed).
+0.871, test_001), recall median 0.664 (min 0.185, normal_008). This was a recomputation on the stored thumbnails,
+with the grid rebuilt from them. `cm qc-tumour` then confirmed it on the files extraction wrote: on the
+re-extracted pilot, 47 of 47 lesions touched and 100 % of the tumour area in tiles on every slide; on all 111
+train tumour slides of the full run, 2,171 lesions and 0 missed (`docs/pilot-report.md`).
 
 The cost is tiles: 117,445 → 191,421 on the pilot (1.63×; normal slides 1.84×). tumor_108 goes from 10,557 to
 27,839 tiles (2.6×): the new mask keeps the wide perinodal fat around its four nodes. Extraction time grows about
@@ -100,16 +103,23 @@ threshold reaches it, because the official masks also count very pale fat, which
 glass (normal_008 with the CLAM mask: what is still missed is that fat).
 
 The criterion now is: **every annotated lesion of the CAMELYON16 train tumour slides is touched by a kept tile**
-(`cm qc-tumour`: 0 lesions missed). The % of tumour area in the tiles is reported with it. Dice, precision and
-recall (`cm qc-tissue`) are reported descriptively, not as a gate. Only train annotations are used:
-`qc.annotation_key` and `qc.read_annotation` refuse any slide ID that is not `tumor_NNN`, so a `test_*`
-annotation, which would reveal the test labels, is never requested, read or stored.
+(`cm qc-tumour`: 0 lesions missed and 0 unmeasured, which its last line states). The % of tumour area in the
+tiles is reported with it. Dice, precision and recall (`cm qc-tissue`) are reported descriptively, not as a gate.
+Only train annotations are used: `qc.annotation_key` and `qc.read_annotation` refuse any slide ID that is not
+`tumor_NNN`, so a `test_*` annotation, which would reveal the test labels, is never requested, read or stored.
 
 How `cm qc-tumour` measures, per slide: groups `Tumor`, `_0` and `_1` are tumour, `Exclusion` and `_2` are
 subtracted; the tumour is rasterised at 4 × the mask resolution (~4 µm/px); a raster pixel is in the tiles when
-it overlaps a kept tile; a lesion is missed when none of its tumour pixels is in a tile. The reference script of
+it overlaps a kept tile; a lesion is missed when none of its tumour pixels is in a tile. A lesion with no tumour
+pixel at all is unmeasured: it lies outside the mask's raster (coordinates beyond the slide) or wholly under
+exclusions. It is neither missed nor covered, so a count of the missed alone would pass it unseen; the criterion
+fails on it, as on a slide with no tumour to measure or one skipped for its annotation. The reference script of
 the pilot gave the same numbers, except tumor_002's tiles (98.0 % there, 97.3 % here: it drew each tile one
 pixel larger).
+
+On the full run, 3 of the 2,171 lesions are unmeasured, none on the pilot: each is a small tumour annotation lying
+wholly inside a larger exclusion (tumor_088: 1; tumor_110: 2). With the exclusions ignored, all three lie entirely
+in kept tiles. The count was added after the run and recomputed offline on its files.
 
 ## No mixing of masks
 
@@ -137,7 +147,9 @@ Code that reads the feature files later (Plan 2 on) follows the reader rule of t
 
 - **The glass margin is small on some slides.** The median-filtered saturation of the glass (99th percentile) is
   0.016–0.025 on 18 pilot slides, but 0.030 on test_004 and test_001 and 0.027 on tumor_108, against a
-  threshold of 0.031. A slide whose glass is tinted a little more would turn background into tissue. Each feature
+  threshold of 0.031. A slide whose glass is tinted a little more would turn background into tissue. In the full
+  run this happened once: test_116's glass has a beige tint of about 34/255, and its mask covers the whole image.
+  It is kept as extracted, by owner decision (`docs/pilot-report.md`, *QC on all 399 slides*). Each feature
   file records `mask_fraction` (the share of the mask-level image that is tissue), and `cm extract` logs a
   warning above 0.6. The CLAM mask covers 1–20 % of the image on 18 pilot slides, 47 % on test_004 and 61 % on
   test_001 (which would get the warning), and 49 % on tumor_108. A slide with large unscanned

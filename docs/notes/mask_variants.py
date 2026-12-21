@@ -1,26 +1,34 @@
 """Reproduce the variants table in docs/notes/tissue-mask.md.
 
-Each tissue-mask variant is computed from the thumbnails stored in the CAMELYON16 feature files (the mask level,
-~16 µm/px; the same image whatever mask a file was made with), then compared with the official tissue masks
+Each tissue-mask variant is computed from the thumbnails stored in the pilot's Otsu-era feature files (the mask
+level, ~16 µm/px; the same image whatever mask a file was made with), then compared with the official tissue masks
 (Dice, precision, recall), turned into the 112 µm tile grid (tiles relative to the Otsu mask), and checked against
 the annotated tumour of the train tumour slides (lesions no kept tile touches; % of the tumour area in tiles).
 
-Needs data/features/c16/*.h5, data/qc/official_masks/<id>_tissue.tif (`cm qc-tissue` downloads them) and
-data/qc/annotations/tumor_NNN.xml (`cm qc-tumour` downloads them; only train tumour annotations are ever read).
-Run: uv run python docs/notes/mask_variants.py
+The table was measured on 2026-12-20 on the 20 pilot slides, from the files the Otsu run wrote. Those files now lie
+in data/features/superseded/c16/<id>.unknown.h5 (they record no mask method); data/features/c16/ holds the CLAM
+files of all 399 slides. So the script reads the pilot slides (runner.pilot_ids) from there, and checks that its
+Otsu variant equals each file's stored mask.
+
+Needs those 20 files, data/meta/manifest.csv, data/qc/official_masks/<id>_tissue.tif (`cm qc-tissue` downloads
+them) and data/qc/annotations/tumor_NNN.xml (`cm qc-tumour` downloads them; only train tumour annotations are ever
+read). Run: uv run python docs/notes/mask_variants.py [--superseded DIR]
 """
+
+import argparse
+from pathlib import Path
 
 import numpy as np
 from scipy import ndimage
 from skimage.color import rgb2hsv
 from skimage.filters import threshold_otsu
 
-from camelyon_mil import config, grid, qc, store, tissue
+from camelyon_mil import config, grid, manifest, qc, runner, store, tissue
 
-ROOT = config.find_root()
-FEATURES = ROOT / "data" / "features" / "c16"
-OFFICIAL = ROOT / "data" / "qc" / "official_masks"
-ANNOTATIONS = ROOT / "data" / "qc" / "annotations"
+PATHS = config.project_paths()
+SUPERSEDED = PATHS.features / runner.SUPERSEDED / "c16"     # where the runner moved the pilot's Otsu files
+OFFICIAL = PATHS.qc / "official_masks"
+ANNOTATIONS = PATHS.qc / "annotations"
 
 
 def clean(mask: np.ndarray, min_px: int = 64) -> np.ndarray:
@@ -55,27 +63,36 @@ VARIANTS = {
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--superseded", type=Path, default=SUPERSEDED,
+                    help=f"the directory of the pilot's Otsu-era files <id>.unknown.h5 (default {SUPERSEDED})")
+    args = ap.parse_args()
+    pilot = sorted(runner.pilot_ids(manifest.read_records(PATHS.manifest)))
     res: dict[str, list] = {name: [] for name in VARIANTS}
     otsu_matches_stored = []
-    for h5 in sorted(FEATURES.glob("*.h5")):
-        sid = h5.stem
+    for sid in pilot:
+        h5 = args.superseded / f"{sid}.unknown.h5"
         thumb, stored = store.read_mask_and_thumbnail(h5)
         attrs = store.read_attrs(h5)
+        if attrs.get("mask_method") is not None:
+            raise SystemExit(f"{h5} records the mask method {attrs['mask_method']}: not an Otsu-era pilot file")
         mpp0, mask_mpp = attrs["mpp0"], attrs["mask_mpp"]
         dims0 = (int(round(thumb.shape[1] * mask_mpp / mpp0)), int(round(thumb.shape[0] * mask_mpp / mpp0)))
         official = qc.load_official_mask(OFFICIAL / f"{sid}_tissue.tif", stored.shape)
         ann = qc.read_annotation(ANNOTATIONS / f"{sid}.xml") if qc.is_train_tumour(sid) else None
         for name, fn in VARIANTS.items():
             mask = fn(thumb)
-            if name.startswith("current") and attrs.get("mask_method") is None:     # a pilot file: Otsu mask
+            if name.startswith("current"):                                       # the Otsu mask, as stored
                 otsu_matches_stored.append(bool(np.array_equal(mask, stored)))
             g = grid.make_grid(dims0, mpp0, mask, mask_mpp)
             a = qc.agreement(mask, official)
             cov = qc.tumour_coverage(ann, mask, mask_mpp, g.coords0, g.tile_size0, mpp0) if ann else None
             res[name].append((sid, a, len(g), cov))
     base = {sid: n for sid, _, n, _ in res["current (Otsu, floor .05)"]}
+    n_tumour = sum(qc.is_train_tumour(sid) for sid in pilot)
+    print(f"{len(pilot)} pilot slides from {args.superseded}\n")
     print("| Variant | Median Dice | Min Dice | Median precision | Median recall | Tiles × | Normal slides × "
-          "| Tumour lesions missed (8 slides) | Min % tumour area in tiles |")
+          f"| Tumour lesions missed ({n_tumour} slides) | Min % tumour area in tiles |")
     print("|---|---|---|---|---|---|---|---|---|")
     for name, rows in res.items():
         dice = np.array([a.dice for _, a, _, _ in rows])
@@ -89,13 +106,12 @@ def main() -> None:
               f"| {tiles:.2f} | {normal:.2f} | {sum(c[4] for c in covs)} of {sum(c[0] for c in covs)} "
               f"({len(covs)} slides) | {min(c[3] for c in covs):.1f} |")
     print(f"\ntiles of the Otsu mask (grid recomputed on the thumbnails): {sum(base.values())}")
-    if otsu_matches_stored:
-        print(f"the Otsu variant equals the stored mask on {sum(otsu_matches_stored)} of "
-              f"{len(otsu_matches_stored)} pilot files")
-    print("\nCLAM, per train tumour slide: lesions, tumour mm², % in mask, % in tiles, lesions missed")
+    print(f"the Otsu variant equals the stored mask on {sum(otsu_matches_stored)} of "
+          f"{len(otsu_matches_stored)} pilot files")
+    print("\nCLAM, per train tumour slide: lesions, tumour mm², % in mask, % in tiles, lesions missed, unmeasured")
     for sid, _, _, c in res["CLAM (median 7, sat > 8/255)"]:
         if c is not None:
-            print(f"  {sid}: {c[0]}, {c[1]:.3f}, {c[2]:.1f}, {c[3]:.1f}, {c[4]}")
+            print(f"  {sid}: {c[0]}, {c[1]:.3f}, {c[2]:.1f}, {c[3]:.1f}, {c[4]}, {c[5]}")
 
 
 if __name__ == "__main__":
