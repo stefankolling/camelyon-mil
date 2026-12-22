@@ -171,7 +171,10 @@ Code that reads the feature files later (Plan 2 on) follows the reader rule of t
   filled area is 95 % glass, and adds 3.8 % tiles. Over the 20 pilot slides, filling adds 2.5 % tiles. CLAM itself
   keeps large holes as holes; this mask keeps the post-processing of the Otsu mask, as decided.
 - Pen marks, debris and the edge of the cover glass are kept as tissue when saturated, as before (CLAM's
-  defaults have no pen filter).
+  defaults have no pen filter). The CAMELYON17 contact sheets (`cm qc-contact --set c17`, skimmed 2026-12-22)
+  show the same in other forms: the star-shaped corner marks of centre 1's slides, faint horizontal scan stripes on
+  some centre-2 slides, and scan or cover-glass edges in centres 0 and 3. They add background tiles; no node was seen
+  outside a mask.
 - **The challenge's tumour reference masks are not uniform.** They encode their labels differently between
   slides (tumor_088's uses 0/1/2 with 2 = tumour, tumor_110's uses 0/2) and treat tumour drawn inside an
   exclusion inconsistently (see *The QC criterion*), so any later use of them, such as localisation in Plan 4,
