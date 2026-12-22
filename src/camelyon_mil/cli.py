@@ -83,6 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--set", choices=["c16", "c17"], required=True)
     pr.add_argument("--only", nargs="+", default=None)
     pr.add_argument("--jobs", type=int, default=4, help="slides probed at a time")
+    sub.add_parser("qc-hospitals", help="check 3: the scanner signature of each centre, and which CAMELYON17 "
+                                        "centres match a CAMELYON16 one (needs `cm probe` of both sets)")
     return ap
 
 
@@ -380,6 +382,25 @@ def main(argv: list[str] | None = None) -> int:
         out = augmentation_sheet(paths.slides / f"{args.slide_id}.tif", args.slide_id,
                                  paths.qc / f"augment_{args.slide_id}.png")
         print(out)
+        return 0
+
+    if args.cmd == "qc-hospitals":
+        from .hospitals import FIELDS, run
+        from .manifest import read_records
+        slides, centres, matches = run(paths)
+        want = {"c16": 0, "c17": 0}
+        for r in read_records(paths.manifest):
+            want[r.dataset] += 1
+        got = {d: sum(s["dataset"] == d for s in slides) for d in want}
+        if got != want:
+            print(f"warning: probed {got}, the manifest has {want}: run `cm probe` for the rest")
+        for c in centres:
+            print(f"{c['dataset']} centre {c['center']}: {c['slides']} slides; "
+                  + "; ".join(f"{f} {c[f] or '–'} ({100 * c[f + '_share']:.0f} %)" for f in FIELDS))
+        for m in matches:
+            print(f"c17 centre {m['c17_center']} vs c16 centre {m['c16_center']}: {m['fields_equal']}/{len(FIELDS)} "
+                  f"fields equal" + (f"; differ: {m['differ']}" if m["differ"] else ""))
+        print(f"tables: {paths.qc / 'hospital_centres.csv'}, {paths.qc / 'hospital_matches.csv'}")
         return 0
     return 2
 
