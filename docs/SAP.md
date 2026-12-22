@@ -30,7 +30,7 @@ follows, and it also goes into the deviations table (§4.4).
 
   The evaluation refuses to read the sealed labels unless the stamp-2 manifest matches the models.
 
-**What the author has seen at stamp 1:**
+**What the author and the AI assistant have seen at stamp 1** (the assistant ran the checks and viewed their images; the author saw those shown at each checkpoint):
 - **Aggregate class counts**, and nothing finer:
   - CAMELYON16 test: 49 positive and 80 negative slides;
   - CAMELYON17: the counts per hospital and role in §3.2.
@@ -602,7 +602,7 @@ answered. The items this plan fixes, and where they are answered:
 |---|---|---|
 | 5a–b, 6a–b | data, participants, centres | §3.2 |
 | 7 | data preparation and quality checks | §5, `docs/data-validation.md` |
-| 8a–c | outcome, its assessment, blinding | §7.1, §1 (*What the author has seen*) |
+| 8a–c | outcome, its assessment, blinding | §7.1, §1 (*What the author and the AI assistant have seen*) |
 | 9a–b | predictors (the tiles' features) | §5.1–5.2 |
 | 10 | sample size | §3.4 |
 | 11 | missing data | §7.6 |
