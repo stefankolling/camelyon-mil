@@ -1,3 +1,4 @@
+import concurrent.futures as cf
 import contextlib
 import csv
 import json
@@ -253,3 +254,74 @@ def test_an_old_probe_version_or_a_lost_image_is_not_done(src, tmp_path):
     (out / "a.npz").unlink()
     assert not probe.is_probed(out, "a", coarse=True)             # a coarse probe needs its image
     assert probe.is_probed(out, "a", coarse=False)
+
+
+def test_a_failing_slide_of_the_last_run_neither_counts_nor_stops_the_run(tmp_path, src):
+    out = tmp_path / "p"
+    size = src.stat().st_size
+    bad = [_rec(f"bad{i}", size) for i in range(3)]
+    with contextlib.ExitStack() as stack:
+        served = {r.slide_id: stack.enter_context(serve_file(src, not_found=lambda a, b: True)) for r in bad}
+        served["good"] = stack.enter_context(serve_file(src))
+        urls = {k: v[0] for k, v in served.items()}
+        s1 = probe.run_probe(bad, out, coarse=True, jobs=1, url_for=lambda r: urls[r.slide_id], log=lambda m: None)
+        assert (s1.failed, s1.stopped) == (3, True)
+        s2 = probe.run_probe([*bad, _rec("good", size)], out, coarse=True, jobs=1,
+                             url_for=lambda r: urls[r.slide_id], log=lambda m: None)
+    assert (s2.done, s2.failed, s2.stopped) == (1, 3, False)
+    assert _failed(out) == ["bad0", "bad1", "bad2"]
+
+
+def test_failures_finished_during_ctrl_c_are_recorded(tmp_path, monkeypatch):
+    def fake_probe(r, out_dir, **kw):
+        if r.slide_id.startswith("bad"):
+            raise ValueError(f"content {r.slide_id}")
+        if r.slide_id == "net":
+            raise fetch.DownloadCancelled("x")
+        return {"bytes_fetched": 1, "size": 1}
+
+    def fake_as_completed(fs):
+        cf.wait(fs)                                               # every future finished, none seen by the loop
+        raise KeyboardInterrupt
+        yield                                                     # pragma: no cover
+
+    monkeypatch.setattr(probe, "probe_slide", fake_probe)
+    monkeypatch.setattr(probe, "as_completed", fake_as_completed)
+    out = tmp_path / "p"
+    out.mkdir()
+    (out / "failures.csv").write_text("slide_id,error\nbad1,old\nnet,old\nother,old\n")
+    logged = []
+    with pytest.raises(KeyboardInterrupt):
+        probe.run_probe([_rec(i, 1) for i in ("bad1", "bad2", "good", "net")], out, coarse=False, jobs=2,
+                        url_for=lambda r: "u", log=logged.append)
+    with open(out / "failures.csv") as f:
+        rows = {r["slide_id"]: r["error"] for r in csv.DictReader(f)}
+    assert rows["bad1"] == "ValueError('content bad1')" and rows["bad2"] == "ValueError('content bad2')"
+    assert rows["net"] == "old" and rows["other"] == "old"
+    assert sum("failed" in m for m in logged) == 2
+
+
+def test_a_content_failure_neither_counts_nor_resets_the_breaker(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_probe(r, out_dir, **kw):
+        seen.append(r.slide_id)
+        if r.slide_id.startswith("bk"):
+            raise fetch.BadResponse("x")
+        if r.slide_id.startswith("ct"):
+            raise ValueError("not a tiff")
+        return {"bytes_fetched": 1, "size": 1}
+
+    monkeypatch.setattr(probe, "probe_slide", fake_probe)
+    recs = [_rec(i, 1) for i in ["bk0", "bk1", "ct0", "ct1", "bk2", "g0"]]
+    s = probe.run_probe(recs, tmp_path / "p", coarse=False, jobs=1, url_for=lambda r: "u", log=lambda m: None)
+    assert (s.failed, s.done, s.stopped, s.stop_reason) == (5, 0, True, "failures in a row")
+    assert seen == ["bk0", "bk1", "ct0", "ct1", "bk2"]
+
+
+def test_a_failures_csv_with_a_field_over_the_csv_limit_is_started_afresh(tmp_path):
+    out, logged = tmp_path / "p", []
+    out.mkdir()
+    (out / "failures.csv").write_text('slide_id,error\n"a","' + "x" * (csv.field_size_limit() + 10) + '"\n')
+    probe.run_probe([], out, coarse=True, log=logged.append)         # raises csv.Error when read
+    assert _failed(out) == [] and any("unreadable" in m and "Error" in m for m in logged)

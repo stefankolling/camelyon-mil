@@ -151,8 +151,9 @@ def run_probe(records: list[SlideRecord], out_dir: Path, *, coarse: bool, jobs: 
     out_dir/failures.csv lists the slides whose most recent attempt failed and that are still not probed: rows of
     the previous file are kept, except those of slides now probed or attempted in this run, and this run's failures
     are added. It is written however the run ends. A slide cancelled by a stop was not attempted. A network outage
-    over budget, or MAX_CONSECUTIVE_DOWNLOAD_FAILURES bucket or disk errors in a row (_BREAKER_ERRORS; a success
-    resets the count), stops the run. Slides done are skipped, so the same command resumes."""
+    over budget, or MAX_CONSECUTIVE_DOWNLOAD_FAILURES bucket or disk errors in a row (_BREAKER_ERRORS; only slides
+    not in the previous failures.csv count, and only their successes reset the count), stops the run. Slides done
+    are skipped, so the same command resumes."""
     shutil.rmtree(out_dir / ".parts", ignore_errors=True)
     previous = _read_failures(out_dir / "failures.csv", log)
     todo = sorted((r for r in records if not is_probed(out_dir, r.slide_id, coarse)),
@@ -183,20 +184,31 @@ def run_probe(records: list[SlideRecord], out_dir: Path, *, coarse: bool, jobs: 
         except fetch.DownloadCancelled:
             raise
         except _BREAKER_ERRORS as e:
+            if r.slide_id in previous:
+                raise                             # failed last run too: listed, but a per-slide 404 repeats
             with lock:
                 streak += 1
-                tripped = streak >= MAX_CONSECUTIVE_DOWNLOAD_FAILURES
-            if tripped:
-                trip("failures in a row", f"{streak} failures in a row: {e!r}")
-            raise                                 # a slide's own error: neither counted nor resetting
-        with lock:
-            streak = 0
+                count = streak
+            if count >= MAX_CONSECUTIVE_DOWNLOAD_FAILURES:
+                trip("failures in a row", f"{count} failures in a row: {e!r}")
+            raise
+        # any other exception (a slide's own: not a TIFF, OpenSlide refuses it) leaves through no except above:
+        # listed by the caller, neither counted nor resetting
+        if r.slide_id not in previous:
+            with lock:
+                streak = 0
         return info
 
     def record_failure(r: SlideRecord, e: Exception) -> None:
         attempted.add(r.slide_id)
         run_failures[r.slide_id] = repr(e)
         log(f"{r.slide_id}: failed: {e!r}")
+
+    def log_stop() -> None:
+        if stop is not None:
+            reason, detail = stop
+            log(f"stopping after {detail}; the same command resumes" if reason == "failures in a row"
+                else f"stopping: {detail}. The same command resumes; done slides are skipped.")
 
     ex = ThreadPoolExecutor(max_workers=max(1, jobs))
     futs: dict = {}
@@ -219,13 +231,10 @@ def run_probe(records: list[SlideRecord], out_dir: Path, *, coarse: bool, jobs: 
                 + (f", mask fraction {info['mask_fraction']:.2f}" if "mask_fraction" in info else "")
                 + (f", no image: {info['coarse_reason']}" if info.get("coarse_reason") else "")
                 + f"  [{done + len(run_failures)}/{len(todo)}]")
-            if stop is not None:                  # a worker tripped: cancel pending futures
-                for f in futs:
-                    f.cancel()
-        for f in futs:
-            f.cancel()                            # no-op once done; pending ones after a stop
+        log_stop()                                # before failures.csv is written: a full disk keeps the reason
     except BaseException:
-        cancel.set()                              # e.g. Ctrl-C: the threads stop at their next block
+        cancel.set()
+        log_stop()                              # e.g. Ctrl-C: the threads stop at their next block
         ex.shutdown(wait=True, cancel_futures=True)
         for fut, r in futs.items():               # what finished meanwhile was attempted
             if fut.done() and not fut.cancelled() and (e := fut.exception()) is not None \
@@ -240,12 +249,8 @@ def run_probe(records: list[SlideRecord], out_dir: Path, *, coarse: bool, jobs: 
                 if sid not in attempted and not is_probed(out_dir, sid, coarse)}
         out_dir.mkdir(parents=True, exist_ok=True)
         _atomic(out_dir / "failures.csv", lambda f: _write_failures(f, {**keep, **run_failures}), "w")
-    reason = ""
-    if stop is not None:
-        reason, detail = stop
-        log(f"stopping after {detail}; the same command resumes" if reason == "failures in a row"
-            else f"stopping: {detail}. The same command resumes; done slides are skipped.")
-    return ProbeSummary(done, len(records) - len(todo), len(run_failures), stop is not None, reason)
+    return ProbeSummary(done, len(records) - len(todo), len(run_failures), stop is not None,
+                        stop[0] if stop is not None else "")
 
 
 def _read_failures(path: Path, log: Callable[[str], None] = print) -> dict[str, str]:
