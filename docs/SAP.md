@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | Title | Slide-level detection of breast-cancer metastases in sentinel lymph-node sections: a weakly supervised model developed on CAMELYON16, adapted and validated in the CAMELYON17 hospitals |
-| SAP version | 1.0, 2026-12-22 |
+| SAP version | 1.0, 2026-12-22; approved by the author on 2026-12-22, before stamp 1 |
 | Design | `docs/superpowers/specs/2026-12-19-camelyon-mil-design.md` (the spec). This SAP fixes its §5 and §6 in detail. Where the two differ, this SAP holds. |
 | Registration | Not registered in a trial registry. The SAP is time-stamped instead (*Stamps*, below). |
 | Author | Stefan Kolling, who wrote the plan, decided every choice in it and is responsible for its content. |
