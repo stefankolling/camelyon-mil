@@ -44,7 +44,8 @@ BINS = 255
 CELL = 260                 # a sheet panel's edge, in pixels
 LABEL_H = 16               # the label strip above each sheet row
 COLUMNS = ["dataset", "slide_id", "center", "glass", "mask_fraction", "black_fraction", "flagged", "tinted",
-           "guard_threshold", "guard_mask_fraction", "dice", "precision", "recall", "guard_dice", "guard_precision", "guard_recall"]
+           "guard_threshold", "guard_mask_fraction", "dice", "precision", "recall", "guard_dice",
+           "guard_precision", "guard_recall"]
 AGREEMENT = ["dice", "precision", "recall", "guard_dice", "guard_precision", "guard_recall"]
 
 
