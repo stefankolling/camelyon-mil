@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -15,7 +16,7 @@ import torch
 from PIL import Image, ImageDraw
 from scipy import ndimage
 
-from .config import HED_SIGMA, N_AUG_VIEWS, TARGET_MPP, TILE_PX
+from .config import HED_SIGMA, N_AUG_VIEWS, TARGET_MPP, TILE_PX, Paths
 from .extract import ExtractOptions, NoTissueError, estimate_slide_macenko
 from .grid import make_grid
 from .slide import SlideReader, open_slide, pick_level
@@ -264,24 +265,67 @@ def _grid_sheet(cells: list[Image.Image], cols: int, cell_w: int, cell_h: int) -
     return sheet
 
 
-def contact_sheet(h5_paths: list[Path], out_png: Path, cols: int = 6, cell: int = 320) -> Path:
-    if not h5_paths:
-        raise ValueError("contact_sheet needs at least one feature file")
+def contact_sheet_cells(items: Iterable[tuple[str, np.ndarray | None, np.ndarray | None]], out_png: Path,
+                        cols: int = 6, cell: int = 320) -> Path:
+    """A grid of cells (slide_id, thumbnail, mask), each labelled with its slide id and the mask's outline drawn on the
+    thumbnail. An item whose thumbnail or mask is None is a grey cell labelled "no image". Items are read one at a time
+    (a generator keeps only the cells in memory)."""
     cells = []
-    for p in h5_paths:
-        thumb, mask = read_mask_and_thumbnail(p)
+    for slide_id, thumb, mask in items:
+        canvas = Image.new("RGB", (cell, cell + _LABEL_H), "white")
+        if thumb is None or mask is None:
+            canvas.paste(Image.new("RGB", (cell, cell), (200, 200, 200)), (0, _LABEL_H))
+            ImageDraw.Draw(canvas).text((4, 2), f"{slide_id}  no image", fill="black")
+            cells.append(canvas)
+            continue
         im = Image.fromarray(thumb).convert("RGB")
         im.thumbnail((cell, cell))                   # shrink first, so the outline stays one crisp pixel wide
         small = np.asarray(Image.fromarray(mask).resize(im.size, Image.NEAREST))
         arr = np.asarray(im).copy()
         arr[small & ~ndimage.binary_erosion(small)] = _OUTLINE
-        canvas = Image.new("RGB", (cell, cell + _LABEL_H), "white")
         canvas.paste(Image.fromarray(arr), (0, _LABEL_H))
-        ImageDraw.Draw(canvas).text((4, 2), p.stem, fill="black")
+        ImageDraw.Draw(canvas).text((4, 2), slide_id, fill="black")
         cells.append(canvas)
+    if not cells:
+        raise ValueError("a contact sheet needs at least one cell")
     out_png.parent.mkdir(parents=True, exist_ok=True)
     _grid_sheet(cells, cols, cell, cell + _LABEL_H).save(out_png)
     return out_png
+
+
+def contact_sheet(h5_paths: list[Path], out_png: Path, cols: int = 6, cell: int = 320) -> Path:
+    if not h5_paths:
+        raise ValueError("contact_sheet needs at least one feature file")
+    return contact_sheet_cells(((p.stem, *read_mask_and_thumbnail(p)) for p in h5_paths), out_png, cols, cell)
+
+
+C17_SHEET_SLIDES = 100       # slides per CAMELYON17 contact sheet page
+
+
+def c17_contact_sheets(paths: Paths, per_page: int = C17_SHEET_SLIDES, cols: int = 10, cell: int = 256) -> list[Path]:
+    """Contact sheets of every CAMELYON17 slide's probe image (spec §4.5, check 5): data/qc/contact_sheet_c17_<n>.png,
+    per_page slides each in slide-id order, cells drawn as contact_sheet draws CAMELYON16's. A slide whose probe has no
+    image (not probed, or its JSON records none) is a grey cell labelled "no image". Pages of an earlier run are
+    removed first. A probe image made with another tissue mask raises probe.ProbeMaskError."""
+    from .manifest import read_records
+    from .probe import is_probed, load_image, probe_dir
+
+    out17 = probe_dir(paths, "c17")
+    ids = sorted(r.slide_id for r in read_records(paths.manifest) if r.dataset == "c17")
+    if not ids:
+        raise ValueError(f"no CAMELYON17 slides in {paths.manifest}")
+
+    def items(chunk: list[str]):
+        for sid in chunk:
+            if is_probed(out17, sid, coarse=True) and (out17 / f"{sid}.npz").exists():
+                yield (sid, *load_image(out17, sid))
+            else:
+                yield sid, None, None
+
+    for old in paths.qc.glob("contact_sheet_c17_*.png"):
+        old.unlink()
+    return [contact_sheet_cells(items(ids[i:i + per_page]), paths.qc / f"contact_sheet_c17_{n}.png", cols, cell)
+            for n, i in enumerate(range(0, len(ids), per_page), 1)]
 
 
 def augmentation_columns(reader: SlideReader, slide_id: str, n_tiles: int = 6,

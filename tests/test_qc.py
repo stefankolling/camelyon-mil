@@ -300,3 +300,78 @@ def test_annotations_of_anything_but_a_train_tumour_slide_are_refused(tmp_path, 
 def test_the_annotation_key_of_a_train_tumour_slide():
     assert qc.is_train_tumour("tumor_111")
     assert qc.annotation_key("tumor_004") == "CAMELYON16/annotations/tumor_004.xml"
+
+
+def _pinned_sheet(tmp_path):
+    """Three feature files with distinct images, as `cm qc-tissue` makes its CAMELYON16 sheet from them."""
+    rng = np.random.default_rng(5)
+    for i in range(3):
+        mask = np.zeros((50 + 7 * i, 70), bool)
+        mask[8:30, 10:50] = True
+        store.write_slide(tmp_path / f"s{i}.h5", coords0=np.zeros((1, 2)), tile_size0=1.0, mpp0=0.25,
+                          features={"phikon_raw": np.zeros((1, 1024))},
+                          thumbnail=rng.integers(0, 256, (*mask.shape, 3), dtype=np.uint8), tissue_mask=mask,
+                          attrs={})
+    return qc.contact_sheet(sorted(tmp_path.glob("*.h5")), tmp_path / "sheet.png", cols=2, cell=100)
+
+
+def test_the_camelyon16_contact_sheet_pixels_are_pinned(tmp_path):
+    import hashlib
+    with Image.open(_pinned_sheet(tmp_path)) as im:
+        px = np.asarray(im.convert("RGB"))
+    assert px.shape == (236, 200, 3)
+    digest = hashlib.sha256(px.tobytes()).hexdigest()
+    assert digest == "02881c1f68cdb34b84debc17460e2be109156c00f8b98a1bfb37c714c49bd84e"
+
+
+def _c17_corpus(tmp_path, ids, no_image=()):
+    import json
+
+    from camelyon_mil import manifest, probe
+    from camelyon_mil.manifest import SlideRecord
+
+    paths = config.project_paths(tmp_path)
+    out = paths.qc / "probe" / "c17"
+    out.mkdir(parents=True)
+    for k, sid in enumerate(ids):
+        has = sid not in no_image
+        if has:
+            thumb = np.full((60, 90, 3), 200 + k % 50, np.uint8)
+            mask = np.zeros((60, 90), bool)
+            mask[10:40, 10:70] = True
+            np.savez_compressed(out / f"{sid}.npz", thumb=thumb, mask=mask)
+        (out / f"{sid}.json").write_text(json.dumps({"probe_version": probe.PROBE_VERSION, "coarse": True,
+                                                     "thumb": has, "mask_method": config.MASK_METHOD,
+                                                     "coarse_reason": None if has else "compression 8"}))
+    manifest.write_records(paths.manifest, [SlideRecord(s, "c17", "labelled", 0, s[:11], f"k/{s}", 1, "", "")
+                                            for s in reversed(ids)])
+    return paths
+
+
+def test_the_c17_contact_sheets_page_by_slide_id_with_a_grey_cell_for_a_slide_without_an_image(tmp_path):
+    ids = [f"patient_{p:03d}_node_{n}" for p in range(2) for n in range(5)]
+    paths = _c17_corpus(tmp_path, ids, no_image={"patient_001_node_1"})
+    stale = paths.qc / "contact_sheet_c17_9.png"
+    stale.write_bytes(b"old")
+    sheets = qc.c17_contact_sheets(paths, per_page=4, cols=2, cell=100)
+    assert [s.name for s in sheets] == ["contact_sheet_c17_1.png", "contact_sheet_c17_2.png",
+                                        "contact_sheet_c17_3.png"] and not stale.exists()
+    sizes = []
+    for s in sheets:
+        with Image.open(s) as im:
+            sizes.append(im.size)
+    assert sizes == [(200, 2 * 118), (200, 2 * 118), (200, 118)]          # 4 + 4 + 2 slides, 2 columns
+    with Image.open(sheets[1]) as im:       # page 2: patient_000_node_4, patient_001_node_{0,1,2}; node_1 has no image
+        px = np.asarray(im.convert("RGB"))
+    assert (px[118 + 18:, :100] == 200).all()                              # cell 3 (row 2, left): the grey cell
+    assert not (px[18:118, 100:] == 200).all()                              # cell 2 (row 1, right): a picture
+    with Image.open(sheets[0]) as im:
+        assert (np.asarray(im.convert("RGB")) == qc._OUTLINE).all(-1).any()      # the mask outline is drawn
+
+
+def test_cm_qc_contact_writes_the_pages(tmp_path, monkeypatch, capsys):
+    from camelyon_mil import cli
+    paths = _c17_corpus(tmp_path, [f"patient_{p:03d}_node_0" for p in range(3)])
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["qc-contact", "--set", "c17"]) == 0
+    assert "1 contact sheets" in capsys.readouterr().out and (paths.qc / "contact_sheet_c17_1.png").exists()

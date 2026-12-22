@@ -90,6 +90,9 @@ def build_parser() -> argparse.ArgumentParser:
                                         "centres match a CAMELYON16 one (needs `cm probe` of both sets)")
     sub.add_parser("qc-overlap", help="check 4: near-duplicate slides across CAMELYON16 and CAMELYON17 "
                                       "(perceptual hashes; needs `cm probe --set c17`)")
+    qc = sub.add_parser("qc-contact", help="check 5: contact sheets of the probe images with the tissue-mask outline "
+                                           "(CAMELYON17: 100 slides a page, data/qc/contact_sheet_c17_<n>.png)")
+    qc.add_argument("--set", choices=["c17"], required=True)
     sub.add_parser("qc-cases", help="check 4b: CAMELYON16 test slides that share a pathology case number with another "
                                     "slide (from the probes' scanner metadata; writes no case number and no "
                                     "training slide id)")
@@ -439,6 +442,12 @@ def main(argv: list[str] | None = None) -> int:
                   + ", ".join(s["c17_missing"][:20]) + (" …" if len(s["c17_missing"]) > 20 else ""))
         print(f"tables: {paths.qc / 'overlap_candidates.csv'}, {paths.qc / 'overlap_nearest.csv'}; "
               f"sheet: {paths.qc / 'overlap_pairs.png'}")
+        return 0
+
+    if args.cmd == "qc-contact":
+        from .qc import c17_contact_sheets
+        sheets = c17_contact_sheets(paths)
+        print(f"{len(sheets)} contact sheets: {sheets[0].parent / 'contact_sheet_c17_<n>.png'}")
         return 0
 
     if args.cmd == "qc-cases":
