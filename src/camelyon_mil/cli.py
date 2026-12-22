@@ -87,6 +87,9 @@ def build_parser() -> argparse.ArgumentParser:
                                         "centres match a CAMELYON16 one (needs `cm probe` of both sets)")
     sub.add_parser("qc-overlap", help="check 4: near-duplicate slides across CAMELYON16 and CAMELYON17 "
                                       "(perceptual hashes; needs `cm probe --set c17`)")
+    qg = sub.add_parser("qc-glass", help="check 5: tinted glass the tissue mask takes for tissue, on every "
+                                         "CAMELYON16 feature file and CAMELYON17 probe image")
+    qg.add_argument("--jobs", type=int, default=4)
     return ap
 
 
@@ -415,6 +418,18 @@ def main(argv: list[str] | None = None) -> int:
                   + ", ".join(s["c17_missing"][:20]) + (" …" if len(s["c17_missing"]) > 20 else ""))
         print(f"tables: {paths.qc / 'overlap_candidates.csv'}, {paths.qc / 'overlap_nearest.csv'}; "
               f"sheet: {paths.qc / 'overlap_pairs.png'}")
+        return 0
+
+    if args.cmd == "qc-glass":
+        from .glass import run
+        rows = run(paths, jobs=args.jobs)
+        for ds in ("c16", "c17"):
+            rs = [r for r in rows if r["dataset"] == ds]
+            fl = [r for r in rs if r["flagged"]]
+            print(f"{ds}: {len(rs)} slides, {len(fl)} flagged: "
+                  + ", ".join(f"{r['slide_id']} (glass {r['glass']:.3f}, mask {r['mask_fraction']:.2f} → "
+                              f"{r['guard_mask_fraction']})" for r in fl[:30]) + (" …" if len(fl) > 30 else ""))
+        print(f"table: {paths.qc / 'glass.csv'}; sheet: {paths.qc / 'glass_flagged.png'}")
         return 0
     return 2
 
