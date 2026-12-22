@@ -176,8 +176,8 @@ def test_the_overlap_text_states_the_constants_it_runs_with(tmp_path, monkeypatc
     monkeypatch.setattr(validation, "REFINE_MIN", 0.6)
     monkeypatch.setattr(validation, "MIN_SCORE", 0.3)
     text = validation.build_report(paths)
-    assert "coarse registration score is ≥ 0.60" in text and "among the 5 best pairs of a CAMELYON17 slide" in text
-    assert "CAMELYON16 test slide (to CAMELYON16 training slides)" in text and "score at 64 µm/px ≥ 0.30" in text
+    assert "coarse registration score is ≥ 0.60" in text and "among the 5 best in each group" in text
+    assert "a CAMELYON16 test slide's pairs to CAMELYON16 training slides" in text and "score at 64 µm/px ≥ 0.30" in text
     assert "perceptual" not in text and "best 3" not in text
 
 
@@ -191,7 +191,7 @@ def test_the_case_number_paragraph_comes_from_the_files(tmp_path):
     text = validation.build_report(paths)
     assert ("398 of 399 CAMELYON16 slides carry one; CAMELYON17: 0 of 500. Cases repeated within train: 0; within "
             "test: 0; across train and test: 1; across CAMELYON16 and CAMELYON17: 0. CAMELYON16 test slides sharing "
-            "a case with another slide: test_116 (with c16-train); handled in `docs/SAP.md` §7.4.") in text
+            "a case with another slide: test_116 (with c16-train); handled in `docs/SAP.md` §3.2.") in text
     assert "not run yet: `cm qc-cases`" not in text
     (paths.qc / "case_numbers.csv").write_text("test_slide,center,shares_with\n")            # no test slide shares one
     assert "with another slide: none." in validation.build_report(paths)

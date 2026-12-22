@@ -109,8 +109,9 @@ def _overlap(paths: Paths) -> list[str]:
         return [_not_run("cm probe --set c17", "cm qc-overlap"), _case_numbers(paths)]
     kinds = Counter(c["kind"] for c in cands)
     out = [f"Candidate pairs: a pair is re-scored if its coarse registration score is ≥ {REFINE_MIN:.2f}, or if it is "
-           f"among the {REFINE_TOP} best pairs of a CAMELYON17 slide (to CAMELYON16 slides, and to other patients' "
-           f"CAMELYON17 slides) or of a CAMELYON16 test slide (to CAMELYON16 training slides); it is a candidate if "
+           f"among the {REFINE_TOP} best in each group: a CAMELYON17 slide's pairs to CAMELYON16 slides, its pairs to "
+           f"other patients' CAMELYON17 slides, and a CAMELYON16 test slide's pairs to CAMELYON16 training slides; "
+           f"it is a candidate if "
            f"its band-passed score at {FINE_UM_PER_PX:g} µm/px ≥ {MIN_SCORE:.2f}. Pairs between two CAMELYON16 "
            "training slides, or two test slides, are re-scored only above the coarse gate. Candidates: "
            + ", ".join(f"{k} {kinds[k]}" for k in ("c16-c17", "c17-c17", "c16-c16")) + "."]
@@ -150,7 +151,7 @@ def _case_numbers(paths: Paths) -> str:
             f"Cases repeated within train: {n['repeated c16-train']}; within test: {n['repeated c16-test']}; across "
             f"train and test: {n['repeated train-test']}; across CAMELYON16 and CAMELYON17: {n['repeated c16-c17']}. "
             f"CAMELYON16 test slides sharing a case with another slide: {sharing}"
-            + ("; handled in `docs/SAP.md` §7.4." if shared else "."))
+            + ("; handled in `docs/SAP.md` §3.2." if shared else "."))
 
 
 def _tissue(paths: Paths) -> list[str]:

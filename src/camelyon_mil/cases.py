@@ -7,9 +7,10 @@ two slides with one case number are two scans of one case (two sections, or a re
 of the CAMELYON16 test set from its training set (the SAP). CAMELYON17's metadata carries none.
 
 A case number is `CASE_PATTERN`: after `sourceFilename` at most 6 characters that are not letters or digits (the
-`= "`), then up to two letters, 2–4 digits, a hyphen or underscore and 2–7 digits. Matching is on the upper-cased
-text. Case numbers are accession numbers: this module never writes or prints one, and writes no training slide's id
-(`shares_with` names a group, never a slide).
+`= "`), then up to two letters, 2–4 digits, a hyphen or underscore and 2–7 digits. Matching runs on the raw text
+(`sourceFilename` is case-sensitive); only the captured number is upper-cased. Case numbers are accession numbers:
+this module never writes or prints one, and writes no training slide's id (`shares_with` names a group, never a
+slide).
 
 Writes, from data/qc/probe/<set>/*.json:
 - data/qc/case_numbers.csv: test_slide, center, shares_with, one row per CAMELYON16 test slide that shares a case with
