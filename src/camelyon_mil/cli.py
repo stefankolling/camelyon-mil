@@ -93,6 +93,15 @@ def build_parser() -> argparse.ArgumentParser:
                                          "CAMELYON16 feature file and CAMELYON17 probe image")
     qg.add_argument("--jobs", type=int, default=4)
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
+    st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
+                                      "OpenTimestamps (sends one SHA-256 to the public calendars)")
+    st.add_argument("name")
+    st.add_argument("files", nargs="+")
+    st.add_argument("--no-ots", action="store_true", help="write the manifest only, without the network")
+    sv = sub.add_parser("stamp-verify", help="recompute the hashes of a stamp's files; show its proof")
+    sv.add_argument("name")
+    su = sub.add_parser("stamp-upgrade", help="fetch the Bitcoin-anchored proof of a stamp (hours after the stamp)")
+    su.add_argument("name")
     return ap
 
 
@@ -463,6 +472,22 @@ def main(argv: list[str] | None = None) -> int:
         from .validation import write_report
         print(f"wrote {write_report(paths)}")
         return 0
+    if args.cmd in ("stamp", "stamp-verify", "stamp-upgrade"):
+        from . import stamp
+        try:
+            if args.cmd == "stamp":
+                print(f"wrote {stamp.create(paths.root, args.name, args.files, run_ots=not args.no_ots)}")
+                return 0
+            if args.cmd == "stamp-upgrade":
+                return stamp.upgrade(paths.root, args.name)
+            problems = stamp.verify(paths.root, args.name)
+            print("\n".join(problems) if problems else f"stamp {args.name}: every file matches its hash")
+            with contextlib.suppress(stamp.StampError):
+                print(stamp.info(paths.root, args.name))
+            return 1 if problems else 0
+        except stamp.StampError as e:
+            print(f"cm {args.cmd}: {e}", file=sys.stderr)
+            return 1
     return 2
 
 

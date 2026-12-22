@@ -16,6 +16,7 @@ dependencies = [
   "scipy>=1.14",
   "tifffile>=2025.1.10",
   "imagecodecs>=2025.3.30",
+  "opentimestamps-client>=0.8.0",
 ]
 
 [project.scripts]
