@@ -176,3 +176,40 @@ Code that reads the feature files later (Plan 2 on) follows the reader rule of t
   slides (tumor_088's uses 0/1/2 with 2 = tumour, tumor_110's uses 0/2) and treat tumour drawn inside an
   exclusion inconsistently (see *The QC criterion*), so any later use of them, such as localisation in Plan 4,
   must normalise the labels and settle that rule explicitly.
+
+## CAMELYON17: the tinted-glass decision (2026-12-22)
+
+**Decision (owner): no guard. CAMELYON17 uses the CAMELYON16 mask unchanged** (`MASK_METHOD =
+clam_sat8_med7_min64_fill_16um`). Every feature file of both datasets uses one mask method, so the model is trained and
+tested on features from the same tiling rule, and no CAMELYON16 file is re-extracted.
+
+**The evidence (`cm qc-glass`, `data/qc/glass.csv`, all 899 slides):**
+
+- **CAMELYON17 has no tinted slide.** The glass level is the saturation of the brightest 95th percentile over slide
+  pixels, leaving out the black of absent tiles (the probe images of centres 0, 1 and 3 are 59–80 % black at
+  the median, and a glass level measured over the black was the black). Its maximum over the 500 slides is 0.0294,
+  below the mask threshold of 8/255 = 0.0314.
+  - The 27 slides closest to the threshold (glass 0.0255–0.0294) do not have more tissue mask than the others: a
+    median mask fraction of 0.38 against 0.36. A glass that crossed into the mask would push that up.
+  - 34 slides are flagged because the mask covers more than 0.6 of their non-black area. That is large tissue, not
+    glass: none of them is tinted. They are listed in the table and on the contact sheet.
+- **CAMELYON16 has one tinted slide, test_116**, glass 0.135 (a beige tint of about 34/255), mask over 99.8 % of the
+  image. Against the challenge's tissue reference the candidate guard (threshold 0.167 for this slide) would raise its
+  Dice from 0.54 to 0.86 but lower its recall from 1.00 to 0.75: it would also drop a quarter of the tissue. The
+  owner kept test_116 as extracted in Plan 1 (`docs/pilot-report.md`).
+- On the CAMELYON16 slides with a reference mask whose glass is within 0.006 of the threshold (glass 0.0294), the
+  mask's precision is 0.77–0.89 and its recall at least 0.996. A margin that thin costs some precision, and no
+  tissue.
+
+**Why not the other two options.**
+
+- *(b) One guard for both.* It would change only test_116, whose recall it cuts to 0.75. It would also add a rule
+  to `MASK_METHOD` that no CAMELYON17 slide needs.
+- *(c) A guard for CAMELYON17 only.* It changes no CAMELYON17 slide today, and it would give the two datasets
+  different mask methods for no gain. The reader rule (`features.feature_files`) would then need two methods, and
+  every comparison across datasets would carry that difference.
+
+**What it costs if wrong.** A CAMELYON17 slide with tinted glass would be tiled over its glass. Its bag would hold
+background tiles, which dilute an attention model's tumour signal and slow extraction. The table makes such a slide
+visible (mask fraction and the contact sheet), and the rule's definition is kept (`glass.guard_threshold`) in case
+the SAP needs a sensitivity analysis.
