@@ -14,7 +14,7 @@ and never imports the camelyon_mil package.
     flagged = triage(prob, json.load(open("path/to/model-m/config.json")))
 
 Computing the features is your job: one 1,024-d Phikon-v2 CLS vector (owkin/phikon-v2, the revision in config.json,
-which needs the licence accepted on Hugging Face) for every 224 px tile cut at 0.5 um/px (112 um) from tissue
+used under Owkin's non-commercial licence) for every 224 px tile cut at 0.5 um/px (112 um) from tissue
 (at least 25 % tissue in the tile, tissue mask as in config.json). The repo's extraction code is
 src/camelyon_mil/extract.py (tiling, tissue mask) and src/camelyon_mil/encoders.py (the encoder).
 

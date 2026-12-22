@@ -339,18 +339,19 @@ def test_score_a_region_with_a_stub_encoder_returns_a_probability_and_an_overlay
     assert "no tissue" in d.score_region(tissue_image(500, 500, stained=False), 0.5)[0]
 
 
-def test_a_gated_encoder_gives_a_clear_message_and_browse_still_works(demo, core):
+def test_an_unloadable_encoder_gives_a_clear_message_and_browse_still_works(demo, core):
     d, _ = demo
 
-    def gated(revision):
+    def unloadable(revision):
         raise core.EncoderUnavailable(core.ENCODER_UNAVAILABLE)
-    d.loader = gated
+    d.loader = unloadable
     msg, overlay = d.score_region(tissue_image(500, 500), 0.5)
-    assert overlay is None and "gated model" in msg and "HF_TOKEN" in msg and "licence" in msg
+    assert overlay is None and "could not be loaded" in msg and "Browse tab still works" in msg
+    assert "gated" not in msg and "HF_TOKEN" not in msg
     assert d.browse_rows()
 
 
-def test_load_phikon_reports_any_failure_as_the_gated_message_without_a_token(core, monkeypatch):
+def test_load_phikon_reports_any_failure_as_the_unavailable_message_without_a_token(core, monkeypatch):
     import transformers
 
     def boom(*a, **k):
@@ -358,7 +359,7 @@ def test_load_phikon_reports_any_failure_as_the_gated_message_without_a_token(co
     monkeypatch.setattr(transformers.AutoModel, "from_pretrained", boom)
     with pytest.raises(core.EncoderUnavailable) as e:
         core.load_phikon()
-    assert "HF_TOKEN" in str(e.value) and "hf_SECRET123" not in str(e.value)
+    assert "could not be loaded" in str(e.value) and "hf_SECRET123" not in str(e.value)
 
 
 def test_local_scoring_uses_the_projects_extraction_and_the_releases_scorer(demo, tmp_path):
@@ -402,8 +403,9 @@ def test_the_space_card_has_the_required_front_matter_and_text():
                      "license": "cc-by-nc-4.0", "pinned": "false"}
     low = text.lower()
     for needle in ("not a medical device", "physician, not a pathologist", "camelyon16 test", "cc0", "phikon-v2",
-                   "non-commercial", "95 %", "hf_token"):
+                   "non-commercial", "95 %", "not gated"):
         assert needle in low, needle
+    assert "hf_token" not in low and "gated model" not in low
     reqs = (DEMO / "requirements.txt").read_text().split()
     pins = dict(r.split("==") for r in reqs)
     assert len(pins) == len(reqs)                                  # every requirement is pinned

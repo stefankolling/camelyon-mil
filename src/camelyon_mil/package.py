@@ -111,7 +111,7 @@ def build_config(paths: Paths, weights: list[str], code_commit: str, stamp2_comm
                          "hidden_dim": HIDDEN_DIM, "attention_dim": ATTN_DIM, "dropout": DROPOUT,
                          "n_folds": len(weights), "weights": weights},
         "encoder": {"model": PHIKON_REPO, "revision": PHIKON_REVISION, "output": "CLS token", "dim": 1024,
-                    "licence": "Owkin's non-commercial licence; accept it on Hugging Face to use the encoder"},
+                    "licence": "Owkin's non-commercial licence (https://huggingface.co/owkin/phikon-v2/blob/main/LICENSE.pdf)"},
         "tiles": {"size_um": TILE_UM, "target_mpp": TARGET_MPP, "size_px": TILE_PX,
                   "min_tissue_fraction": MIN_TISSUE_FRACTION, "mask_method": MASK_METHOD,
                   "mask": {"saturation_threshold": round(SAT_THRESHOLD * 255), "median_px": MEDIAN_PX,
@@ -269,7 +269,8 @@ def build_card(config: dict, res: dict | None) -> str:
         "## Licences", "",
         "- **These weights and this folder:** CC BY-NC 4.0 (`license: cc-by-nc-4.0`), non-commercial use.",
         f"- **The tile features come from Phikon-v2 ({enc['model']})**, which is under Owkin's own non-commercial "
-        "licence. You must accept that licence on Hugging Face to download the encoder and compute features.",
+        "licence. Using the encoder means agreeing to that licence; the model is not gated, "
+        "and its weights download from Hugging Face without a token.",
         "- **CAMELYON data:** CC0.", "",
         "## Provenance", "",
         f"Trained with the study code at commit `{config['code_commit']}`; the models were frozen in time-stamp 2 at "

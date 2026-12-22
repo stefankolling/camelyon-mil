@@ -42,7 +42,7 @@ fixed before any test result and is in `model-m/config.json`. Sensitivity on the
 ## Licences
 
 - This Space's code (`app.py`, `core.py`) and the model weights: CC BY-NC 4.0.
-- The tile features come from **Phikon-v2** (`owkin/phikon-v2`), under Owkin's non-commercial licence. It is a gated
-  model: to use the *Score a region* tab, accept its licence on Hugging Face and give this Space a read token as the
-  `HF_TOKEN` secret. The *Browse* tab needs no token.
+- The tile features come from **Phikon-v2** (`owkin/phikon-v2`), under Owkin's non-commercial licence
+  ([LICENSE.pdf](https://huggingface.co/owkin/phikon-v2/blob/main/LICENSE.pdf)). It is not gated. The Space downloads it from Hugging Face on the first *Score a region*
+  request, which takes a while once: about 1.2 GB. The *Browse* tab does not need it.
 - The slides and labels: CAMELYON16 (CC0).

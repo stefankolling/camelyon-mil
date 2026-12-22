@@ -33,8 +33,8 @@ IMAGENET_STD = (0.229, 0.224, 0.225)    # encoders.IMAGENET_STD
 MAX_TILES = 400                    # a region of more grid tiles than this is refused
 DEFAULT_MPP = 0.25
 CAVEAT = "a region, not a slide: the threshold applies to whole slides"
-ENCODER_UNAVAILABLE = ("The Phikon-v2 encoder could not be loaded; it is a gated model: accept its licence on "
-                       "Hugging Face and give the Space a read token as the HF_TOKEN secret.")
+ENCODER_UNAVAILABLE = ("The Phikon-v2 encoder could not be loaded (no connection to Hugging Face, or a "
+                       "missing package). The Browse tab still works.")
 
 # matplotlib's RdBu (ColorBrewer, 11 classes) from red to blue; RdBu_r is its reverse. matplotlib is not a Space
 # dependency, so the map is rebuilt exactly as matplotlib does: a 256-entry table by linear interpolation.
@@ -184,12 +184,12 @@ def encode_tiles(model, tiles: np.ndarray, batch_size: int = 16,
 
 def load_phikon(revision: str = PHIKON_REVISION):
     """Phikon-v2 on CPU, in eval mode, at a pinned revision. Raises EncoderUnavailable with ENCODER_UNAVAILABLE.
-    transformers reads the HF_TOKEN environment variable itself; the token is never read or logged here."""
+    The exception text is never echoed: it could hold a token."""
     try:
         from transformers import AutoModel
 
         return AutoModel.from_pretrained(PHIKON_REPO, revision=revision).eval().to("cpu", torch.float32)
-    except Exception as e:                      # gated (401/403), offline, a missing package: all one message
+    except Exception as e:                      # offline, a missing package: all one message
         raise EncoderUnavailable(ENCODER_UNAVAILABLE) from e
 
 

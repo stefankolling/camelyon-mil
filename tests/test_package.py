@@ -200,7 +200,8 @@ def test_the_model_card_has_the_front_matter_licences_and_statements(built):
         assert tag in head
     assert "Stefan Kolling" in md and not re.search(r"\S+@\S+\.\w", md)
     assert "not a medical device" in md and "research" in md.lower()
-    assert "owkin/phikon-v2" in md and "non-commercial" in md and "accept" in md
+    assert "owkin/phikon-v2" in md and "non-commercial" in md and "not gated" in md
+    assert "HF_TOKEN" not in md and "gated model" not in md.lower()
     assert "physician" in md and "not a pathologist" in md
     for limit in ("one seed", "ITC", "hospital mapping", "demographic"):
         assert limit.lower() in md.lower(), limit

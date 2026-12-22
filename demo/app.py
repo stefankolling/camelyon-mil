@@ -152,7 +152,8 @@ def build(demo: Demo):
         with gr.Tab("Score a region"):
             gr.Markdown("Upload an RGB image of an H&E region (at most 400 tiles of 112 um in its whole grid, glass "
                         "included: about 2.2 mm square at most) and its resolution. It is scored on CPU; the first "
-                        "request loads the Phikon-v2 encoder, which is a gated model. " + core.CAVEAT + ".")
+                        "request downloads the Phikon-v2 encoder from Hugging Face. "
+                        + core.CAVEAT + ".")
             with gr.Row():
                 img = gr.Image(type="pil", label="H&E region")
                 with gr.Column():
