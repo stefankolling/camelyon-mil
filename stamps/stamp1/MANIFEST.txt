@@ -1,0 +1,12 @@
+# stamp: stamp1
+# created: 2026-12-22T14:33:03Z
+# git commit: c7556214319dadabfe0fbd2e98e6f5808e0ae261
+# format: the SHA-256 of each file, two spaces, its path from the repository root
+e1ef48f371040499c52e692b33a890fc5efc224a77f4650635f28c32b4fd77e1  docs/SAP.md
+9d887e91548ff239684965b547f19945c5b04a953bab63bfa0f07bd1f4e22de8  docs/data/c17_split.csv
+2d104205b4bd9c7d1eb61b00e3e95271bfdd6d0427919ceca067216f5bc3b14a  docs/data/c17_duplicates.csv
+0b6940587629532d74529619129db15dce591d4c3c235683993e5ea132485027  docs/data/hospital-mapping.csv
+b28ef89abf26f6ed3d7874ada3d700a7f310b6d08c5d79eec545ab6a52a7a48b  docs/notes/tissue-mask.md
+af306efba7aca98f0434c5d57e488ba9a41d5121c9fe0d36dc8d1ff4d631a9bd  docs/data-validation.md
+ab583e369ae3f1052308ad0d0c5a1ecfc8c431e234012c47caf89be27be6ae51  docs/superpowers/specs/2026-12-19-camelyon-mil-design.md
+cea3f7bb8c1ee34132697f83d0dd7e7f6af975351a18954361fc78a6d5d13e39  uv.lock
