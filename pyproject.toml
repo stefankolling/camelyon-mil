@@ -19,6 +19,7 @@ dependencies = [
   "opentimestamps-client>=0.8.0",
   "scikit-learn>=1.10.0",
   "statsmodels>=0.15.0",
+  "matplotlib>=3.11.2",
 ]
 
 [project.scripts]

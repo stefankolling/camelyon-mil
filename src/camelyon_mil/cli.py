@@ -129,6 +129,10 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--force", metavar="REASON", default=None,
                     help="run again over runs/results/results.json: the earlier results are kept and the rerun "
                          "recorded with its reason")
+    em = sub.add_parser("explain-maps", help="after stamp 2: per-tile contributions of model M's fold models, a "
+                                             "contribution map and a tile gallery per CAMELYON16 test slide, and the "
+                                             "morphology clusters (writes runs/explain/; label-free)")
+    em.add_argument("--arm", choices=["M", "A-raw", "A-mac", "B-mean", "B-r50"], default="M")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
                                       "OpenTimestamps (sends one SHA-256 to the public calendars)")
@@ -609,6 +613,17 @@ def _main(argv: list[str] | None) -> int:
         print("\n".join(evaluate.decision_lines(results)))
         out = paths.runs / "results"
         print(f"wrote {out / 'results.json'} and {out / 'tables'}/")
+        return 0
+    if args.cmd == "explain-maps":
+        from . import evaluate, explain
+        try:
+            evaluate.check_stamp2(paths)
+        except evaluate.EvaluationError as e:
+            print("cm explain-maps: " + " ".join(str(e).split()), file=sys.stderr)
+            return 1
+        res = explain.run(paths, args.arm)
+        print(f"{res['slides']} slides; clusters from {res['cluster_tiles']} tiles, sizes {res['cluster_sizes']}")
+        print(f"wrote {explain.explain_dir(paths)}/")
         return 0
     if args.cmd == "data-report":
         from .validation import write_report

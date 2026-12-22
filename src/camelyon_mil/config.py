@@ -132,3 +132,11 @@ def find_root(start: Path | None = None) -> Path:
 
 def project_paths(root: Path | None = None) -> Paths:
     return Paths(root or find_root())
+
+# The explainability outputs (SAP §7.7)
+GALLERY_TILES = 8          # §7.7: the highest-contributing tiles shown per slide
+CLUSTER_K = 8              # §7.7: k-means clusters of the top-contributing tiles
+CLUSTER_N_INIT = 10        # §7.7: k-means restarts (seed MASTER_SEED)
+CLUSTER_TOP_FRACTION = 0.01   # §7.7: the top 1 % contributing tiles of each CAMELYON16 test slide
+CLUSTER_EXAMPLES = 6       # §7.7: the tiles closest to each centroid shown
+MAP_ALPHA = 0.55           # contribution maps: opacity of the coloured tiles over the thumbnail
