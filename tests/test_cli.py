@@ -449,3 +449,24 @@ def test_split_without_the_labels_file_exits_1_with_one_line(tmp_path, monkeypat
     assert cli.main(["split"]) == 1
     err = capsys.readouterr().err
     assert err.startswith("cm split: ") and "missing" in err and err.count("\n") == 1
+
+
+@pytest.mark.parametrize("cmd, existing", [("adapt", "recal.json"), ("predict", "../predictions/A-raw.csv")])
+def test_cm_adapt_and_predict_refuse_existing_outputs(tmp_path, monkeypatch, capsys, cmd, existing):
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    (tmp_path / "runs" / "A-raw").mkdir(parents=True)
+    out = tmp_path / "runs" / "A-raw" / existing
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("x")
+    assert cli.main([cmd, "--arm", "A-raw", "--device", "cpu"]) == 1
+    err = capsys.readouterr().err
+    assert len(err.strip().splitlines()) == 1 and "--force" in err
+
+
+@pytest.mark.parametrize("cmd", ["adapt", "predict"])
+def test_cm_adapt_and_predict_reject_mps_without_mps(tmp_path, monkeypatch, capsys, cmd):
+    import torch
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    assert cli.main([cmd, "--arm", "A-raw", "--device", "mps"]) == 1
+    assert len(capsys.readouterr().err.strip().splitlines()) == 1

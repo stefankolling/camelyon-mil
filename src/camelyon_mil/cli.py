@@ -108,6 +108,15 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto")
     tr.add_argument("--force", action="store_true", help="overwrite an existing runs/<arm>/; a crash mid-arm leaves a "
                     "partial runs/<arm>/, so rerun with --force")
+    arms = ["M", "A-raw", "A-mac", "B-mean", "B-r50", "all"]
+    ad = sub.add_parser("adapt", help="recalibrate and fine-tune the trained arms on the 125 CAMELYON17 adaptation "
+                                      "slides (writes runs/<arm>/recal*.json and ft_fold*.pt)")
+    pd = sub.add_parser("predict", help="write the frozen predictions runs/predictions/<arm>.csv (no labels; "
+                                        "prints counts only)")
+    for q in (ad, pd):
+        q.add_argument("--arm", choices=arms, required=True)
+        q.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto")
+        q.add_argument("--force", action="store_true", help="overwrite the existing outputs")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
                                       "OpenTimestamps (sends one SHA-256 to the public calendars)")
@@ -319,6 +328,40 @@ def _probe(args, parser, paths) -> int:
     log(f"probe {args.set}: done {s.done}, skipped {s.skipped}, failed {s.failed}"
         + (f", stopped: {s.stop_reason}" if s.stopped else ""))
     return 3 if s.stopped else (1 if s.failed else 0)
+
+
+def _adapt_predict(args, paths) -> int:
+    """cm adapt / cm predict: counts only, never a score or a label (SAP §6.6)."""
+    from . import adapt, mil, predict
+    names = [n for n in mil.TRAIN_ORDER if args.arm in ("all", n)]
+    outputs = {"adapt": lambda n: [paths.runs / n / "recal.json", paths.runs / n / "ft_recal.json",
+                                   paths.runs / n / "recal_per_hospital.json",
+                                   *sorted((paths.runs / n).glob("ft_fold*.pt"))],
+               "predict": lambda n: [paths.runs / "predictions" / f"{n}.csv"]}[args.cmd]
+    existing = [p for n in names for p in outputs(n) if p.exists()]
+    if existing and not args.force:
+        print(f"cm {args.cmd}: {existing[0]} already exists; use --force to overwrite", file=sys.stderr)
+        return 1
+    import torch
+    device = args.device
+    if device == "mps" and not torch.backends.mps.is_available():
+        print(f"cm {args.cmd}: --device mps, but MPS is not available on this machine", file=sys.stderr)
+        return 1
+    if device == "auto":
+        device = "mps" if torch.backends.mps.is_available() else "cpu"
+    print(f"cm {args.cmd}: device {device}")
+    device = torch.device(device)
+    if args.cmd == "adapt":
+        ids = [r["slide_id"] for r in adapt.read_adaptation_labels(paths)]
+        for n in names:
+            arm = mil.ARMS[n]
+            bags = mil.Bags.load(paths, "c17", ids, [arm.infer_feature])
+            adapt.adapt_arm(paths, arm, bags, device)
+            del bags
+    else:
+        for n in names:
+            predict.predict_arm(paths, mil.ARMS[n], device)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -533,6 +576,8 @@ def _main(argv: list[str] | None) -> int:
         epochs = mil.MAX_EPOCHS if args.max_epochs is None else args.max_epochs
         mil.train_arms(paths, names, torch.device(device), epochs)
         return 0
+    if args.cmd in ("adapt", "predict"):
+        return _adapt_predict(args, paths)
     if args.cmd == "data-report":
         from .validation import write_report
         print(f"wrote {write_report(paths)}")
