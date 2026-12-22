@@ -137,6 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("explain-eval", help="after stamp 2 and `cm evaluate`: download the CAMELYON16 test annotations of "
                                         "the positive slides (network), then the localisation, the deletion test and "
                                         "the error-review sheets (writes runs/explain/)")
+    sub.add_parser("report", help="after `cm evaluate` and the explain commands (and stamp 2): write docs/figures/ and "
+                                  "docs/results.md from the result files; a missing input leaves its section out")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
                                       "OpenTimestamps (sends one SHA-256 to the public calendars)")
@@ -647,6 +649,15 @@ def _main(argv: list[str] | None) -> int:
         print(f"deletion test: {dele['n_slides']} true-positive slides")
         print(f"error review: {err['false_negatives']} false negatives, {err['false_positives']} false positives")
         print(f"wrote {explain.explain_dir(paths)}/")
+        return 0
+    if args.cmd == "report":
+        from . import evaluate, report
+        try:
+            res = report.run(paths)
+        except evaluate.EvaluationError as e:
+            print("cm report: " + " ".join(str(e).split()), file=sys.stderr)
+            return 1
+        print(f"wrote {res['results_md']} and {len(res['figures'])} figures in {res['results_md'].parent / 'figures'}/")
         return 0
     if args.cmd == "data-report":
         from .validation import write_report
