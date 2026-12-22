@@ -1,7 +1,9 @@
 """The stamp-2 gate, the readers of the test labels and the SAP's analyses, on synthetic roots under tmp_path (a real
 `git init` repo for the gate; synthetic predictions and labels)."""
+import ast
 import csv
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -112,19 +114,85 @@ def test_check_stamp2_fails_on_a_file_stamped_but_no_longer_frozen(tmp_path):
 
 def test_changed_evaluation_code_fails_the_gate_unless_allowed_and_recorded(tmp_path):
     paths = build(tmp_path)
-    (paths.root / "src" / "camelyon_mil" / "evaluate.py").write_text("# stand-in\n# changed\n")
+    f = paths.root / "src" / "camelyon_mil" / "evaluate.py"
+    f.write_text(f.read_text() + "# changed\n")
     with pytest.raises(evaluate.EvaluationError, match="evaluation code changed"):
         evaluate.check_stamp2(paths)
     with pytest.raises(evaluate.EvaluationError, match="reason"):
         evaluate.check_stamp2(paths, allow_code_change=" ")
     info = evaluate.check_stamp2(paths, allow_code_change="a typo in a comment")
     assert info["code_changed"] is True and info["reason"] == "a typo in a comment"
-    assert "evaluate.py" in info["diffstat"]
+    assert "evaluate.py" in info["diffstat"] and info["changes"] == ["src/camelyon_mil/evaluate.py"]
+
+
+@pytest.mark.parametrize("module", ["config", "stats", "store"])
+def test_the_gate_compares_the_running_code_byte_for_byte(tmp_path, module):
+    # the root's working tree equals its commit, but the code running differs from the committed copy
+    paths = build(tmp_path, make_stamp=False)
+    rel = f"src/camelyon_mil/{module}.py"
+    (paths.root / rel).write_bytes((paths.root / rel).read_bytes() + b"\n")
+    git(paths.root, "commit", "-qam", "a byte more")
+    make_stamp2(paths)
+    assert git(paths.root, "status", "--porcelain", "--", "src").stdout == ""
+    with pytest.raises(evaluate.EvaluationError, match=rf"code changed.*{module}.py \(the running module\)"):
+        evaluate.check_stamp2(paths)
+    info = evaluate.check_stamp2(paths, allow_code_change="a trailing newline")
+    assert info["code_changed"] is True and info["changes"] == [f"{rel} (the running module)"]
+    assert f"{rel}: the running module" in info["diffstat"] and "sha256" in info["diffstat"]
+
+
+def test_an_untracked_module_fails_the_gate_and_other_untracked_files_are_recorded(tmp_path):
+    paths = build(tmp_path)
+    (paths.root / "src" / "camelyon_mil" / "notes.txt").write_text("not code")
+    assert evaluate.check_stamp2(paths)["code_changed"] is False
+    res = evaluate.run(paths, n_boot=5)
+    assert "?? src/camelyon_mil/notes.txt" in res["changes_since_stamp"].splitlines()
+    (paths.root / "src" / "camelyon_mil" / "sub").mkdir()
+    (paths.root / "src" / "camelyon_mil" / "sub" / "extra.py").write_text("x = 1\n")
+    with pytest.raises(evaluate.EvaluationError, match=r"sub/extra.py \(untracked\)"):
+        evaluate.check_stamp2(paths)
+    info = evaluate.check_stamp2(paths, allow_code_change="a scratch module")
+    assert info["changes"] == ["src/camelyon_mil/sub/extra.py (untracked)"]
+
+
+def _package_imports(module: str) -> set[str]:
+    """The camelyon_mil modules a module imports: from camelyon_mil import x, from camelyon_mil.x import ..., import
+    camelyon_mil.x, from . import x, from .x import ...; at any depth of the module (functions included)."""
+    tree = ast.parse((Path(evaluate.__file__).parent / f"{module}.py").read_text())
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if (node.level == 1 and not mod) or (node.level == 0 and mod == "camelyon_mil"):
+                found |= {a.name for a in node.names}
+            elif node.level == 1:
+                found.add(mod.split(".")[0])
+            elif node.level == 0 and mod.startswith("camelyon_mil."):
+                found.add(mod.split(".")[1])
+            else:
+                assert node.level == 0, f"{module}: a relative import above the package"
+        elif isinstance(node, ast.Import):
+            found |= {a.name.split(".")[1] for a in node.names if a.name.startswith("camelyon_mil.")}
+    return found
+
+
+def test_the_gate_covers_every_module_the_evaluation_imports():
+    seen, todo = set(), ["evaluate"]
+    while todo:
+        m = todo.pop()
+        if m not in seen:
+            seen.add(m)
+            todo += sorted(_package_imports(m))
+    gated = {Path(rel).stem for rel in evaluate.EVAL_CODE}
+    assert seen <= gated, f"not gated: {sorted(seen - gated)}"
+    assert seen == gated                                         # and nothing gated that the evaluation does not run
+    assert not gated & {"cli", "__init__", "explain", "report"}
+    assert all(evaluate.running_file(rel).name == Path(rel).name for rel in evaluate.EVAL_CODE)
 
 
 def test_the_gate_needs_the_evaluation_code_in_the_stamp_commit(tmp_path):
     paths = build(tmp_path, make_stamp=False)
-    git(paths.root, "rm", "-q", "--cached", evaluate.EVAL_CODE[1])
+    git(paths.root, "rm", "-q", "--cached", "src/camelyon_mil/stats.py")
     git(paths.root, "commit", "-qm", "drop stats")
     make_stamp2(paths)
     with pytest.raises(evaluate.EvaluationError, match="not in the stamp's commit"):
@@ -342,6 +410,19 @@ def test_every_descriptive_analysis_is_there(e2e):
     assert hm["c17-held-centres034"]["auc"]["point"] == stats.auc(t["y"][m034], t["eta"][m034])
     assert res["n_boot"] == 200 and res["n_boot_override"] is True and res["stamp"]["code_changed"] is False
     assert res["changes_since_stamp"] == ""
+    # no probability of the synthetic scores saturates: no tie for the linear predictor to break
+    assert res["probability_ties"]["M"]["unadapted"] == {
+        "c16-test": {"n": 129, "prob_1": 0, "prob_0": 0, "ties_broken": 0},
+        "c17-held": {"n": 75, "prob_1": 0, "prob_0": 0, "ties_broken": 0}}
+    assert set(res["probability_ties"]["A-mac"]["fine-tuned"]) == {"c17-held"}
+
+
+def test_the_tie_count_finds_saturated_probabilities_whose_logits_differ():
+    eta = np.array([40.0, 50.0, 40.0, 1.0, -800.0, -900.0])
+    p = expit(eta)
+    assert evaluate._saturated(eta, p) == {"n": 6, "prob_1": 3, "prob_0": 2, "ties_broken": 5}
+    eta = np.array([40.0, 40.0, 1.0])
+    assert evaluate._saturated(eta, expit(eta)) == {"n": 3, "prob_1": 2, "prob_0": 0, "ties_broken": 0}
 
 
 def evaluate_slide_stages(paths):
@@ -355,8 +436,19 @@ def test_the_result_files(e2e):
     saved = json.loads((out / "results.json").read_text())
     assert saved["h1"] == json.loads(json.dumps(res["h1"]))
     tables = {p.name for p in (out / "tables").glob("*.csv")}
-    assert {"hypotheses.csv", "slide_level.csv", "patient_level.csv", "adaptation.csv", "arms.csv", "counts.csv",
-            "roc_curves.csv", "calibration_curves.csv"} <= tables
+    assert {"hypotheses.csv", "slide_level.csv", "patient_level.csv", "adaptation.csv", "adaptation_appendix.csv",
+            "arms.csv", "counts.csv", "roc_curves.csv", "calibration_curves.csv"} <= tables
+    # §7.3 (5): M's adaptation rows in adaptation.csv, the other arms' in the appendix table
+    with open(out / "tables" / "adaptation.csv", newline="") as f:
+        main = list(csv.DictReader(f))
+    with open(out / "tables" / "adaptation_appendix.csv", newline="") as f:
+        appendix = list(csv.DictReader(f))
+    assert {r["arm"] for r in main} == {"M"} and {r["arm"] for r in appendix} == set(ARMS) - {"M"}
+    assert len(main) == 3 * 2 * len(evaluate.ADAPT_STATS) and len(appendix) == 4 * len(main)
+    started = (out / "STARTED").read_text()
+    assert f"stamp commit: {res['stamp']['stamp_commit']}" in started
+    assert f"code commit: {res['code_commit']}" in started
+    assert started.startswith(f"started: {res['started']}")
     with open(out / "tables" / "slide_level.csv", newline="") as f:
         rows = list(csv.DictReader(f))
     row = next(r for r in rows if (r["arm"], r["stage"], r["set"], r["statistic"]) == ("M", "unadapted", "c16-test",
@@ -393,3 +485,77 @@ def test_the_worst_case_scores_a_failed_positive_lowest(tmp_path):
     assert res["h1"]["auc"]["point"] == stats.auc(y, eta)
     assert worst["auc"]["point"] == stats.auc(np.r_[y, 1], np.r_[eta, -np.inf])
     assert res["worst_case"]["h2"]["n"] == res["h2"]["n"]                       # no C17 failure
+
+
+def held_out_patients(paths) -> dict[str, tuple[int, int]]:
+    """patient_id → (positive, centre) of every held-out patient, from the synthetic split and labels."""
+    with open(paths.docs_data / "c17_split.csv", newline="") as f:
+        held = {r["patient_id"]: int(r["center"]) for r in csv.DictReader(f) if r["role"] == "held-out"}
+    with open(paths.sealed / "c17_labels.csv", newline="") as f:
+        stage = {r["slide_id"]: r["stage"] for r in csv.DictReader(f) if r["level"] == "patient"}
+    return {p: (int(patient_positive(stage[p])), c) for p, c in sorted(held.items())}
+
+
+@pytest.mark.parametrize("drop", [
+    ("patient_000_node_2",),                        # the review's case: a negative node of a positive patient
+    ("patient_060_node_2", "patient_081_node_0"),   # H2 centres 3 and 4: a negative node and a macro node
+], ids=["review", "h2"])
+def test_a_failed_c17_node_leaves_the_patient_their_other_nodes_and_the_worst_case_is_never_better(tmp_path, drop):
+    paths = build(tmp_path, drop=drop)
+    res = evaluate.run(paths, n_boot=40)
+    failed_patients = {s[:11] for s in drop}
+    h2_failed = {p for p in failed_patients if int(p[8:]) // 20 in H2_CENTRES}
+    for set_name, n in (("c17-held", len(failed_patients)), ("c17-h2", len(h2_failed))):
+        c = res["counts"][set_name]
+        assert c["patients_with_a_failed_node"] == n and c["patients_without_a_scored_node"] == 0
+    assert res["counts"]["c17-held"]["failed"] == len(drop)
+    # the main analysis: the patient keeps their other nodes; the patient score is the max of the scored nodes
+    t = c17_truth(paths)
+    pats = sorted(set(t["patient"]))
+    assert failed_patients <= set(pats) and len(pats) == 15
+    for p in failed_patients:
+        assert (t["patient"] == p).sum() == 5 - sum(s[:11] == p for s in drop)
+    mx = np.array([t["eta"][t["patient"] == p].max() for p in pats])
+    truth = held_out_patients(paths)
+    yp = np.array([truth[p][0] for p in pats])
+    h2p = np.array([truth[p][1] in H2_CENTRES for p in pats])
+    main = res["patient_level"]["M"]["unadapted"]
+    assert main["c17-held"]["auc"]["point"] == stats.auc(yp, mx)
+    # the worst case: a patient with a failed node is misclassified, whatever their other nodes score (deviation 2)
+    worst_score = np.array([(-np.inf if y else np.inf) if p in failed_patients else s
+                            for p, y, s in zip(pats, yp, mx, strict=True)])
+    wp = res["worst_case"]["patient_level"]
+    for set_name, k in (("c17-held", np.ones(len(pats), bool)), ("c17-h2", h2p)):
+        assert wp[set_name]["auc"]["point"] == stats.auc(yp[k], worst_score[k])
+        assert wp[set_name]["auc"]["point"] <= main[set_name]["auc"]["point"]
+        assert wp[set_name]["sens_triage"]["point"] <= main[set_name]["sens_triage"]["point"]
+        assert wp[set_name]["spec_triage"]["point"] <= main[set_name]["spec_triage"]["point"]
+        assert wp[set_name]["patients_with_a_failed_node"] == int(np.isin(pats, list(failed_patients))[k].sum())
+    # H2 at slide level: the failed slides misclassified, never better than the main analysis
+    wh2 = res["worst_case"]["h2"]
+    assert wh2["n"] == res["h2"]["n"] + sum(int(s[8:11]) // 20 in H2_CENTRES for s in drop)
+    assert wh2["n_failed"] == wh2["n"] - res["h2"]["n"]
+    assert wh2["auc"]["point"] <= res["h2"]["auc"]["point"]
+    assert res["worst_case"]["h1"]["n_failed"] == 0
+
+
+def test_a_run_that_reached_the_labels_counts_as_a_run(tmp_path):
+    paths = build(tmp_path)
+    labels = paths.sealed / "c17_labels.csv"
+    full = labels.read_text()
+    labels.write_text("".join(line for line in full.splitlines(keepends=True)
+                              if not line.startswith("patient_000,patient,")))
+    with pytest.raises(evaluate.EvaluationError, match="without a patient-level stage"):
+        evaluate.run(paths, n_boot=5)
+    out = paths.runs / "results"
+    assert (out / "STARTED").is_file() and not (out / "results.json").exists()
+    with pytest.raises(evaluate.EvaluationError, match="runs/results/STARTED exists.*--force"):
+        evaluate.run(paths, n_boot=5)
+    labels.write_text(full)
+    res = evaluate.run(paths, n_boot=5, rerun_reason="a patient row was missing from the labels file")
+    assert res["rerun"] is True and res["rerun_reason"] == "a patient row was missing from the labels file"
+    kept = paths.root / res["previous_results"]
+    assert (kept / "STARTED").is_file() and not (kept / "results.json").exists()
+    row = res["deviations"][-1]
+    assert row["sap_section"] == "§3.6" and "not finished" in row["consequence"]
+    assert (out / "STARTED").is_file() and (out / "results.json").is_file()

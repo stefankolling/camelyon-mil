@@ -4,6 +4,7 @@ import contextlib
 import csv
 import http.server
 import json
+import shutil
 import subprocess
 import threading
 import time
@@ -281,16 +282,16 @@ def c16_labels(seed=0):
 
 def evaluation_root(tmp_path, *, c16_strength=6.0, c17_strength=3.0, invert=(0, 2), n_held=3, drop=(), arms=None,
           make_stamp=True, labels=True, seed=0):
-    """A synthetic project root: code stand-ins committed in git, the split, the deviations table, the test labels,
-    every arm's frozen files and predictions, and stamp 2 (no ots, a dummy proof). Centres in `invert` get scores
-    that rank the classes the wrong way, so a statistic on C17-H2 differs from one that includes them. `drop`: slide
-    ids with no prediction in any arm (technical failures)."""
+    """A synthetic project root: the running evaluation code (a byte copy of every EVAL_CODE module) committed in git,
+    the split, the deviations table, the test labels, every arm's frozen files and predictions, and stamp 2 (no ots,
+    a dummy proof). Centres in `invert` get scores that rank the classes the wrong way, so a statistic on C17-H2
+    differs from one that includes them. `drop`: slide ids with no prediction in any arm (technical failures)."""
     c16, rng = c16_labels(seed)
     root = tmp_path / "repo"
     paths = project_paths(root)
     for rel in evaluate.EVAL_CODE:
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text("# stand-in\n")
+        shutil.copyfile(evaluate.running_file(rel), root / rel)
     (root / "docs" / "data").mkdir(parents=True)
     (root / "docs" / "data" / "deviations.csv").write_text(DEVIATIONS)
     # CAMELYON17: per centre n_held held-out patients and one adaptation patient, 5 nodes each

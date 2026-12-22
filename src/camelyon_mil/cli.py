@@ -123,7 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
     ev = sub.add_parser("evaluate", help="the SAP's evaluation, once, after stamp 2: the gate, then H1, H2 and every "
                                          "analysis (writes runs/results/)")
     ev.add_argument("--allow-code-change", metavar="REASON", default=None,
-                    help="run although evaluate.py or stats.py differ from stamp 2's commit; recorded as a deviation")
+                    help="run although the evaluation code (every package module `cm evaluate` runs) differs "
+                         "from stamp 2's commit, or an untracked module sits beside it; recorded as a deviation")
     ev.add_argument("--n-boot", type=int, default=None,
                     help="bootstrap resamples (default: the SAP's 10,000); for tests and dry runs only, and recorded")
     ev.add_argument("--force", metavar="REASON", default=None,
