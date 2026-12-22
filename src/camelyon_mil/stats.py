@@ -67,11 +67,11 @@ def delong(y, s, level: float = 0.95) -> tuple[float, float, float]:
     y, s = _arrays(y, s)
     if (y == 1).sum() == 0 or (y == 0).sum() == 0:
         return math.nan, math.nan, math.nan
-    theta, v10, v01 = _delong_components(y, s)
-    if len(v10) < 2 or len(v01) < 2:
+    theta = auc(y, s)
+    var = _delong_variance(y, s)
+    if math.isnan(var):
         return theta, math.nan, math.nan
-    var = np.var(v10, ddof=1) / len(v10) + np.var(v01, ddof=1) / len(v01)
-    half = float(_sps.norm.ppf(0.5 + level / 2)) * math.sqrt(max(float(var), 0.0))
+    half = float(_sps.norm.ppf(0.5 + level / 2)) * math.sqrt(max(var, 0.0))
     return theta, max(0.0, theta - half), min(1.0, theta + half)
 
 
@@ -112,7 +112,7 @@ def cluster_indices(groups, strata, n_boot: int, seed: int) -> list[np.ndarray]:
 
 
 def percentile_ci(values, level: float = 0.95) -> tuple[float, float]:
-    tail = (1 - level) / 2 * 100
+    tail = round(50 * (1 - level), 10)
     lo, hi = np.percentile(np.asarray(values, dtype=float), [tail, 100 - tail])
     return float(lo), float(hi)
 
@@ -133,6 +133,8 @@ def triage_threshold(y, p, sensitivity: float = 0.95) -> float:
     """Highest t at which at least ceil(sensitivity * n_pos) positives score >= t."""
     y, p = _arrays(y, p)
     pos = np.sort(p[y == 1])[::-1]
+    if len(pos) == 0:
+        return math.nan
     k = math.ceil(sensitivity * len(pos) - 1e-9)
     return float(pos[k - 1])
 
@@ -141,6 +143,8 @@ def flagging_threshold(y, p, specificity: float = 0.95) -> float:
     """Lowest t at which at least ceil(specificity * n_neg) negatives score below t."""
     y, p = _arrays(y, p)
     neg = np.sort(p[y == 0])
+    if len(neg) == 0:
+        return math.nan
     k = math.ceil(specificity * len(neg) - 1e-9)
     return float(np.nextafter(neg[k - 1], np.inf))
 
@@ -166,6 +170,8 @@ def fit_logistic(x, y, offset=None, slope: bool = True) -> LogisticFit:
     """logit P(y=1) = a + b*x (+ offset), unpenalised Newton-Raphson from 0.
 
     With slope=False b is fixed at 1 and x is the offset (only a is fitted).
+    With an explicit offset and slope=True separation is not checked; non-convergence returns nan with
+    separated=False.
     """
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)

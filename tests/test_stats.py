@@ -254,3 +254,30 @@ def test_lowess_curve_on_diagonal_and_nan_outside():
 def test_logit_clips():
     out = stats.logit(np.array([0.0, 0.5, 1.0]))
     assert np.all(np.isfinite(out)) and out[1] == 0.0
+
+
+def test_percentile_ci_is_exact():
+    v = np.random.default_rng(21).normal(size=777)
+    assert stats.percentile_ci(v) == tuple(np.percentile(v, [2.5, 97.5]))
+
+
+def test_thresholds_nan_for_an_empty_class():
+    assert math.isnan(stats.triage_threshold(np.zeros(4, int), np.arange(4.0)))
+    assert math.isnan(stats.flagging_threshold(np.ones(4, int), np.arange(4.0)))
+
+
+def test_fit_logistic_one_class_is_nan():
+    fit = stats.fit_logistic(np.arange(5.0), np.ones(5, int))
+    assert math.isnan(fit.intercept) and math.isnan(fit.slope)
+    assert not fit.converged and not fit.separated
+
+
+def test_delong_with_fewer_than_two_per_class():
+    a, lo, hi = stats.delong(np.array([0, 0, 1]), np.array([0.1, 0.4, 0.9]))
+    assert a == 1.0 and math.isnan(lo) and math.isnan(hi)
+
+
+def test_fit_logistic_quasi_separation_boundary():
+    x = np.array([-1.0, 0.0, 0.0, 1.0])
+    y = np.array([0, 0, 1, 1])  # max(x|y=0) == min(x|y=1)
+    assert stats.fit_logistic(x, y).separated
