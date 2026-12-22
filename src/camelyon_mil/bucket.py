@@ -1,9 +1,6 @@
 """Read the public CAMELYON bucket: the object listing and the small metadata files.
 
-The test labels are sealed on disk. data/meta/ holds only what the pipeline may see before the evaluation:
-the `*/images/*` part of the listing, the checksums of the images, the READMEs and CAMELYON17's stages.csv.
-The full listing (whose annotations/test_*.xml keys show which test slides are positive), the full checksum
-files and CAMELYON16's evaluation/reference.csv go to data/sealed/ only."""
+The labels are sealed on disk. data/meta/ holds only what the pipeline may see before the evaluation: the `*/images/*` part of the listing, the checksums of the images and the READMEs. The full listing (whose annotation keys show which test slides and which CAMELYON17 slides hold tumour), the full checksum files, CAMELYON16's evaluation/reference.csv and CAMELYON17's stages.csv go to data/sealed/ only. CAMELYON17's labels are sealed since Plan 2: the patient split (split.py) reads them and passes on only the adaptation patients' labels."""
 from __future__ import annotations
 
 import csv
@@ -26,7 +23,8 @@ METADATA_KEYS: tuple[str, ...] = (
     "CAMELYON17/stages.csv",
 )
 
-SEALED_KEYS = frozenset({"CAMELYON16/evaluation/reference.csv"})                   # sealed/raw only
+SEALED_KEYS = frozenset({"CAMELYON16/evaluation/reference.csv",   # the CAMELYON16 test labels
+                         "CAMELYON17/stages.csv"})                 # every CAMELYON17 label (split.py passes on some)
 CHECKSUM_KEYS = frozenset({"CAMELYON16/checksums.md5", "CAMELYON17/checksums.md5"})  # full copy sealed
 
 Opener = Callable[..., object]

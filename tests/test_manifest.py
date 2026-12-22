@@ -97,7 +97,7 @@ def test_build_and_write_creates_the_three_files(tmp_path):
     (paths.sealed / "raw").mkdir(parents=True)
     (paths.meta / "bucket.csv").write_text(listing.read_text())
     (paths.sealed / "raw" / "CAMELYON16_evaluation_reference.csv").write_text(reference.read_text())
-    (raw / "CAMELYON17_stages.csv").write_text(stages.read_text())
+    (paths.sealed / "raw" / "CAMELYON17_stages.csv").write_text(stages.read_text())
     (raw / "CAMELYON16_checksums.md5").write_text(c16.read_text())
     (raw / "CAMELYON17_checksums.md5").write_text(c17.read_text())
     problems = manifest.build_and_write(paths)
@@ -105,8 +105,23 @@ def test_build_and_write_creates_the_three_files(tmp_path):
     assert paths.manifest.exists()
     with open(paths.sealed / "c16_test_labels.csv") as f:
         assert next(csv.DictReader(f))["slide_id"] == "test_001"
-    assert (paths.meta / "c17_labels.csv").exists()
+    assert (paths.sealed / "c17_labels.csv").exists()
+    assert not (paths.meta / "c17_labels.csv").exists()
     assert "macro" not in paths.manifest.read_text()  # no test label leaks into the manifest
+
+
+def test_check_written_checks_the_files_build_and_write_wrote(tmp_path):
+    paths = project_paths(tmp_path)
+    listing, reference, stages, c16, c17 = _fixture_files(tmp_path / "src")
+    (paths.meta / "raw").mkdir(parents=True)
+    (paths.sealed / "raw").mkdir(parents=True)
+    (paths.meta / "bucket.csv").write_text(listing.read_text())
+    (paths.sealed / "raw" / "CAMELYON16_evaluation_reference.csv").write_text(reference.read_text())
+    (paths.sealed / "raw" / "CAMELYON17_stages.csv").write_text(stages.read_text())
+    (paths.meta / "raw" / "CAMELYON16_checksums.md5").write_text(c16.read_text())
+    (paths.meta / "raw" / "CAMELYON17_checksums.md5").write_text(c17.read_text())
+    written = manifest.build_and_write(paths)
+    assert written and manifest.check_written(paths) == written   # the tiny fixture has count problems
 
 
 TEST_CLASS = "macro_sealed_sentinel"     # the fixture's test label: it must not reach data/meta/
@@ -139,6 +154,11 @@ def test_no_test_label_reaches_meta(tmp_path):
     stale.parent.mkdir(parents=True)
     stale.write_text(f"test_001.tif,tumor,{TEST_CLASS},1\n")
     os.chmod(stale, 0)                                    # unreadable: deleting it must not read it
+    stale_stages = paths.meta / "raw" / "CAMELYON17_stages.csv"
+    stale_labels = paths.meta / "c17_labels.csv"
+    for f in (stale_stages, stale_labels):
+        f.write_text("patient_000.zip,pN1mi,3\n")
+        os.chmod(f, 0)
     bucket.fetch_metadata(paths, fake_bucket(keys, payloads))
     manifest.build_and_write(paths)
 
@@ -149,10 +169,13 @@ def test_no_test_label_reaches_meta(tmp_path):
     with open(paths.sealed / "c16_test_labels.csv") as f:
         assert list(csv.DictReader(f)) == [{"slide_id": "test_001", "class": TEST_CLASS, "center": "1"}]
     files = [f for f in paths.meta.rglob("*") if f.is_file()]
-    assert {f.name for f in files} >= {"bucket.csv", "manifest.csv", "c17_labels.csv", "CAMELYON16_checksums.md5"}
+    assert not stale_stages.exists() and not stale_labels.exists()
+    assert {f.name for f in files} >= {"bucket.csv", "manifest.csv", "CAMELYON16_checksums.md5"}
+    assert "c17_labels.csv" not in {f.name for f in files}
     for f in files:
         text = f.read_text()
         assert TEST_CLASS not in text, f
+        assert "pN1mi" not in text, f
         for leak in ("annotations/", "masks/", "evaluation/"):
             assert leak not in text, (f, leak)
     assert not [f for f in files if "evaluation" in f.name]
