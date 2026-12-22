@@ -90,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     qg = sub.add_parser("qc-glass", help="check 5: tinted glass the tissue mask takes for tissue, on every "
                                          "CAMELYON16 feature file and CAMELYON17 probe image")
     qg.add_argument("--jobs", type=int, default=4)
+    sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     return ap
 
 
@@ -438,6 +439,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"warning: {len(res['c17_missing'])} CAMELYON17 slides have no probe image: "
                   + ", ".join(res["c17_missing"][:20]) + (" …" if len(res["c17_missing"]) > 20 else ""))
         print(f"table: {paths.qc / 'glass.csv'}; sheet: {paths.qc / 'glass_flagged.png'}")
+        return 0
+    if args.cmd == "data-report":
+        from .validation import write_report
+        print(f"wrote {write_report(paths)}")
         return 0
     return 2
 
