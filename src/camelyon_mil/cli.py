@@ -102,6 +102,11 @@ def build_parser() -> argparse.ArgumentParser:
     qg = sub.add_parser("qc-glass", help="check 5: tinted glass the tissue mask takes for tissue, on every "
                                          "CAMELYON16 feature file and CAMELYON17 probe image")
     qg.add_argument("--jobs", type=int, default=4)
+    tr = sub.add_parser("train", help="train the MIL arms: stratified 5-fold CV on the CAMELYON16 training slides")
+    tr.add_argument("--arm", choices=["M", "A-raw", "A-mac", "B-mean", "B-r50", "all"], required=True)
+    tr.add_argument("--max-epochs", type=int, default=None)
+    tr.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto")
+    tr.add_argument("--force", action="store_true", help="overwrite an existing runs/<arm>/")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
                                       "OpenTimestamps (sends one SHA-256 to the public calendars)")
@@ -504,6 +509,21 @@ def _main(argv: list[str] | None) -> int:
             print(f"centre {c}: " + ", ".join(f"{role} {by[(c, role)]}" for role in ("adaptation", "held-out",
                                                                                    "excluded")))
         print(f"split: {paths.docs_data / 'c17_split.csv'}; counts: {paths.meta / 'c17_split_counts.csv'}")
+        return 0
+    if args.cmd == "train":
+        from . import mil
+        names = list(mil.TRAIN_ORDER) if args.arm == "all" else [args.arm]
+        existing = [n for n in names if (paths.runs / n).exists()]
+        if existing and not args.force:
+            print(f"cm train: {', '.join(str(paths.runs / n) for n in existing)} already exists; use --force to "
+                  "overwrite", file=sys.stderr)
+            return 1
+        import torch
+        device = args.device
+        if device == "auto":
+            device = "mps" if torch.backends.mps.is_available() else "cpu"
+        epochs = mil.MAX_EPOCHS if args.max_epochs is None else args.max_epochs
+        mil.train_arms(paths, names, torch.device(device), epochs)
         return 0
     if args.cmd == "data-report":
         from .validation import write_report
