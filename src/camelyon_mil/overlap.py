@@ -134,6 +134,23 @@ def _c17_source(out_dir: Path, slide_id: str) -> tuple[np.ndarray, float]:
     return load_image(out_dir, slide_id)[0], mpp
 
 
+TRAIN_LABEL = "c16-train"       # what a CAMELYON16 training slide is called wherever it is shown beside a test slide
+
+
+def display_pair(kind: str, a: str, b: str) -> tuple[str, str]:
+    """The ids of a pair as written to any output. A pair of a CAMELYON16 test slide and a training slide shows the
+    training side as TRAIN_LABEL, never its id, so no output ties a test slide to a named training slide. Train-train,
+    test-test and every pair with a CAMELYON17 slide keep their ids. This is the one place every writer goes through."""
+    if kind == "c16-c16" and a.startswith("test_") != b.startswith("test_"):
+        return (a, TRAIN_LABEL) if a.startswith("test_") else (TRAIN_LABEL, b)
+    return a, b
+
+
+def _pair_label(kind: str, a: str, b: str, sc: float, coarse: float) -> str:
+    a, b = display_pair(kind, a, b)
+    return f"{kind}  ·  {a}  ·  {b}  ·  score {sc:.3f}  ·  coarse {coarse:.3f}"
+
+
 def _pairs_sheet(pairs: list[tuple[str, str, str, float, float]], sources: dict[str, Source], out_png: Path,
                  cell: int = 300) -> Path:
     """One row per pair; each image is loaded when its row is drawn, so only the shown slides are read again."""
@@ -144,8 +161,7 @@ def _pairs_sheet(pairs: list[tuple[str, str, str, float, float]], sources: dict[
             im = Image.fromarray(sources[sid]()[0]).convert("RGB")
             im.thumbnail((cell, cell))
             canvas.paste(im, (k * cell, 16))
-        label = f"{kind}  ·  {a}  ·  {b}  ·  score {sc:.3f}  ·  coarse {coarse:.3f}"
-        ImageDraw.Draw(canvas).text((4, 2), label, fill="black")
+        ImageDraw.Draw(canvas).text((4, 2), _pair_label(kind, a, b, sc, coarse), fill="black")
         rows.append(canvas)
     sheet = Image.new("RGB", (2 * cell, max(1, len(rows)) * (cell + 16)), "white")
     for k, r in enumerate(rows):
@@ -256,8 +272,8 @@ def run(paths: Paths, min_score: float = MIN_SCORE, jobs: int = 4) -> dict:
         del fsig
 
     ranked = sorted(fine.items(), key=lambda kv: (-kv[1], ids[kv[0][0]], ids[kv[0][1]]))
-    candidates = [(_kind(ids[i], ids[j], c17_set), ids[i], ids[j], _fmt(float(full[i, j])), _fmt(sc))
-                  for (i, j), sc in ranked if sc >= min_score]
+    candidates = [(kind, *display_pair(kind, ids[i], ids[j]), _fmt(float(full[i, j])), _fmt(sc))
+                  for (i, j), sc in ranked if sc >= min_score for kind in (_kind(ids[i], ids[j], c17_set),)]
     others = [sc for _, sc in ranked if sc < min_score]
 
     nearest: list[tuple[float, tuple]] = []         # (sort key: the CAMELYON16 fine score, -1 if none; the row)

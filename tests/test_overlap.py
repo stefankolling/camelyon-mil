@@ -354,7 +354,7 @@ def test_a_test_slide_copy_of_a_training_slide_is_found_through_the_top_n_rule_a
     paths = _corpus(tmp_path, {"tumor_001": a, "normal_001": _layout(2), "normal_002": _layout(3),
                                "normal_003": _layout(4), "test_001": np.rot90(a).copy()}, {})
     overlap.run(paths, jobs=1)
-    assert ("c16-c16", "test_001", "tumor_001") in _candidates(paths)
+    assert ("c16-c16", "test_001", "c16-train") in _candidates(paths)
 
 
 def test_the_nearest_table_sorts_on_the_scores_not_on_their_text(tmp_path):
@@ -377,3 +377,28 @@ def test_a_run_with_no_refined_pair_removes_the_sheet_of_an_earlier_run(tmp_path
     sheet.write_bytes(b"old")
     overlap.run(paths, jobs=1)
     assert not sheet.exists()
+
+
+def test_no_output_names_a_training_slide_beside_a_test_slide(tmp_path, monkeypatch):
+    import csv
+
+    _no_coarse_gate(monkeypatch)
+    a = _layout(1)
+    paths = _corpus(tmp_path, {"tumor_001": a, "normal_001": _layout(2), "normal_002": _layout(3),
+                               "test_001": np.rot90(a).copy(), "test_002": _layout(4)}, {"patient_000_node_0": a})
+    labels = []
+    real = overlap._pair_label
+    monkeypatch.setattr(overlap, "_pair_label", lambda *args: labels.append(real(*args)) or labels[-1])
+    overlap.run(paths, jobs=1)
+    train = ("normal_", "tumor_")
+    lines = []
+    for name in ("overlap_candidates.csv", "overlap_nearest.csv"):
+        with open(paths.qc / name) as f:
+            lines += [",".join(r) for r in csv.reader(f)]
+    lines += labels
+    with_test = [ln for ln in lines if "test_" in ln]
+    assert any("c16-train" in ln for ln in with_test) and labels
+    assert not [ln for ln in with_test if any(t in ln for t in train)]
+    assert overlap.display_pair("c16-c16", "normal_001", "normal_002") == ("normal_001", "normal_002")
+    assert overlap.display_pair("c16-c16", "test_001", "test_002") == ("test_001", "test_002")
+    assert overlap.display_pair("c16-c17", "test_001", "patient_000_node_0") == ("test_001", "patient_000_node_0")
