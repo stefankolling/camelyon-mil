@@ -124,7 +124,9 @@ def test_run_writes_the_split_without_labels_and_the_counts(tmp_path):
     assert sum(int(c["slides"]) for c in counts) == 500 and sum(int(c["patients"]) for c in counts) == 100
     excluded = [c for c in counts if c["role"] == "excluded"]
     assert sum(int(c["patients"]) for c in excluded) == 1
-    assert all(c["patients_positive"] == "" and c["slides_macro"] == "" for c in excluded)   # no label
+    cols = ["patients_positive", "slides_negative", "slides_itc", "slides_micro", "slides_macro"]
+    assert all(c[k] == "" for c in excluded for k in cols)                                   # no label
+    assert all(c[k] != "" for c in counts if c["role"] != "excluded" for k in cols)
 
 
 def test_the_split_is_drawn_once(tmp_path):
@@ -136,3 +138,94 @@ def test_the_split_is_drawn_once(tmp_path):
     (paths.docs_data / "c17_duplicates.csv").write_text(DUP_HEADER)
     with pytest.raises(split.SplitError, match="would change"):
         split.run(paths, seed=7)
+
+
+def _dup(paths, *rows):
+    (paths.docs_data / "c17_duplicates.csv").write_text(DUP_HEADER + "".join(r + "\n" for r in rows))
+
+
+def test_a_sheet_naming_an_unknown_patient_is_refused(tmp_path):
+    paths, _ = _project(tmp_path)
+    _dup(paths, "patient_999_node_1,patient_999,tumor_010,0.62,duplicate,")
+    with pytest.raises(split.SplitError, match="patient_999"):
+        split.run(paths, seed=7)
+    _dup(paths, "patient_001_node_1,patient_001,patient_998_node_2,0.62,duplicate,")      # the other side unknown
+    with pytest.raises(split.SplitError, match="patient_998"):
+        split.run(paths, seed=7)
+    assert not (paths.docs_data / "c17_split.csv").exists()
+
+
+def test_a_slide_that_is_not_its_patients_is_refused(tmp_path):
+    p = tmp_path / "d.csv"
+    p.write_text(DUP_HEADER + "patient_002_node_1,patient_001,tumor_010,0.62,duplicate,\n")
+    with pytest.raises(split.SplitError, match="does not belong"):
+        split.read_duplicates(p)
+    p.write_text(DUP_HEADER + "patient_0011_node_1,patient_001,tumor_010,0.62,duplicate,\n")
+    with pytest.raises(split.SplitError, match="does not belong"):
+        split.read_duplicates(p)
+
+
+def test_a_c17_c17_duplicate_notes_both_patients_and_a_c16_one_only_the_row(tmp_path):
+    p = tmp_path / "d.csv"
+    p.write_text(DUP_HEADER + "patient_001_node_2,patient_001,patient_042_node_0,0.62,duplicate,\n")
+    got = split.read_duplicates(p)
+    assert got == {"patient_001": "duplicate of patient_042_node_0 (patient_001_node_2)",
+                   "patient_042": "duplicate of patient_001_node_2 (patient_042_node_0)"}
+    p.write_text(DUP_HEADER + "patient_001_node_2,patient_001,tumor_010,0.62,duplicate,\n")
+    assert set(split.read_duplicates(p)) == {"patient_001"}
+
+
+@pytest.mark.parametrize("held_side", [0, 1])
+def test_a_c17_c17_duplicate_excludes_the_held_out_side(tmp_path, held_side):
+    paths, _ = _project(tmp_path)
+    roles = split.split_patients(_patients(), seed=7)
+    held = sorted(p for p, r in roles.items() if r == "held-out")
+    adapt = sorted(p for p, r in roles.items() if r == "adaptation")
+    a, b = (held[0], adapt[0]) if held_side == 0 else (adapt[0], held[0])
+    _dup(paths, f"{a}_node_1,{a},{b}_node_2,0.62,duplicate,")
+    rows = {r["patient_id"]: r for r in split.run(paths, seed=7)}
+    assert rows[held[0]]["role"] == "excluded" and rows[adapt[0]]["role"] == "adaptation"
+    assert rows[a]["note"] and rows[b]["note"]
+
+
+def test_a_missing_or_blank_decision_is_a_split_error(tmp_path):
+    p = tmp_path / "d.csv"
+    p.write_text(DUP_HEADER + "patient_001_node_2,patient_001,tumor_010,0.62,,\n")
+    with pytest.raises(split.SplitError, match="decision must be"):
+        split.read_duplicates(p)
+    p.write_text(DUP_HEADER + "patient_001_node_2,patient_001,tumor_010\n")           # a short row: None
+    with pytest.raises(split.SplitError, match="decision must be"):
+        split.read_duplicates(p)
+
+
+def test_missing_labels_file_is_a_split_error(tmp_path):
+    paths, _ = _project(tmp_path)
+    (paths.sealed / "c17_labels.csv").unlink()
+    with pytest.raises(split.SplitError, match="missing"):
+        split.run(paths, seed=7)
+
+
+def _relabel(paths, edit):
+    path = paths.sealed / "c17_labels.csv"
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    manifest.write_dicts(path, edit(rows))
+
+
+def test_labels_that_do_not_match_the_manifest_are_refused(tmp_path):
+    paths, _ = _project(tmp_path)
+    _relabel(paths, lambda rows: rows[:-1])
+    with pytest.raises(split.SplitError, match="different patients or slides"):
+        split.run(paths, seed=7)
+
+
+def test_an_unknown_slide_stage_is_refused_without_naming_a_patient(tmp_path):
+    paths, _ = _project(tmp_path)
+
+    def edit(rows):
+        next(r for r in rows if r["level"] == "slide")["stage"] = "weird"
+        return rows
+    _relabel(paths, edit)
+    with pytest.raises(split.SplitError, match="weird") as e:
+        split.run(paths, seed=7)
+    assert "patient_" not in str(e.value)

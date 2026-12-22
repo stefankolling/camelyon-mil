@@ -19,13 +19,14 @@ import csv
 import io
 import math
 import os
+import re
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 
 from .config import N_ADAPT_PER_CENTRE, SPLIT_SEED, Paths
-from .manifest import C17_LABELS, read_records, write_dicts
+from .manifest import C17_LABELS, SlideRecord, read_records, write_dicts
 
 POSITIVE_STAGES = frozenset({"pN1mi", "pN1", "pN2", "pN3"})   # node status pN1mi or worse
 NEGATIVE_STAGES = frozenset({"pN0", "pN0(i+)"})               # ITC only is node-negative (spec decision 4)
@@ -34,6 +35,7 @@ SPLIT_CSV = "c17_split.csv"
 ADAPT_LABELS = "c17_adaptation_labels.csv"
 COUNTS_CSV = "c17_split_counts.csv"
 DUPLICATES_CSV = "c17_duplicates.csv"
+C17_SLIDE = re.compile(r"(patient_\d{3})_node_\d$")
 
 
 class SplitError(RuntimeError):
@@ -85,18 +87,26 @@ def split_patients(patients: list[tuple[str, int, bool]], n_adapt: int = N_ADAPT
 
 
 def read_duplicates(path: Path) -> dict[str, str]:
-    """patient_id → note, for the CAMELYON17 slides the owner confirmed as duplicates (decision "duplicate")."""
+    """patient_id → note, for the slides the owner confirmed as duplicates (decision "duplicate"). The row's patient
+    gets "duplicate of <other> (<slide>)". When other_slide is itself a CAMELYON17 slide, its patient is involved too
+    and gets "duplicate of <slide> (<other>)": whichever of the two is held out is then excluded."""
     if not path.exists():
         raise SplitError(f"{path} is missing: run `cm qc-overlap` and record the owner's decisions there (a file with "
                          "only the header if there is no candidate)")
     with open(path, newline="") as f:
         rows = list(csv.DictReader(f))
-    if bad := sorted({r["decision"] for r in rows} - {"duplicate", "distinct"}):
+    if bad := sorted({r.get("decision") or "" for r in rows} - {"duplicate", "distinct"}, key=str):
         raise SplitError(f"{path}: decision must be 'duplicate' or 'distinct', not {bad}")
     out: dict[str, list[str]] = defaultdict(list)
     for r in rows:
-        if r["decision"] == "duplicate":
-            out[r["patient_id"]].append(f"duplicate of {r['other_slide']} ({r['c17_slide']})")
+        if r["decision"] != "duplicate":
+            continue
+        slide, pid, other = r["c17_slide"] or "", r["patient_id"] or "", r["other_slide"] or ""
+        if not pid or not slide.startswith(pid + "_"):
+            raise SplitError(f"{path}: slide {slide!r} does not belong to patient {pid!r}")
+        out[pid].append(f"duplicate of {other} ({slide})")
+        if (m := C17_SLIDE.fullmatch(other)) and m.group(1) != pid:
+            out[m.group(1)].append(f"duplicate of {slide} ({other})")
     return {p: "; ".join(notes) for p, notes in out.items()}
 
 
@@ -131,7 +141,8 @@ def _write_once(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _counts(records, final, patient_stage, slide_stage) -> list[dict]:
+def _counts(records: list[SlideRecord], final: dict[str, tuple[str, str]], patient_stage: dict[str, str],
+            slide_stage: dict[str, str]) -> list[dict]:
     acc: dict[tuple[int, str], dict] = {}
     for r in records:
         role = final[r.patient_id][0]
@@ -156,8 +167,11 @@ def _counts(records, final, patient_stage, slide_stage) -> list[dict]:
 def run(paths: Paths, seed: int = SPLIT_SEED) -> list[dict]:
     records = sorted((r for r in read_records(paths.manifest) if r.dataset == "c17"), key=lambda r: r.slide_id)
     centre_of = {r.patient_id: r.center for r in records}
-    with open(paths.sealed / C17_LABELS, newline="") as f:
-        labels = list(csv.DictReader(f))
+    try:
+        with open(paths.sealed / C17_LABELS, newline="") as f:
+            labels = list(csv.DictReader(f))
+    except FileNotFoundError:
+        raise SplitError(f"{paths.sealed / C17_LABELS} is missing: run `cm metadata` first") from None
     patient_stage = {d["slide_id"]: d["stage"] for d in labels if d["level"] == "patient"}
     slide_stage = {d["slide_id"]: d["stage"] for d in labels if d["level"] == "slide"}
     if set(patient_stage) != set(centre_of) or set(slide_stage) != {r.slide_id for r in records}:
@@ -166,7 +180,10 @@ def run(paths: Paths, seed: int = SPLIT_SEED) -> list[dict]:
         raise SplitError(f"unknown slide stages {bad}")
     roles = split_patients([(p, centre_of[p], patient_positive(patient_stage[p])) for p in sorted(centre_of)],
                            seed=seed)
-    final = apply_duplicates(roles, read_duplicates(paths.docs_data / DUPLICATES_CSV))
+    duplicates = read_duplicates(paths.docs_data / DUPLICATES_CSV)
+    if unknown := sorted(set(duplicates) - set(centre_of)):
+        raise SplitError(f"{DUPLICATES_CSV} names patients that are not CAMELYON17 manifest patients: {unknown}")
+    final = apply_duplicates(roles, duplicates)
     rows = [{"patient_id": p, "center": centre_of[p], "role": final[p][0], "note": final[p][1]} for p in sorted(final)]
     _write_once(paths.docs_data / SPLIT_CSV, _csv_text(rows, ["patient_id", "center", "role", "note"]))
     write_dicts(paths.meta / ADAPT_LABELS,

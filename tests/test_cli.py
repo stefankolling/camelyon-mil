@@ -428,3 +428,13 @@ def test_split_without_the_duplicates_decision_exits_1_and_says_why(tmp_path, mo
     assert cli.main(["split"]) == 1
     assert "c17_duplicates.csv is missing" in capsys.readouterr().err
     assert not (paths.docs_data / "c17_split.csv").exists()
+
+
+def test_split_without_the_labels_file_exits_1_with_one_line(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    paths = config.project_paths(tmp_path)
+    manifest.write_records(paths.manifest, [manifest.SlideRecord("patient_000_node_0", "c17", "labelled", 0,
+                                                                 "patient_000", "k", 1, "", "")])
+    assert cli.main(["split"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("cm split: ") and "missing" in err and err.count("\n") == 1
