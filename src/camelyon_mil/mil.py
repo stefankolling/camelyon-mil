@@ -11,6 +11,7 @@ import json
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -34,7 +35,7 @@ from .config import (
     WEIGHT_DECAY,
     Paths,
 )
-from .features import feature_files
+from .features import FeatureSetError, feature_files
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,40 @@ def ensemble_logit(models: list[ABMIL], h: Tensor) -> Tensor:
 
 
 @torch.no_grad()
+def slide_logits(models: list[ABMIL], h: Tensor) -> tuple[float, list[float]]:
+    """One slide's (ensemble logit, fold logits) on the CPU: the one inference path of the frozen predictions, of the
+    logits `cm adapt` fits on and of the frozen-chain check (deviations entry 9), so the three agree exactly. Each
+    model in eval mode; the ensemble logit is ensemble_logit's mean. Raises ValueError for a model off the CPU."""
+    if any(t.device.type != "cpu" for m in models for t in m.parameters()):
+        raise ValueError("slide_logits runs on the CPU: move the models there first")
+    h = h.float().cpu()
+    with _eval_mode(models):
+        folds = torch.stack([m(h)[0] for m in models])
+    return float(folds.mean(0)), [float(x) for x in folds]
+
+
+MACENKO_FEATURE = "phikon_macenko"
+MACENKO_FALLBACK = "phikon_raw"
+
+
+def infer_features(arm: Arm, path: Path) -> tuple[np.ndarray, bool]:
+    """The arm's inference features of one slide's feature file, and whether they are the Macenko fallback
+    (docs/data/deviations.csv, entry 6): an arm scored on Macenko features scores a slide whose Macenko stain estimate
+    failed (attr macenko_failed true) on its raw Phikon-v2 features. extract.py stores those raw features as
+    phikon_macenko too; a file may also have no phikon_macenko. Every other arm, and every other slide, reads
+    arm.infer_feature. Raises FeatureSetError for a file without that feature (and, for Macenko, without
+    macenko_failed)."""
+    name = arm.infer_feature
+    if name == MACENKO_FEATURE and store.read_attr(path, "macenko_failed", False) is True:
+        return store.read_features(path, MACENKO_FALLBACK), True
+    if name not in store.feature_names(path):
+        raise FeatureSetError(f"{path.name}: no {name} features"
+                              + (" and no recorded Macenko failure (macenko_failed)" if name == MACENKO_FEATURE
+                                 else ""))
+    return store.read_features(path, name), False
+
+
+@torch.no_grad()
 def ensemble_contributions(models: list[ABMIL], h: Tensor) -> Tensor:
     h = h.float()
     with _eval_mode(models):
@@ -134,6 +169,18 @@ class Bags:
         for name in features:
             data[name] = {sid: torch.from_numpy(store.read_features(p, name)) for sid, p in files.items()}
         return cls(data)
+
+    @classmethod
+    def load_infer(cls, arm: Arm, files: dict[str, Path]) -> tuple[Bags, list[str]]:
+        """The arm's inference features (infer_features) of the given feature files, under arm.infer_feature, and
+        the slides among them scored on the Macenko fallback."""
+        data, fallback = {}, []
+        for sid, p in files.items():
+            x, fb = infer_features(arm, p)
+            data[sid] = torch.from_numpy(x)
+            if fb:
+                fallback.append(sid)
+        return cls({arm.infer_feature: data}), fallback
 
     def get(self, feature: str, slide_id: str) -> Tensor:
         """(n, d); phikon_hed → (4, n, d)."""

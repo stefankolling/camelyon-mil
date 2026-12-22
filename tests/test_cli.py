@@ -13,9 +13,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 import tifffile
-from helpers import evaluation_root
+from helpers import copy_root, evaluation_root
 
-from camelyon_mil import bucket, cli, config, evaluate, extract, fetch, manifest, runner, sparse, store
+from camelyon_mil import bucket, cli, config, evaluate, extract, fetch, manifest, mil, runner, sparse, store
 
 
 def test_the_overlap_help_describes_the_registration_score_not_hashes():
@@ -453,7 +453,8 @@ def test_split_without_the_labels_file_exits_1_with_one_line(tmp_path, monkeypat
     assert err.startswith("cm split: ") and "missing" in err and err.count("\n") == 1
 
 
-@pytest.mark.parametrize("cmd, existing", [("adapt", "recal.json"), ("predict", "../predictions/A-raw.csv")])
+@pytest.mark.parametrize("cmd, existing", [("adapt", "recal.json"), ("predict", "../predictions/A-raw.csv"),
+                                           ("predict", "../predictions/A-raw.json")])
 def test_cm_adapt_and_predict_refuse_existing_outputs(tmp_path, monkeypatch, capsys, cmd, existing):
     monkeypatch.setenv("CM_ROOT", str(tmp_path))
     (tmp_path / "runs" / "A-raw").mkdir(parents=True)
@@ -465,22 +466,73 @@ def test_cm_adapt_and_predict_refuse_existing_outputs(tmp_path, monkeypatch, cap
     assert len(err.strip().splitlines()) == 1 and "--force" in err
 
 
-@pytest.mark.parametrize("cmd", ["adapt", "predict"])
-def test_cm_adapt_and_predict_reject_mps_without_mps(tmp_path, monkeypatch, capsys, cmd):
+def test_cm_adapt_rejects_mps_without_mps(tmp_path, monkeypatch, capsys):
     import torch
     monkeypatch.setenv("CM_ROOT", str(tmp_path))
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
-    assert cli.main([cmd, "--arm", "A-raw", "--device", "mps"]) == 1
+    assert cli.main(["adapt", "--arm", "A-raw", "--device", "mps"]) == 1
     assert len(capsys.readouterr().err.strip().splitlines()) == 1
+
+
+def test_cm_adapt_fine_tunes_on_the_device_and_says_the_fitted_logits_are_cpu(tmp_path, monkeypatch, capsys):
+    import torch
+
+    from camelyon_mil import adapt
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(adapt, "adapt_arm", lambda paths, arm, device: calls.append((arm.name, device)))
+    assert cli.main(["adapt", "--arm", "M", "--device", "cpu"]) == 0
+    assert calls == [("M", torch.device("cpu"))]
+    assert capsys.readouterr().out == ("cm adapt: device cpu for the fine-tuning; device cpu for the logits the "
+                                       "recalibrations are fitted on\n")
+
+
+def test_cm_predict_computes_on_the_cpu_whatever_the_device(tmp_path, monkeypatch, capsys):
+    import torch
+
+    from camelyon_mil import predict
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    calls = []
+    monkeypatch.setattr(predict, "predict_arm", lambda paths, arm: calls.append(arm.name))
+    assert cli.main(["predict", "--arm", "A-raw", "--device", "mps"]) == 0
+    assert capsys.readouterr().out == "cm predict: device cpu (--device mps ignored)\n" and calls == ["A-raw"]
+    assert cli.main(["predict", "--arm", "all"]) == 0
+    assert capsys.readouterr().out == "cm predict: device cpu\n" and calls[1:] == list(mil.TRAIN_ORDER)
+    with pytest.raises(SystemExit):
+        cli.main(["predict", "--help"])
+    assert "ignored: the frozen predictions are always computed on the CPU" in " ".join(capsys.readouterr().out.split())
+
+
+def test_cm_predict_refuses_a_missing_slide_the_extraction_did_not_record_with_one_line(frozen_chain, tmp_path,
+                                                                                         monkeypatch, capsys):
+    paths = copy_root(frozen_chain.root, tmp_path / "repo")
+    (paths.features / "c17" / "patient_020_node_3.h5").unlink()          # a held-out slide, no failure row
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["predict", "--arm", "A-raw", "--force"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("cm: error: c17-held: 1 of 25 slides have no feature file") and err.count("\n") == 1
+    assert "patient_020" not in err
 
 
 # --- the commands -------------------------------------------------------------------------------------------------
 
-def test_cm_frozen_files_prints_the_paths_only(tmp_path, monkeypatch, capsys):
-    paths = evaluation_root(tmp_path, make_stamp=False)
-    monkeypatch.setenv("CM_ROOT", str(paths.root))
+def test_cm_frozen_files_prints_the_paths_only(frozen_chain, monkeypatch, capsys):
+    monkeypatch.setenv("CM_ROOT", str(frozen_chain.root))
     assert cli.main(["frozen-files"]) == 0
-    assert capsys.readouterr().out.splitlines() == evaluate.frozen_files(paths)
+    out = capsys.readouterr().out.splitlines()
+    assert out == evaluate.frozen_files(frozen_chain) and "runs/predictions/A-mac.json" in out
+
+
+def test_cm_frozen_files_refuses_a_broken_chain(frozen_chain, tmp_path, monkeypatch, capsys):
+    paths = copy_root(frozen_chain.root, tmp_path / "repo")
+    f = paths.runs / "A-raw" / "thresholds.json"
+    f.write_text(json.dumps(json.loads(f.read_text()) | {"flagging": 0.5}))
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["frozen-files"]) == 1
+    out = capsys.readouterr()
+    assert out.out == "" and out.err == ("cm frozen-files: runs/A-raw/thresholds.json: flagging is not what "
+                                         "runs/A-raw/oof.csv and the CAMELYON16 training labels give (SAP §6.5)\n")
 
 
 def test_cm_frozen_files_refuses_an_incomplete_arm(tmp_path, monkeypatch, capsys):

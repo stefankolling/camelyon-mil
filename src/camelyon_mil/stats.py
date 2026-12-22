@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
+from scipy import special as _special
 from scipy import stats as _sps
 from statsmodels.nonparametric.smoothers_lowess import lowess
 
@@ -160,11 +161,6 @@ def sens_spec(y, p, t: float) -> tuple[float, float]:
     return sens, spec
 
 
-def logit(p) -> np.ndarray:
-    p = np.clip(np.asarray(p, dtype=float), 1e-7, 1 - 1e-7)
-    return np.log(p / (1 - p))
-
-
 _NAN_FIT = LogisticFit(math.nan, math.nan, False, False)
 
 
@@ -261,13 +257,15 @@ def fit_firth(x, y) -> LogisticFit:
     return LogisticFit(float(beta[0]), float(beta[1]), True, False)
 
 
-def calibration(y, p) -> dict:
-    """Calibration-in-the-large (slope fixed at 1), calibration slope and Brier score."""
-    y, p = _arrays(y, p)
-    z = logit(p)
+def calibration(y, lp, p=None) -> dict:
+    """The calibration intercept (calibration-in-the-large: the slope fixed at 1, lp as the offset) and the calibration
+    slope, both fitted on the linear predictor lp itself, never on a clipped logit of the probability (deviations
+    entry 8); and the Brier score of the probability p, by default sigmoid(lp)."""
+    y, lp = _arrays(y, lp)
+    p = _special.expit(lp) if p is None else np.asarray(p, dtype=float)
     return {
-        "intercept": fit_logistic(z, y, slope=False).intercept,
-        "slope": fit_logistic(z, y).slope,
+        "intercept": fit_logistic(lp, y, slope=False).intercept,
+        "slope": fit_logistic(lp, y).slope,
         "brier": float(np.mean((p - y) ** 2)),
     }
 

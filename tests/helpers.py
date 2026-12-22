@@ -4,6 +4,7 @@ import contextlib
 import csv
 import http.server
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -17,7 +18,7 @@ import tifffile
 import torch
 from scipy.ndimage import gaussian_filter
 
-from camelyon_mil import config, evaluate, mil, stamp
+from camelyon_mil import adapt, config, evaluate, features, manifest, mil, predict, stamp, stats, store
 from camelyon_mil.config import project_paths
 from camelyon_mil.predict import HEADER
 
@@ -280,13 +281,11 @@ def c16_labels(seed=0):
     return {sid: (str(cls), i % 2) for i, (sid, cls) in enumerate(zip(ids16, classes, strict=True))}, rng
 
 
-def evaluation_root(tmp_path, *, c16_strength=6.0, c17_strength=3.0, invert=(0, 2), n_held=3, drop=(), arms=None,
-          make_stamp=True, labels=True, seed=0):
-    """A synthetic project root: the running evaluation code (a byte copy of every EVAL_CODE module) committed in git,
-    the split, the deviations table, the test labels, every arm's frozen files and predictions, and stamp 2 (no ots,
-    a dummy proof). Centres in `invert` get scores that rank the classes the wrong way, so a statistic on C17-H2
-    differs from one that includes them. `drop`: slide ids with no prediction in any arm (technical failures)."""
-    c16, rng = c16_labels(seed)
+def _base_root(tmp_path, c16, n_held, n_adapt, labels):
+    """The parts every evaluation root shares: the running evaluation code (a byte copy of every EVAL_CODE module)
+    committed in git, the deviations table, the CAMELYON17 split (per centre n_held held-out patients, then n_adapt
+    adaptation patients, 5 nodes each) and, with labels, the test labels. Returns (paths, c17 slides {id: (stage,
+    centre)}, c17 patients {id: (pN, centre)}, role by patient)."""
     root = tmp_path / "repo"
     paths = project_paths(root)
     for rel in evaluate.EVAL_CODE:
@@ -294,11 +293,10 @@ def evaluation_root(tmp_path, *, c16_strength=6.0, c17_strength=3.0, invert=(0, 
         shutil.copyfile(evaluate.running_file(rel), root / rel)
     (root / "docs" / "data").mkdir(parents=True)
     (root / "docs" / "data" / "deviations.csv").write_text(DEVIATIONS)
-    # CAMELYON17: per centre n_held held-out patients and one adaptation patient, 5 nodes each
     split_rows, c17_slides, c17_patients = [], {}, {}
     kinds = ["pos", "neg", "itc", "pos", "neg"]
     for c in range(5):
-        for j in range(n_held + 1):
+        for j in range(n_held + n_adapt):
             pid = f"patient_{c * 20 + j:03d}"
             role = "held-out" if j < n_held else "adaptation"
             split_rows.append([pid, c, role, ""])
@@ -316,7 +314,36 @@ def evaluation_root(tmp_path, *, c16_strength=6.0, c17_strength=3.0, invert=(0, 
         _write_csv(paths.sealed / "c17_labels.csv", ["slide_id", "level", "stage", "center"],
                    [[s, "slide", st, c] for s, (st, c) in c17_slides.items()]
                    + [[p, "patient", st, c] for p, (st, c) in c17_patients.items()])
-    role = {r[0]: r[2] for r in split_rows}
+    return paths, c17_slides, c17_patients, {r[0]: r[2] for r in split_rows}
+
+
+def _companion(arm, rows, slides, failed, fallback):
+    """runs/predictions/<arm>.json as predict_arm writes it, for synthetic predictions: per set, the slides expected,
+    scored and failed (failed: {slide_id: stage}) and the Macenko fallbacks."""
+    out = {}
+    for s, ids in slides.items():
+        scored = {r[0] for r in rows if r[1] == s and r[2] == "unadapted"}
+        f = {sid: st for sid, st in failed.items() if sid in ids}
+        out[s] = {"slides": len(ids), "scored": len(scored), "failed": len(f),
+                  "failed_by_stage": features.stage_counts(f), "macenko_fallback": fallback.get(s, 0)}
+    return {"arm": arm, "device": "cpu", "torch": torch.__version__, "sets": out}
+
+
+def evaluation_root(tmp_path, *, c16_strength=6.0, c17_strength=3.0, invert=(0, 2), n_held=3, drop=(), arms=None,
+          make_stamp=True, labels=True, seed=0, macenko_fallback=None):
+    """A synthetic project root: the running evaluation code (a byte copy of every EVAL_CODE module) committed in git,
+    the split, the deviations table, the test labels, every arm's frozen files and predictions (synthetic scores, the
+    models dummy bytes; for the analyses, not for the frozen-chain check: chain_root) with their companions, and
+    stamp 2 (no ots, a dummy proof). Centres in `invert` get scores that rank the classes the wrong way, so a statistic
+    on C17-H2 differs from one that includes them. `drop`: slide ids with no prediction in any arm (technical
+    failures, recorded at the extract stage; a dict gives each its stage). macenko_fallback: {set: n} for A-mac's
+    companion."""
+    c16, rng = c16_labels(seed)
+    paths, c17_slides, _, role = _base_root(tmp_path, c16, n_held, 1, labels)
+    failed = dict(drop) if isinstance(drop, dict) else dict.fromkeys(drop, "extract")
+    slides = {"c16-test": set(c16),
+              **{s: {sid for sid in c17_slides if predict.ROLE_SET[role[sid[:11]]] == s}
+                 for s in ("c17-held", "c17-adapt")}}
     for k, arm in enumerate(arms or ARMS):
         d = paths.runs / arm
         d.mkdir(parents=True)
@@ -336,22 +363,24 @@ def evaluation_root(tmp_path, *, c16_strength=6.0, c17_strength=3.0, invert=(0, 
         (d / "oof.csv").write_text("slide_id,fold,logit,prob\nnormal_001,0,-1.0,0.27\n")
         rows = []
         for sid, (cls, _) in c16.items():
-            if sid in drop:
+            if sid in failed:
                 continue
             z = c16_strength * ((cls != "negative") - 0.5) + rng.normal()
             rows.append([sid, "c16-test", "unadapted", repr(z), repr(mil.prob_from_logit(z)), ";".join([repr(z)] * 5)])
         for sid, (st, c) in c17_slides.items():
-            if sid in drop:
+            if sid in failed:
                 continue
             sign = -1.0 if c in invert else 1.0
             z = sign * c17_strength * ((st in ("micro", "macro")) - 0.5) + rng.normal()
             z_ft = z + 0.3 + 0.5 * rng.normal()
-            s = "c17-held" if role[sid[:11]] == "held-out" else "c17-adapt"
+            s = predict.ROLE_SET[role[sid[:11]]]
             rows.append([sid, s, "unadapted", repr(z), repr(mil.prob_from_logit(z)), ""])
             rows.append([sid, s, "recalibrated", repr(z), repr(mil.prob_from_logit(a + b * z)), ""])
             rows.append([sid, s, "fine-tuned", repr(z_ft), repr(mil.prob_from_logit(a_ft + b_ft * z_ft)), ""])
         rows.sort(key=lambda r: (r[1], r[2], r[0]))
         _write_csv(paths.runs / "predictions" / f"{arm}.csv", HEADER, rows)
+        fallback = (macenko_fallback or {}) if mil.ARMS[arm].infer_feature == mil.MACENKO_FEATURE else {}
+        predict.companion_path(paths, arm).write_text(json.dumps(_companion(arm, rows, slides, failed, fallback)))
     if make_stamp:
         make_stamp2(paths)
     return paths
@@ -370,3 +399,139 @@ def make_stamp2(paths):
         stamp.is_tracked = real
     m.with_name(m.name + ".ots").write_bytes(b"dummy proof")
     return m
+
+
+# --- a real frozen chain: train, adapt and predict run on a synthetic root (check_frozen, the full pipeline) ---------
+
+def write_feature_file(paths, dataset, sid, rng, *, y=0, n_tiles=4, hed=False, macenko="ok", dim=1024, shift=0.5):
+    """A feature file as extract.py writes it, with random features shifted by shift * y: phikon_raw, resnet50_raw,
+    phikon_macenko and, with hed, phikon_hed (4, n, dim). macenko "ok": its own features; "failed": macenko_failed
+    true and phikon_macenko the raw copy (extract.py); "failed-no-dataset": macenko_failed true and no phikon_macenko;
+    "absent": no phikon_macenko and no macenko_failed."""
+    raw = rng.normal(size=(n_tiles, dim)) + shift * y
+    feats = {"phikon_raw": raw, "resnet50_raw": rng.normal(size=(n_tiles, dim)) + shift * y}
+    if macenko == "ok":
+        feats["phikon_macenko"] = rng.normal(size=(n_tiles, dim)) + shift * y
+    elif macenko == "failed":
+        feats["phikon_macenko"] = raw
+    if hed:
+        feats["phikon_hed"] = rng.normal(size=(4, n_tiles, dim)) + shift * y
+    attrs = {"mask_method": config.MASK_METHOD}
+    if macenko != "absent":
+        attrs["macenko_failed"] = macenko != "ok"
+    store.write_slide(paths.features / dataset / f"{sid}.h5", coords0=np.arange(2 * n_tiles).reshape(n_tiles, 2),
+                      tile_size0=224.0, mpp0=0.5, features=feats, thumbnail=np.zeros((4, 4, 3), np.uint8),
+                      tissue_mask=np.ones((4, 4), bool), attrs=attrs)
+
+
+def record_failure(paths, dataset, sid, stage):
+    """A row of data/logs/failures-<dataset>.csv, as runner._record_failure writes it."""
+    path = features.failures_csv(paths, dataset)
+    new = not path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["slide_id", "stage", "error", "time"])
+        w.writerow([sid, stage, "OSError('synthetic')", "2026-12-22T00:00:00+00:00"])
+
+
+def untrained_arm(paths, arm, labels, seed=0):
+    """runs/<arm>/fold{k}.pt of 5 untrained models (seeded), oof.csv (slide i of the sorted training slides in fold
+    i % 5, scored by that fold's model on the CPU) and thresholds.json derived from it as mil.train_arm derives it:
+    a cheap stand-in for training, for the chain tests (tests/test_train.py runs the real train_arm)."""
+    a = mil.ARMS[arm]
+    d = paths.runs / arm
+    d.mkdir(parents=True, exist_ok=True)
+    models = []
+    for k in range(5):
+        torch.manual_seed(seed * 100 + k)
+        models.append(mil.ABMIL(a.in_dim, a.pooling).eval())
+        torch.save({"state_dict": models[k].state_dict(), "arm": arm, "fold": k, "best_epoch": 0, "epochs_run": 1,
+                    "code_commit": "x", "torch": torch.__version__, "seed": 1}, d / f"fold{k}.pt")
+    files = features.feature_files(paths, "c16", sorted(labels))
+    oof = []
+    for i, sid in enumerate(sorted(labels)):
+        logit = mil.slide_logits([models[i % 5]], torch.from_numpy(mil.infer_features(a, files[sid])[0]))[0]
+        oof.append((sid, i % 5, logit, mil.prob_from_logit(logit)))
+    _write_csv(d / "oof.csv", ["slide_id", "fold", "logit", "prob"], oof)
+    y = np.array([labels[r[0]] for r in oof])
+    fold_of, p = np.array([r[1] for r in oof]), np.array([r[3] for r in oof])
+    triage = stats.triage_threshold(y, p)
+    per_fold = [{"fold": k, **dict(zip(("sensitivity", "specificity"),
+                                       stats.sens_spec(y[fold_of == k], p[fold_of == k], triage), strict=True))}
+                for k in range(5)]
+    (d / "thresholds.json").write_text(json.dumps(
+        {"arm": arm, "triage": triage, "flagging": stats.flagging_threshold(y, p), "n_pos": int((y == 1).sum()),
+         "n_neg": int((y == 0).sum()), "per_fold": per_fold, "code_commit": "x", "seed": 1}, indent=2))
+
+
+def chain_root(tmp_path, *, n_test=12, n_train=20, n_held=1, n_adapt=1, failures=None, unrecorded=(),
+               macenko=None, train_epochs=None, ft_epochs=1, labels=True, make_stamp=False, seed=0, n_tiles=4,
+               stop_after=None, shift=0.5):
+    """A real frozen chain on a synthetic root, made by the pipeline's own code: _base_root, a manifest (n_train
+    CAMELYON16 training slides with labels, half tumour, centres 0 and 1; n_test test slides; the CAMELYON17 slides),
+    the adaptation labels in data/meta, a feature file per slide (write_feature_file), then the fold models
+    (mil.train_arms for train_epochs epochs; by default untrained_arm, which is quicker), adapt.adapt_arm (ft_epochs)
+    and predict.predict_arm for every arm on the CPU, and with make_stamp stamp 2. failures: {slide_id: stage},
+    slides without a feature file recorded in data/logs/failures-<set>.csv; unrecorded: slides without a feature
+    file or record; macenko: {slide_id: write_feature_file's macenko}; shift: write_feature_file's. stop_after
+    "train" or "adapt" stops there."""
+    failures, macenko = dict(failures or {}), dict(macenko or {})
+    c16_all, _ = c16_labels(seed)
+    c16 = dict(list(c16_all.items())[:n_test]) if n_test else c16_all
+    assert {cls == "negative" for cls, _ in c16.values()} == {True, False}
+    paths, c17_slides, c17_patients, role = _base_root(tmp_path, c16, n_held, n_adapt, labels)
+    rng = np.random.default_rng(seed + 1)
+    train = {f"{'tumor' if i % 2 else 'normal'}_{i:03d}": ("macro" if i % 4 == 1 else "micro" if i % 2 else "negative",
+                                                           (i // 2) % 2) for i in range(n_train)}
+    recs = [manifest.SlideRecord(sid, "c16", "train", c, sid, f"k/{sid}", 1, "x", lab)
+            for sid, (lab, c) in train.items()]
+    recs += [manifest.SlideRecord(sid, "c16", "test", c, sid, f"k/{sid}", 1, "x", "") for sid, (_, c) in c16.items()]
+    recs += [manifest.SlideRecord(sid, "c17", "labelled", c, sid[:11], f"k/{sid}", 1, "x", "")
+             for sid, (_, c) in c17_slides.items()]
+    manifest.write_records(paths.manifest, recs)
+    _write_csv(paths.meta / "c17_adaptation_labels.csv", ["slide_id", "patient_id", "center", "stage", "patient_stage"],
+               [[sid, sid[:11], c, st, c17_patients[sid[:11]][0]] for sid, (st, c) in c17_slides.items()
+                if role[sid[:11]] == "adaptation"])
+    for r in recs:
+        if r.slide_id in failures:
+            record_failure(paths, r.dataset, r.slide_id, failures[r.slide_id])
+            continue
+        if r.slide_id in unrecorded:
+            continue
+        y = int(r.label in ("micro", "macro")) if r.subset == "train" else int(
+            (c16.get(r.slide_id) or c17_slides.get(r.slide_id))[0] in ("micro", "macro"))
+        write_feature_file(paths, r.dataset, r.slide_id, rng, y=y, n_tiles=n_tiles, hed=r.subset == "train",
+                           macenko=macenko.get(r.slide_id, "ok"), shift=shift)
+    cpu = torch.device("cpu")
+    quiet = lambda s: None  # noqa: E731
+    if train_epochs:
+        mil.train_arms(paths, ARMS, cpu, max_epochs=train_epochs, log=quiet)
+    else:
+        train_labels = mil.c16_train_labels(paths)
+        for k, arm in enumerate(ARMS):
+            untrained_arm(paths, arm, train_labels, seed + k)
+    if stop_after == "train":
+        return paths
+    for arm in ARMS:
+        adapt.adapt_arm(paths, mil.ARMS[arm], cpu, log=quiet, epochs=ft_epochs)
+    if stop_after == "adapt":
+        return paths
+    for arm in ARMS:
+        predict.predict_arm(paths, mil.ARMS[arm], log=quiet)
+    if make_stamp:
+        make_stamp2(paths)
+    return paths
+
+
+def copy_root(src, dst):
+    """A copy of a synthetic root for one test to change: the models and feature files hard-linked (never written by a
+    test), every other file copied."""
+    def copy(a, b):
+        if a.endswith((".pt", ".h5")):
+            os.link(a, b)
+        else:
+            shutil.copy2(a, b)
+    shutil.copytree(src, dst, copy_function=copy, symlinks=True)
+    return project_paths(Path(dst))
