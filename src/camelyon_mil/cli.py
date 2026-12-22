@@ -422,13 +422,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "qc-glass":
         from .glass import run
-        rows = run(paths, jobs=args.jobs)
+        res = run(paths, jobs=args.jobs)
+        rows = res["rows"]
+
+        def _line(r):
+            guard = f", guard {r['guard_mask_fraction']:.2f}" if r["tinted"] else ""
+            return f"{r['slide_id']} (glass {r['glass']:.3f}, mask {r['mask_fraction']:.2f}{guard})"
+
         for ds in ("c16", "c17"):
             rs = [r for r in rows if r["dataset"] == ds]
             fl = [r for r in rs if r["flagged"]]
-            print(f"{ds}: {len(rs)} slides, {len(fl)} flagged: "
-                  + ", ".join(f"{r['slide_id']} (glass {r['glass']:.3f}, mask {r['mask_fraction']:.2f} → "
-                              f"{r['guard_mask_fraction']})" for r in fl[:30]) + (" …" if len(fl) > 30 else ""))
+            print(f"{ds}: {len(rs)} slides, {len(fl)} flagged, {sum(bool(r['tinted']) for r in fl)} tinted: "
+                  + ", ".join(_line(r) for r in fl[:30]) + (" …" if len(fl) > 30 else ""))
+        if res["c17_missing"]:
+            print(f"warning: {len(res['c17_missing'])} CAMELYON17 slides have no probe image: "
+                  + ", ".join(res["c17_missing"][:20]) + (" …" if len(res["c17_missing"]) > 20 else ""))
         print(f"table: {paths.qc / 'glass.csv'}; sheet: {paths.qc / 'glass_flagged.png'}")
         return 0
     return 2
