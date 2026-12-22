@@ -85,6 +85,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--jobs", type=int, default=4, help="slides probed at a time")
     sub.add_parser("qc-hospitals", help="check 3: the scanner signature of each centre, and which CAMELYON17 "
                                         "centres match a CAMELYON16 one (needs `cm probe` of both sets)")
+    sub.add_parser("qc-overlap", help="check 4: near-duplicate slides across CAMELYON16 and CAMELYON17 "
+                                      "(perceptual hashes; needs `cm probe --set c17`)")
     return ap
 
 
@@ -401,6 +403,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"c17 centre {m['c17_center']} vs c16 centre {m['c16_center']}: {m['fields_equal']}/{len(FIELDS)} "
                   f"fields equal" + (f"; differ: {m['differ']}" if m["differ"] else ""))
         print(f"tables: {paths.qc / 'hospital_centres.csv'}, {paths.qc / 'hospital_matches.csv'}")
+        return 0
+
+    if args.cmd == "qc-overlap":
+        from .overlap import MAX_DISTANCE, run
+        s = run(paths)
+        print(f"compared {s['c16']} CAMELYON16 and {s['c17']} CAMELYON17 slides; "
+              f"{s['candidates']} candidate pairs at distance ≤ {MAX_DISTANCE} (of 64 bits)")
+        if s["c17_missing"]:
+            print(f"warning: {len(s['c17_missing'])} CAMELYON17 slides have no probe image: "
+                  + ", ".join(s["c17_missing"][:20]) + (" …" if len(s["c17_missing"]) > 20 else ""))
+        print(f"tables: {paths.qc / 'overlap_candidates.csv'}, {paths.qc / 'overlap_nearest.csv'}; "
+              f"sheet: {paths.qc / 'overlap_pairs.png'}")
         return 0
     return 2
 
