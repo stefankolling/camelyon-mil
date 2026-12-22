@@ -5,15 +5,17 @@ A CAMELYON17 patient with a slide that is a near duplicate of a CAMELYON16 slide
 SAP's rule); split.py applies the owner's confirmed list, docs/data/c17_duplicates.csv. The hash (pHash, Zauner 2010,
 as the imagehash package computes it, without the dependency): the tissue's bounding box (from the tissue mask),
 glass set to white, greyscale, resized to 32 × 32, its 2-D DCT, the 8 × 8 lowest frequencies, each bit = above their
-median. The same section scanned or converted twice differs in colour, compression and the glass around it, but
-hardly in this. A slide may also lie rotated or mirrored, so each image is hashed in its 8 orientations, and the
-distance of slide a to slide b is the smallest Hamming distance (bits that differ, of 64) between a's upright hash
-and any of b's. Pairs at most MAX_DISTANCE apart are candidates, which the owner judges side by side. Also compared:
-CAMELYON17 slides of different patients (a duplicate there would put one section in adaptation and held-out), and
-CAMELYON16 slides among themselves."""
+median. The same section scanned or converted twice differs in colour, compression and the glass around it, but hardly
+in this. A slide may also lie rotated or mirrored, so each image is hashed in its 8 orientations, and the distance
+between slides a and b is the smaller of the two directions: a's upright hash against any of b's 8 orientations, and b's
+upright hash against any of a's (bits that differ, of 64). Pairs at most MAX_DISTANCE apart are candidates, which the
+owner judges side by side. Also compared: CAMELYON17 slides of different patients (a duplicate there would put one
+section in adaptation and held-out), and CAMELYON16 slides among themselves."""
 from __future__ import annotations
 
 import csv
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -72,13 +74,22 @@ def distances(a: np.ndarray, b: np.ndarray, chunk: int = 64) -> np.ndarray:
     return out
 
 
-def _pairs_sheet(pairs: list[tuple[str, str, int]], images: dict[str, np.ndarray], out_png: Path,
+def _c16_thumb(path: Path) -> np.ndarray:
+    return read_mask_and_thumbnail(path)[0]
+
+
+def _c17_thumb(out_dir: Path, slide_id: str) -> np.ndarray:
+    return load_image(out_dir, slide_id)[0]
+
+
+def _pairs_sheet(pairs: list[tuple[str, str, int]], sources: dict[str, Callable[[], np.ndarray]], out_png: Path,
                  cell: int = 300) -> Path:
+    """One row per pair; each image is loaded when its row is drawn, so only the shown slides are read again."""
     rows = []
     for a, b, d in pairs:
         canvas = Image.new("RGB", (2 * cell, cell + 16), "white")
         for k, sid in enumerate((a, b)):
-            im = Image.fromarray(images[sid]).convert("RGB")
+            im = Image.fromarray(sources[sid]()).convert("RGB")
             im.thumbnail((cell, cell))
             canvas.paste(im, (k * cell, 16))
         ImageDraw.Draw(canvas).text((4, 2), f"{a}  ·  {b}  ·  distance {d}", fill="black")
@@ -100,12 +111,14 @@ def _write(path: Path, header: list[str], rows: list[tuple]) -> None:
 
 
 def run(paths: Paths, max_distance: int = MAX_DISTANCE) -> dict:
-    c16_ids, c16_h, images = [], [], {}
+    sources: dict[str, Callable[[], np.ndarray]] = {}     # slide_id → how to reload its thumbnail for the sheet
+    c16_ids, c16_h = [], []
     for sid, p in feature_files(paths, "c16").items():
         thumb, mask = read_mask_and_thumbnail(p)
         c16_ids.append(sid)
         c16_h.append(slide_hashes(thumb, mask))
-        images[sid] = thumb
+        sources[sid] = partial(_c16_thumb, p)
+        del thumb, mask                                   # only the hash is kept
     out17 = probe_dir(paths, "c17")
     c17 = [r for r in read_records(paths.manifest) if r.dataset == "c17"]
     have = [r for r in c17 if is_probed(out17, r.slide_id, coarse=True) and (out17 / f"{r.slide_id}.npz").exists()]
@@ -116,12 +129,13 @@ def run(paths: Paths, max_distance: int = MAX_DISTANCE) -> dict:
         thumb, mask = load_image(out17, r.slide_id)
         c17_ids.append(r.slide_id)
         c17_h.append(slide_hashes(thumb, mask))
-        images[r.slide_id], patient[r.slide_id] = thumb, r.patient_id
+        sources[r.slide_id], patient[r.slide_id] = partial(_c17_thumb, out17, r.slide_id), r.patient_id
+        del thumb, mask
     h16 = np.stack(c16_h) if c16_h else np.zeros((0, 8, 64), bool)
     h17 = np.stack(c17_h) if c17_h else np.zeros((0, 8, 64), bool)
 
     candidates, nearest = [], []
-    d1617 = distances(h17, h16)                                   # rows: c17, columns: c16
+    d1617 = np.minimum(distances(h17, h16), distances(h16, h17).T)   # rows: c17, columns: c16; both directions
     for i, a in enumerate(c17_ids):
         if len(c16_ids):
             j = int(d1617[i].argmin())
@@ -145,5 +159,5 @@ def run(paths: Paths, max_distance: int = MAX_DISTANCE) -> dict:
     shown = ([(a, b, d) for _, a, b, d in candidates] if candidates
              else [(c, a, d) for a, _, c, d in sorted(nearest, key=lambda n: n[3])[:SHEET_PAIRS]])
     if shown:
-        _pairs_sheet(shown[:SHEET_MAX], images, paths.qc / "overlap_pairs.png")
+        _pairs_sheet(shown[:SHEET_MAX], sources, paths.qc / "overlap_pairs.png")
     return {"c16": len(c16_ids), "c17": len(c17_ids), "c17_missing": missing, "candidates": len(candidates)}
