@@ -1,0 +1,8 @@
+dataset,center,hospital,in_c16,basis
+c16,0,Radboud University Medical Center (RUMC),yes,"3D Histech, 0.2431 µm/px on all 245 slides: the Pannoramic 250 Flash II (Litjens et al. 2018, GigaScience giy065, https://pmc.ncbi.nlm.nih.gov/articles/PMC6007545/)"
+c16,1,University Medical Center Utrecht (UMCU),yes,"Hamamatsu, 0.2263 µm/px on 69 %: the NanoZoomer-XR C12000-01 (Litjens et al. 2018, GigaScience giy065, https://pmc.ncbi.nlm.nih.gov/articles/PMC6007545/)"
+c17,0,Radboud University Medical Center (RUMC),yes,"README order, a stated assumption: centres 0, 1, 3 share RUMC's 3DHistech scanner (0.2431 µm/px, generic TIFF), which also scanned CWZ's and RST's slides (Litjens 2018); metadata cannot separate them"
+c17,1,Canisius-Wilhelmina Hospital (CWZ),no,"README order, a stated assumption: the RUMC scanner group (0, 1, 3), indistinguishable by metadata"
+c17,2,University Medical Center Utrecht (UMCU),yes,"0.2263 µm/px on 58 % (Hamamatsu, as CAMELYON16 centre 1); agrees with the README order"
+c17,3,Rijnstate Hospital (RST),no,"README order, a stated assumption: the RUMC scanner group (0, 1, 3), indistinguishable by metadata"
+c17,4,Laboratorium Pathologie Oost-Nederland (LPON),no,"Philips TIFF, manufacturer PHILIPS, 0.25 µm/px: the Philips Ultrafast Scanner of LPON (Litjens 2018); agrees with the README order"
