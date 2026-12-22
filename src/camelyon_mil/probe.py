@@ -16,6 +16,7 @@ import csv
 import hashlib
 import json
 import os
+import shutil
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -23,10 +24,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import openslide
 
 from . import fetch, slide
 from .bucket import object_url
-from .config import MASK_METHOD, Paths
+from .config import MASK_METHOD, MAX_CONSECUTIVE_DOWNLOAD_FAILURES, Paths
 from .manifest import SlideRecord
 from .sparse import fetch_coarse
 from .tissue import MaskLevelError, mask_level, mask_level_image, tissue_mask
@@ -39,14 +41,17 @@ def probe_dir(paths: Paths, dataset: str) -> Path:
 
 
 def is_probed(out_dir: Path, slide_id: str, coarse: bool) -> bool:
-    """The slide's JSON is of the current PROBE_VERSION and, for a coarse probe whose pages were fetched, its image
-    is there."""
+    """The slide's JSON is of the current PROBE_VERSION, was made in a mode that covers `coarse` (a coarse JSON
+    serves a metadata probe too, not the reverse) and, for a coarse probe whose pages were fetched, its image is
+    there."""
     try:
         info = json.loads((out_dir / f"{slide_id}.json").read_text())
     except (OSError, ValueError):
         return False
     if info.get("probe_version") != PROBE_VERSION:
         return False
+    if coarse and not info.get("coarse"):
+        return False                              # a metadata-only probe has no pages from the mask level down
     return not (coarse and info.get("thumb")) or (out_dir / f"{slide_id}.npz").exists()
 
 
@@ -97,7 +102,7 @@ def probe_slide(rec: SlideRecord, out_dir: Path, *, coarse: bool, url: str | Non
                     n_requests=remote.n_requests, bigtiff=layout.bigtiff, pages=_pages(part))
         try:
             reader = slide.open_slide(part)
-        except ValueError as e:                   # no µm/px: the metadata the TIFF has is still in `pages`
+        except (ValueError, openslide.OpenSlideError) as e:                   # no µm/px: `pages` still has the TIFF's
             info["open_error"] = str(e)
             reader = None
         if reader is not None:
@@ -134,46 +139,105 @@ class ProbeSummary:
 def run_probe(records: list[SlideRecord], out_dir: Path, *, coarse: bool, jobs: int = 4,
               url_for: Callable[[SlideRecord], str] | None = None, policy: fetch.NetPolicy | None = None,
               log: Callable[[str], None] = print) -> ProbeSummary:
-    """Probe every record not probed yet, `jobs` slides at a time. A slide that fails is listed in
-    out_dir/failures.csv (rewritten by each run: the slides that failed in it) and the run goes on; a network
-    outage over budget stops the run. Slides done are skipped, so the same command resumes."""
+    """Probe every record not probed yet, `jobs` slides at a time. The caller holds the set's lock (as `cm probe`
+    does): leftover sparse copies in out_dir/.parts are removed first.
+
+    out_dir/failures.csv lists the slides whose most recent attempt failed and that are still not probed: rows of
+    the previous file are kept, except those of slides now probed or attempted in this run, and this run's failures
+    are added. It is written however the run ends. A slide cancelled by a stop was not attempted. A network outage
+    over budget, or MAX_CONSECUTIVE_DOWNLOAD_FAILURES other failures in a row, stops the run. Slides done are
+    skipped, so the same command resumes."""
+    shutil.rmtree(out_dir / ".parts", ignore_errors=True)
     todo = [r for r in records if not is_probed(out_dir, r.slide_id, coarse)]
+    previous = _read_failures(out_dir / "failures.csv")
     cancel = threading.Event()
-    done, failures, stopped = 0, [], False
+    done, run_failures, attempted, in_a_row, stopped = 0, {}, set(), 0, False
     url_for = url_for or (lambda r: object_url(r.key))
-    with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
-        futs = {ex.submit(probe_slide, r, out_dir, coarse=coarse, url=url_for(r), policy=policy, cancel=cancel): r
-                for r in todo}
+    ex = ThreadPoolExecutor(max_workers=max(1, jobs))
+    lock = threading.Lock()
+    streak = [0]                                  # failures in a row, as the workers see them: cancels at once
+
+    def attempt(r: SlideRecord) -> dict:
+        if cancel.is_set():
+            raise fetch.DownloadCancelled(r.slide_id)    # not started: no request is made
         try:
-            for fut in as_completed(futs):
-                r = futs[fut]
-                try:
-                    info = fut.result()
-                except fetch.NetworkUnavailable as e:
-                    if not stopped:
-                        log(f"stopping: {e}. The same command resumes; done slides are skipped.")
-                    stopped = True
-                    cancel.set()
-                except fetch.DownloadCancelled:
-                    pass                          # stopped by the outage above
-                except Exception as e:            # one slide's problem: listed, and the run goes on
-                    failures.append({"slide_id": r.slide_id, "error": repr(e)})
-                    log(f"{r.slide_id}: failed: {e!r}")
-                else:
-                    done += 1
-                    log(f"{r.slide_id}: {info['bytes_fetched'] / 1e6:.1f} MB of {info['size'] / 1e9:.2f} GB"
-                        + (f", mask fraction {info['mask_fraction']:.2f}" if "mask_fraction" in info else "")
-                        + (f", no image: {info['coarse_reason']}" if info.get("coarse_reason") else "")
-                        + f"  [{done + len(failures)}/{len(todo)}]")
-        except BaseException:
-            cancel.set()                          # e.g. Ctrl-C: the threads stop at their next block
+            info = probe_slide(r, out_dir, coarse=coarse, url=url_for(r), policy=policy, cancel=cancel)
+        except fetch.NetworkUnavailable:
+            cancel.set()                          # before this worker takes the next slide
             raise
-    out_dir.mkdir(parents=True, exist_ok=True)
-    _atomic(out_dir / "failures.csv", lambda f: _write_failures(f, failures), "w")
-    return ProbeSummary(done, len(records) - len(todo), len(failures), stopped)
+        except fetch.DownloadCancelled:
+            raise
+        except Exception:
+            with lock:
+                streak[0] += 1
+                if streak[0] >= MAX_CONSECUTIVE_DOWNLOAD_FAILURES:
+                    cancel.set()
+            raise
+        with lock:
+            streak[0] = 0
+        return info
+
+    try:
+        futs = {ex.submit(attempt, r): r for r in todo}
+
+        def stop() -> None:
+            cancel.set()
+            for f in futs:
+                f.cancel()                        # the ones not started: never attempted
+
+        for fut in as_completed(futs):
+            if fut.cancelled():
+                continue
+            r = futs[fut]
+            try:
+                info = fut.result()
+            except fetch.NetworkUnavailable as e:
+                if not stopped:
+                    log(f"stopping: {e}. The same command resumes; done slides are skipped.")
+                stopped = True
+                stop()
+            except fetch.DownloadCancelled:
+                pass                              # stopped by the outage or the failures above
+            except Exception as e:                # one slide's problem: listed, and the run goes on
+                attempted.add(r.slide_id)
+                run_failures[r.slide_id] = repr(e)
+                in_a_row += 1
+                log(f"{r.slide_id}: failed: {e!r}")
+                if in_a_row >= MAX_CONSECUTIVE_DOWNLOAD_FAILURES and not stopped:
+                    log(f"stopping after {in_a_row} failures in a row: {e!r}; the same command resumes")
+                    stopped = True
+                    stop()
+            else:
+                attempted.add(r.slide_id)
+                in_a_row = 0
+                done += 1
+                log(f"{r.slide_id}: {info['bytes_fetched'] / 1e6:.1f} MB of {info['size'] / 1e9:.2f} GB"
+                    + (f", mask fraction {info['mask_fraction']:.2f}" if "mask_fraction" in info else "")
+                    + (f", no image: {info['coarse_reason']}" if info.get("coarse_reason") else "")
+                    + f"  [{done + len(run_failures)}/{len(todo)}]")
+    except BaseException:
+        cancel.set()                              # e.g. Ctrl-C: the threads stop at their next block
+        ex.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        ex.shutdown(wait=True)
+    finally:
+        keep = {sid: err for sid, err in previous.items()
+                if sid not in attempted and not is_probed(out_dir, sid, coarse)}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _atomic(out_dir / "failures.csv", lambda f: _write_failures(f, {**keep, **run_failures}), "w")
+    return ProbeSummary(done, len(records) - len(todo), len(run_failures), stopped)
 
 
-def _write_failures(f, rows: list[dict]) -> None:
+def _read_failures(path: Path) -> dict[str, str]:
+    try:
+        with open(path, newline="") as f:
+            return {r["slide_id"]: r["error"] for r in csv.DictReader(f)}
+    except (OSError, KeyError):
+        return {}
+
+
+def _write_failures(f, rows: dict[str, str]) -> None:
     w = csv.DictWriter(f, fieldnames=["slide_id", "error"])
     w.writeheader()
-    w.writerows(sorted(rows, key=lambda r: r["slide_id"]))
+    w.writerows({"slide_id": sid, "error": rows[sid]} for sid in sorted(rows))

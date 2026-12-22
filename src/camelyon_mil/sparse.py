@@ -537,7 +537,11 @@ def fetch_coarse(url: str, part: Path, *, expected_size: int | None = None, coar
     remote.ensure(coalesce(layout.meta_ranges, max_gap), n_streams)
     if not coarse:
         return remote, layout, None
-    if (reader := _open(part)) is None:
+    try:
+        reader = _open(part)
+    except SparseLayoutError as e:                  # OpenSlide cannot open it: the probe records why
+        return remote, layout, str(e)
+    if reader is None:
         return remote, layout, "no µm/px in the slide metadata"
     with contextlib.closing(reader):
         vendor = reader.metadata().get("vendor", "")

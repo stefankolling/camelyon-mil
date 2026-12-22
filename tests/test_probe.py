@@ -3,10 +3,11 @@ import csv
 import json
 
 import numpy as np
+import openslide
 import pytest
 from helpers import serve, serve_file, synthetic_he, write_pyramid_tiff
 
-from camelyon_mil import config, fetch, probe, slide, sparse, tissue
+from camelyon_mil import bucket, cli, config, fetch, probe, slide, sparse, tissue
 from camelyon_mil.manifest import SlideRecord
 
 
@@ -18,6 +19,11 @@ def small_blocks(monkeypatch):
 @pytest.fixture(scope="module")
 def src(tmp_path_factory):
     return write_pyramid_tiff(tmp_path_factory.mktemp("src") / "s.tif", synthetic_he(3072, 4096, seed=3), 0.25)
+
+
+def _failed(out):
+    with open(out / "failures.csv") as f:
+        return [r["slide_id"] for r in csv.DictReader(f)]
 
 
 def _rec(sid, size, dataset="c17", center=2):
@@ -50,7 +56,7 @@ def test_a_metadata_probe_writes_no_image(src, tmp_path):
         meta = probe.probe_slide(_rec("a", src.stat().st_size, "c16", 0), tmp_path / "m", coarse=False, url=url)
     assert meta["thumb"] is False and meta["coarse_reason"] is None and "mask_fraction" not in meta
     assert not (tmp_path / "m" / "a.npz").exists()
-    assert meta["bytes_fetched"] <= coarse["bytes_fetched"]
+    assert meta["bytes_fetched"] < coarse["bytes_fetched"]
     assert meta["metadata"]["vendor"] == "generic-tiff" and meta["pages"] == coarse["pages"]
 
 
@@ -75,8 +81,7 @@ def test_run_probe_resumes_and_rewrites_failures_csv(src, tmp_path):
         assert st.gets == gets                                    # the done slide is not fetched again
     assert (s1.done, s1.skipped, s1.failed, s1.stopped) == (1, 0, 1, False)
     assert (s2.done, s2.skipped, s2.failed) == (0, 1, 0)
-    with open(out / "failures.csv") as f:
-        assert list(csv.DictReader(f)) == []                      # rewritten by the second run, which had none
+    assert _failed(out) == ["bad"]                                # still not probed, its last attempt failed: kept
     assert probe.is_probed(out, "good", coarse=True) and not probe.is_probed(out, "bad", coarse=True)
 
 
@@ -88,14 +93,109 @@ def test_a_failure_is_listed_in_failures_csv(tmp_path):
         rows = list(csv.DictReader(f))
     assert s.failed == 1 and [r["slide_id"] for r in rows] == ["bad"] and rows[0]["error"]
     assert not (out / "bad.json").exists()
+    assert not list((out / ".parts").glob("*"))
 
 
 def test_a_network_outage_stops_the_run(src, tmp_path):
     policy = fetch.NetPolicy(max_outage_s=0.0)                    # the first failed HEAD is over budget
-    with serve_file(src, fail_heads=10**6) as (url, _):
-        s = probe.run_probe([_rec("a", src.stat().st_size), _rec("b", src.stat().st_size)], tmp_path / "p",
-                            coarse=True, url_for=lambda r: url, policy=policy, log=lambda m: None)
-    assert s.stopped and s.done == 0
+    recs = [_rec(i, src.stat().st_size) for i in "abc"]
+    with serve_file(src, fail_heads=10**6) as (url, st):
+        s = probe.run_probe(recs, tmp_path / "p", coarse=True, jobs=1, url_for=lambda r: url, policy=policy,
+                            log=lambda m: None)
+    assert s.stopped and s.done == 0 and s.failed == 0
+    assert _failed(tmp_path / "p") == [] and st.heads == 1
+
+
+def test_failures_csv_keeps_the_rows_of_slides_not_attempted_and_drops_those_probed(src, tmp_path):
+    out = tmp_path / "p"
+    out.mkdir()
+    (out / "failures.csv").write_text("slide_id,error\ngood,old\nstale,old\nother,old\n")
+    with serve_file(src) as (url, _):
+        probe.run_probe([_rec("good", src.stat().st_size)], out, coarse=True, url_for=lambda r: url,
+                        log=lambda m: None)
+    assert _failed(out) == ["other", "stale"]                     # "good" is probed now
+
+
+def test_three_failures_in_a_row_stop_the_run(tmp_path):
+    out = tmp_path / "p"
+    blob = b"not a tiff" * 7
+    recs = [_rec(f"bad{i}", 70) for i in range(4)]
+    with contextlib.ExitStack() as stack:
+        served = {r.slide_id: stack.enter_context(serve(blob, name="bad.tif")) for r in recs}
+        s = probe.run_probe(recs, out, coarse=True, jobs=1, url_for=lambda r: served[r.slide_id][0],
+                            log=lambda m: None)
+        heads = [served[r.slide_id][1].heads for r in recs]
+    assert s.failed == 3 and s.stopped and s.done == 0
+    assert heads == [1, 1, 1, 0]                                  # the fourth was never asked for
+    assert _failed(out) == ["bad0", "bad1", "bad2"]
+
+
+def test_ctrl_c_propagates_cleans_up_and_writes_failures_csv(src, tmp_path):
+    out = tmp_path / "p"
+    size = src.stat().st_size
+
+    def log(m):
+        raise KeyboardInterrupt
+
+    with serve_file(src) as (url, st), pytest.raises(KeyboardInterrupt):
+        probe.run_probe([_rec(i, size) for i in "abc"], out, coarse=True, jobs=1, url_for=lambda r: url, log=log)
+    assert not list((out / ".parts").glob("*")) and (out / "failures.csv").exists()
+    assert st.heads < 3                                           # the third slide was never started
+
+
+def test_a_slide_openslide_cannot_open_keeps_its_pages_and_the_reason(src, tmp_path, monkeypatch):
+    def refuse(path):
+        raise openslide.OpenSlideError("refused")
+
+    monkeypatch.setattr(slide, "open_slide", refuse)
+    with serve_file(src) as (url, _):
+        c = probe.probe_slide(_rec("o", src.stat().st_size), tmp_path / "c", coarse=True, url=url)
+        m = probe.probe_slide(_rec("o", src.stat().st_size), tmp_path / "m", coarse=False, url=url)
+    assert len(c["pages"]) == 4 and "refused" in c["open_error"] and "refused" in c["coarse_reason"]
+    assert c["thumb"] is False and "metadata" not in c
+    assert len(m["pages"]) == 4 and "refused" in m["open_error"] and m["coarse_reason"] is None
+    assert (tmp_path / "c" / "o.json").exists() and not list((tmp_path / "c" / ".parts").glob("*"))
+
+
+def test_a_stale_parts_directory_is_removed(src, tmp_path):
+    out = tmp_path / "p"
+    (out / ".parts").mkdir(parents=True)
+    (out / ".parts" / "old.tif.part").write_bytes(b"x")
+    probe.run_probe([], out, coarse=True, log=lambda m: None)
+    assert not (out / ".parts").exists()
+
+
+def test_a_metadata_json_is_not_a_coarse_probe_but_serves_one_the_other_way(src, tmp_path):
+    out = tmp_path / "p"
+    with serve_file(src) as (url, _):
+        probe.probe_slide(_rec("a", src.stat().st_size), out, coarse=False, url=url)
+    assert probe.is_probed(out, "a", coarse=False) and not probe.is_probed(out, "a", coarse=True)
+    with serve_file(src) as (url, _):
+        probe.probe_slide(_rec("a", src.stat().st_size), out, coarse=True, url=url)
+    assert probe.is_probed(out, "a", coarse=True) and probe.is_probed(out, "a", coarse=False)
+
+
+def test_cm_probe_exit_codes_and_only(src, tmp_path, monkeypatch):
+    from camelyon_mil.manifest import write_records
+
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    paths = config.project_paths()
+    size = src.stat().st_size
+    good = _rec("patient_000_node_0", size)
+    good = SlideRecord(*(good.slide_id, "c17", "labelled", 2, "patient_000", "good.tif", size, "", ""))
+    write_records(paths.manifest, [good])
+    with serve_file(src) as (url, _):
+        monkeypatch.setattr(bucket, "BUCKET_URL", url.rsplit("/", 1)[0] + "/")
+        assert cli.main(["probe", "--set", "c17"]) == 0
+        assert (paths.qc / "probe" / "c17" / "patient_000_node_0.json").exists()
+        with pytest.raises(SystemExit) as e:
+            cli.main(["probe", "--set", "c17", "--only", "nope"])
+        assert e.value.code == 2
+        bad = SlideRecord("patient_001_node_0", "c17", "labelled", 2, "patient_001", "bad.tif", size, "", "")
+        write_records(paths.manifest, [good, bad])
+    with serve(b"x" * size, name="bad.tif") as (burl, _):
+        monkeypatch.setattr(bucket, "BUCKET_URL", burl.rsplit("/", 1)[0] + "/")
+        assert cli.main(["probe", "--set", "c17"]) == 1
 
 
 def test_an_old_probe_version_or_a_lost_image_is_not_done(src, tmp_path):
