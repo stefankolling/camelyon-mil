@@ -326,3 +326,54 @@ def test_run_refuses_a_probe_image_made_with_another_tissue_mask(tmp_path):
     j.write_text(json.dumps({**json.loads(j.read_text()), "mask_method": "clam-v0"}))
     with pytest.raises(probe.ProbeMaskError, match="clam-v0"):
         overlap.run(paths, jobs=1)
+
+
+def _no_coarse_gate(monkeypatch):
+    """Nothing passes the coarse gate (cosines never exceed 1), so only the top-N rule picks pairs to refine."""
+    monkeypatch.setattr(overlap, "REFINE_MIN", 1.1)
+
+
+def test_the_top_n_rule_refines_exactly_refine_top_pairs_per_c17_slide(tmp_path, monkeypatch):
+    _no_coarse_gate(monkeypatch)
+    paths = _corpus(tmp_path, {f"normal_00{k}": _layout(10 + k) for k in range(4)}, {"patient_000_node_0": _layout(1)})
+    assert overlap.REFINE_TOP == 3
+    assert overlap.run(paths, jobs=1)["refined"] == 3             # 3 of its 4 CAMELYON16 pairs; no other patient
+
+
+def test_a_c16_test_slide_gets_its_best_training_pairs_refined_and_a_train_slide_none(tmp_path, monkeypatch):
+    _no_coarse_gate(monkeypatch)
+    train = {f"normal_00{k}": _layout(10 + k) for k in range(4)}
+    assert overlap.run(_corpus(tmp_path / "a", train, {}), jobs=1)["refined"] == 0     # train against train: gate only
+    paths = _corpus(tmp_path / "b", {**train, "test_001": _layout(30)}, {})
+    assert overlap.run(paths, jobs=1)["refined"] == 3             # test_001 against its 3 best of 4 training slides
+
+
+def test_a_test_slide_copy_of_a_training_slide_is_found_through_the_top_n_rule_alone(tmp_path, monkeypatch):
+    _no_coarse_gate(monkeypatch)
+    a = _layout(1)
+    paths = _corpus(tmp_path, {"tumor_001": a, "normal_001": _layout(2), "normal_002": _layout(3),
+                               "normal_003": _layout(4), "test_001": np.rot90(a).copy()}, {})
+    overlap.run(paths, jobs=1)
+    assert ("c16-c16", "test_001", "tumor_001") in _candidates(paths)
+
+
+def test_the_nearest_table_sorts_on_the_scores_not_on_their_text(tmp_path):
+    import csv
+
+    a = _layout(1)
+    paths = _corpus(tmp_path, {"normal_001": a, "normal_002": _layout(2)},
+                    {"patient_000_node_0": _layout(5), "patient_001_node_0": np.rot90(a).copy(),
+                     "patient_002_node_0": _layout(6)})
+    overlap.run(paths, jobs=1)
+    with open(paths.qc / "overlap_nearest.csv") as f:
+        rows = list(csv.DictReader(f))
+    scores = [float(r["score_c16"]) for r in rows]
+    assert scores == sorted(scores, reverse=True) and rows[0]["c17_slide"] == "patient_001_node_0"
+
+
+def test_a_run_with_no_refined_pair_removes_the_sheet_of_an_earlier_run(tmp_path):
+    paths = _corpus(tmp_path, {"normal_001": _layout(1)}, {})
+    sheet = paths.qc / "overlap_pairs.png"
+    sheet.write_bytes(b"old")
+    overlap.run(paths, jobs=1)
+    assert not sheet.exists()

@@ -12,9 +12,13 @@ absorbance ±15 % per channel, tint ±8, JPEG quality 70) scores a median of 0.9
 near-empty slides); 6,000 random pairs of different slides: median 0.42, at most 0.84. That alone is not a decision:
 the cosine of two non-negative densities rewards any two blobs of similar size. On the real slides 18 pairs scored
 0.85–0.89, all different slides that each hold one small round lymph node. So the coarse score only selects pairs.
-The gate is REFINE_MIN = 0.70, safely under the altered copies' 5th percentile, and each CAMELYON17 slide's REFINE_TOP
-best CAMELYON16 pairs and best other-patient CAMELYON17 pairs are refined whatever their score, which catches the rest.
-Near-empty slides (little stain at 256 µm/px) are a stated blind spot of the coarse stage.
+The gate is REFINE_MIN = 0.70, safely under the altered copies' 5th percentile. In addition, whatever their score, the
+REFINE_TOP best pairs of three kinds are refined: each CAMELYON17 slide's best CAMELYON16 pairs, each CAMELYON17 slide's
+best other-patient CAMELYON17 pairs, and each CAMELYON16 test slide's best CAMELYON16 training pairs (a test slide
+against a training slide bears on H1). That catches the altered copies the gate misses, but only among those pairs: two
+CAMELYON16 training slides, or two test slides, that score below the gate are never refined, nor is any pair beyond a
+slide's REFINE_TOP best. Near-empty slides (little stain at 256 µm/px) are a stated blind
+spot of the coarse stage.
 
 Stage 2, fine, the refined pairs only, at FINE_UM_PER_PX = 64 (`fine_signal`): the signal minus its Gaussian blur at
 BANDPASS_SIGMA_PX = 4 px (about 256 µm), zero-padded first, so that what remains is the structure inside a node
@@ -59,7 +63,8 @@ OD_MARGIN = 0.02         # optical density below this counts as glass
 FINE_UM_PER_PX = 64.0    # the decision's scale: follicles, sinuses, fat — the structure inside a node
 BANDPASS_SIGMA_PX = 4.0  # at FINE_UM_PER_PX, about 256 µm: what is left is structure, not the blob
 REFINE_MIN = 0.70        # coarse score from which a pair is re-scored at the fine scale
-REFINE_TOP = 3           # and, per CAMELYON17 slide, its 3 best CAMELYON16 and 3 best other-patient CAMELYON17 pairs
+REFINE_TOP = 3           # and the 3 best pairs per CAMELYON17 slide (to CAMELYON16, to other patients' CAMELYON17) and
+#                          per CAMELYON16 test slide (to CAMELYON16 training slides), whatever their score
 MIN_SCORE = 0.35         # candidates, on the fine score: different slides 0.04–0.24 (the 18 coarse top pairs); a slide
 #                          against its altered copy 0.44–0.99, median 0.92
 SHEET_MAX = 60           # the sheet shows the top refined pairs by fine score, candidates or not
@@ -230,13 +235,16 @@ def run(paths: Paths, min_score: float = MIN_SCORE, jobs: int = 4) -> dict:
     del sig
     full = np.where(np.isnan(coarse), coarse.T, coarse)   # symmetric: either triangle holds a pair's score
 
-    # the pairs to refine: the coarse gate, and each CAMELYON17 slide's best CAMELYON16 and other-patient CAMELYON17
+    # the pairs to refine: the coarse gate; each CAMELYON17 slide's best CAMELYON16 and other-patient CAMELYON17 pairs;
+    # each CAMELYON16 test slide's best CAMELYON16 training pairs
     refine: set[tuple[int, int]] = {(int(i), int(j)) for i, j in zip(*np.nonzero(coarse >= REFINE_MIN), strict=True)}
-    for row in range(n16, n):
-        for group in (range(n16), [j for j in range(n16, n) if j != row]):
-            cand = [j for j in group if not np.isnan(full[row, j])]
-            for j in sorted(cand, key=lambda j: -full[row, j])[:REFINE_TOP]:
-                refine.add((min(row, j), max(row, j)))
+    train = [k for k in range(n16) if not ids[k].startswith("test_")]
+    best_of = [(row, group) for row in range(n16, n) for group in (range(n16), [j for j in range(n16, n) if j != row])]
+    best_of += [(row, [j for j in train if j != row]) for row in range(n16) if ids[row].startswith("test_")]
+    for row, group in best_of:
+        cand = [j for j in group if not np.isnan(full[row, j])]
+        for j in sorted(cand, key=lambda j: -full[row, j])[:REFINE_TOP]:
+            refine.add((min(row, j), max(row, j)))
     fine: dict[tuple[int, int], float] = {}
     if refine:
         fsig: list[np.ndarray | None] = [None] * n
@@ -252,23 +260,29 @@ def run(paths: Paths, min_score: float = MIN_SCORE, jobs: int = 4) -> dict:
                   for (i, j), sc in ranked if sc >= min_score]
     others = [sc for _, sc in ranked if sc < min_score]
 
-    nearest = []
+    nearest: list[tuple[float, tuple]] = []         # (sort key: the CAMELYON16 fine score, -1 if none; the row)
     for k, a in enumerate(c17_ids):
         row = n16 + k
         cells: list[str] = []
-        for in_group in (lambda j: j < n16, lambda j: j >= n16):
+        best16 = -1.0
+        for is_c16, in_group in ((True, lambda j: j < n16), (False, lambda j: j >= n16)):
             mine = [(j, fine[min(row, j), max(row, j)]) for j in range(n)
                     if j != row and in_group(j) and (min(row, j), max(row, j)) in fine]
             b = max(mine, key=lambda t: t[1]) if mine else None
+            if b and is_c16:
+                best16 = b[1]
             cells += [ids[b[0]], _fmt(float(full[row, b[0]])), _fmt(b[1])] if b else ["", "", ""]
-        nearest.append((a, patient[a], *cells))
+        nearest.append((best16, (a, patient[a], *cells)))
     _write(paths.qc / "overlap_candidates.csv", ["kind", "a", "b", "coarse", "score"], candidates)
     _write(paths.qc / "overlap_nearest.csv",
            ["c17_slide", "patient_id", "nearest_c16", "coarse_c16", "score_c16", "nearest_c17", "coarse_c17",
             "score_c17"],
-           sorted(nearest, key=lambda r: (-(float(r[4]) if r[4] else -1.0), r[0])))
-    if ranked:
+           [row for _, row in sorted(nearest, key=lambda kr: (-kr[0], kr[1][0]))])
+    sheet = paths.qc / "overlap_pairs.png"
+    if not ranked:
+        sheet.unlink(missing_ok=True)               # a sheet of an earlier run would show pairs this run did not score
+    else:
         _pairs_sheet([(_kind(ids[i], ids[j], c17_set), ids[i], ids[j], sc, float(full[i, j]))
-                      for (i, j), sc in ranked[:SHEET_MAX]], sources, paths.qc / "overlap_pairs.png")
+                      for (i, j), sc in ranked[:SHEET_MAX]], sources, sheet)
     return {"c16": n16, "c17": len(c17_ids), "c17_missing": missing, "candidates": len(candidates),
             "refined": len(fine), "top_score_other": max(others) if others else None}
