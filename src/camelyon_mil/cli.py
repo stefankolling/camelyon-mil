@@ -133,6 +133,9 @@ def build_parser() -> argparse.ArgumentParser:
                                              "contribution map and a tile gallery per CAMELYON16 test slide, and the "
                                              "morphology clusters (writes runs/explain/; label-free)")
     em.add_argument("--arm", choices=["M"], default="M", help="SAP §7.7 explains model M only")
+    sub.add_parser("explain-eval", help="after stamp 2 and `cm evaluate`: download the CAMELYON16 test annotations of "
+                                        "the positive slides (network), then the localisation, the deletion test and "
+                                        "the error-review sheets (writes runs/explain/)")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
                                       "OpenTimestamps (sends one SHA-256 to the public calendars)")
@@ -623,6 +626,22 @@ def _main(argv: list[str] | None) -> int:
             return 1
         res = explain.run(paths, args.arm)
         print(f"{res['slides']} slides; clusters from {res['cluster_tiles']} tiles, sizes {res['cluster_sizes']}")
+        print(f"wrote {explain.explain_dir(paths)}/")
+        return 0
+    if args.cmd == "explain-eval":
+        from . import evaluate, explain
+        try:
+            evaluate.check_stamp2(paths)
+            res = explain.run_eval(paths)
+        except evaluate.EvaluationError as e:
+            print("cm explain-eval: " + " ".join(str(e).split()), file=sys.stderr)
+            return 1
+        loc, dele, err = res["localisation"], res["deletion"], res["error_review"]
+        print(f"localisation: {loc['n_scored']} of {loc['n_positive']} positive slides scored, tile AUC median "
+              f"{loc['median']:.3f} (IQR {loc['q1']:.3f} to {loc['q3']:.3f}); {len(loc['no_tumour_tile'])} with no "
+              f"tumour tile, {len(loc['annotation_missing'])} without an annotation")
+        print(f"deletion test: {dele['n_slides']} true-positive slides")
+        print(f"error review: {err['false_negatives']} false negatives, {err['false_positives']} false positives")
         print(f"wrote {explain.explain_dir(paths)}/")
         return 0
     if args.cmd == "data-report":

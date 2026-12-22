@@ -140,3 +140,12 @@ CLUSTER_N_INIT = 10        # §7.7: k-means restarts (seed MASTER_SEED)
 CLUSTER_TOP_FRACTION = 0.01   # §7.7: the top 1 % contributing tiles of each CAMELYON16 test slide
 CLUSTER_EXAMPLES = 6       # §7.7: the tiles closest to each centroid shown
 MAP_ALPHA = 0.55           # contribution maps: opacity of the coloured tiles over the thumbnail
+
+# Label-based checks of the explanations (SAP §7.7)
+TUMOUR_TILE_FRACTION = 0.5     # §7.7: a tile is tumour if at least this share of its area is in tumour polygons
+EXCLUDED_TILE_FRACTION = 0.5   # §7.7: a tile at least this share inside exclusion polygons is left out
+DELETION_TOP_K = (1, 5, 20)    # §7.7: deletion test, the top k tiles removed
+DELETION_TOP_FRACTION = (0.01, 0.05)   # §7.7: deletion test, the top 1 % and 5 % (ceil) removed
+DELETION_RANDOM_DRAWS = 100    # §7.7: random baseline, draws per case (rng seeded with MASTER_SEED and the slide)
+ERROR_CATEGORIES = ("germinal centre", "sinus histiocytes", "capsule or fat", "artefact", "very small deposit",
+                    "other")   # §7.7, D14: the author's categories for the false negatives and positives
