@@ -78,6 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
                             "compare the masks; the rows record each file's mask_method")
     qa = sub.add_parser("qc-augment", help="gallery: raw, Macenko and HED views for one slide")
     qa.add_argument("slide_id", nargs="?", default="tumor_108")
+    pr = sub.add_parser("probe", help="before extraction: each slide's metadata, and for c17 its tissue-mask level "
+                                      "(about 1 %% of the file; data/qc/probe/<set>/)")
+    pr.add_argument("--set", choices=["c16", "c17"], required=True)
+    pr.add_argument("--only", nargs="+", default=None)
+    pr.add_argument("--jobs", type=int, default=4, help="slides probed at a time")
     return ap
 
 
@@ -265,6 +270,24 @@ def _extract(args, parser, paths) -> int:
     return 0 if summary.failed == 0 else 1
 
 
+def _probe(args, parser, paths) -> int:
+    """`cm probe`, run under the set's lock: 0 if every slide is probed, 1 if some failed (failures.csv), 3 if the
+    network went away (the same command resumes)."""
+    from .manifest import read_records
+    from .probe import probe_dir, run_probe
+    records = [r for r in read_records(paths.manifest) if r.dataset == args.set]
+    if args.only:
+        if unknown := sorted(set(args.only) - {r.slide_id for r in records}):
+            parser.error(f"not {args.set} slides: {', '.join(unknown)}")
+        records = [r for r in records if r.slide_id in set(args.only)]
+    log = _logger(paths.logs / f"probe-{args.set}.log")
+    with _forward_package_logs(log):
+        s = run_probe(records, probe_dir(paths, args.set), coarse=args.set == "c17", jobs=args.jobs, log=log)
+    log(f"probe {args.set}: done {s.done}, skipped {s.skipped}, failed {s.failed}"
+        + (", stopped: no network" if s.stopped else ""))
+    return 3 if s.stopped else (1 if s.failed else 0)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -286,6 +309,14 @@ def main(argv: list[str] | None = None) -> int:
                 return _extract(args, parser, paths)
         except AlreadyRunning as e:
             print(f"cm extract: {e}", file=sys.stderr)
+            return 2
+
+    if args.cmd == "probe":
+        try:
+            with _single_instance(paths.logs / f"probe-{args.set}.lock", f"cm probe --set {args.set}"):
+                return _probe(args, parser, paths)
+        except AlreadyRunning as e:
+            print(f"cm probe: {e}", file=sys.stderr)
             return 2
 
     if args.cmd == "smoke":

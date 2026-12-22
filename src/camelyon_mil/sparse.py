@@ -510,3 +510,46 @@ def fetch_sparse(url: str, dest: Path, *, expected_md5: str | None = None, expec
     log.info("%s: fetched %.1f%% of %.2f GB in %d ranges (%d partial tiles completed)", dest.name, 100 * fraction,
              size / 1e9, remote.n_requests, sum(completed))
     return dest
+
+
+def fetch_coarse(url: str, part: Path, *, expected_size: int | None = None, coarse: bool = True,
+                 cancel: threading.Event | None = None, policy: NetPolicy | None = None, n_streams: int = 4,
+                 max_gap: int = 64 * KIB) -> tuple[RemoteFile, TiffLayout, str | None]:
+    """Fetch into `part` (created here, of the object's size; a file there is replaced) the slide's TIFF metadata
+    and, with coarse, every page from the tissue-mask level down, whole: what probe.py reads. Returns the RemoteFile
+    (bytes fetched, requests, ETag), the layout, and why the coarse pages were not fetched (None if they were, or
+    were not asked for).
+
+    Unlike fetch_sparse it completes no partial tile and writes no sidecar: tiles of the finer pages are cut by the
+    1 MiB metadata blocks, so the copy may be read only at the mask level and coarser, and the caller deletes it. It
+    is never handed to extraction. Raises SparseLayoutError if the object is not a TIFF tifffile parses, or OpenSlide
+    cannot open it; fetch errors come out as from fetch_sparse."""
+    part = Path(part)
+    policy = policy or NetPolicy()
+    size, etag = fetch._head(url, policy, () if cancel is None else (cancel,))
+    if expected_size is not None and size != expected_size:
+        raise ValueError(f"{part.name}: the server has {size} bytes, the manifest {expected_size}")
+    part.parent.mkdir(parents=True, exist_ok=True)
+    with fetch._local(part, "create"), open(part, "wb") as f:
+        f.truncate(size)
+    remote = RemoteFile(url, part, size, etag=etag, policy=policy, cancel=cancel)
+    layout = remote_layout(remote)
+    remote.ensure(coalesce(layout.meta_ranges, max_gap), n_streams)
+    if not coarse:
+        return remote, layout, None
+    if (reader := _open(part)) is None:
+        return remote, layout, "no µm/px in the slide metadata"
+    with contextlib.closing(reader):
+        vendor = reader.metadata().get("vendor", "")
+        if vendor not in _SIMPLE_GRID_VENDORS:
+            return remote, layout, f"OpenSlide reads the slide as {vendor!r}, not one of {sorted(_SIMPLE_GRID_VENDORS)}"
+        try:
+            pages = map_levels(reader.level_dimensions, layout, vendor)
+        except SparseLayoutError as e:
+            return remote, layout, str(e)
+        ml = mask_level(reader)
+        w, h = reader.level_dimensions[ml]
+        if w * h > MAX_MASK_LEVEL_PX:
+            return remote, layout, f"the tissue-mask level {ml} is {w} × {h} px: no coarse enough level"
+        remote.ensure(coalesce([r for p in pages[ml:] for r in page_ranges(p)], max_gap), n_streams)
+    return remote, layout, None
