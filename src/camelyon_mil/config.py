@@ -19,6 +19,8 @@ MIN_OBJECT_PX = 64         # specks of fewer mask pixels are removed (after the 
 # Recorded in every feature file; the runner extracts a file made with another method again. Built from every
 # parameter of the mask, so changing one renames the method: "clam_sat8_med7_min64_fill_16um".
 MASK_METHOD = f"clam_sat{round(SAT_THRESHOLD * 255)}_med{MEDIAN_PX}_min{MIN_OBJECT_PX}_fill_{MASK_UM_PER_PX:g}um"
+BLACK_RGB_MAX = 60         # a pixel whose channels are all below this is not slide: absent tiles (CAMELYON17 centres
+#                            0, 1, 3), ink, the scan's edge
 MASK_FRACTION_WARN = 0.6   # the runner warns when the mask covers more of the mask-level image (glass as tissue?)
 BATCH_SIZE = 64            # fixed: MPS recompiles for every new input shape
 REGION_TILES = 8           # region edge in tiles, read in one go

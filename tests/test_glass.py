@@ -65,6 +65,41 @@ def test_tinted_glass_is_flagged_and_the_guard_finds_the_tissue_again():
     assert guard.mean() < 0.4 and (guard & truth).sum() / truth.sum() > 0.8
 
 
+def _padded(img, fraction=0.7):
+    """The image with its left `fraction` black, as an absent-tile slide decodes."""
+    out = img.copy()
+    out[:, : int(img.shape[1] * fraction)] = 0
+    return out
+
+
+def test_black_padding_does_not_hide_tinted_glass():
+    img, _ = _slide((230, 215, 190))
+    base = glass.assess(img, tissue.tissue_mask(img))
+    padded = _padded(img)
+    a = glass.assess(padded, tissue.tissue_mask(padded))
+    assert a["tinted"] and a["flagged"]
+    assert a["glass"] == pytest.approx(base["glass"], abs=1 / 255)
+    assert a["black_fraction"] == pytest.approx(0.7, abs=0.02)
+
+
+def test_black_padding_does_not_dilute_the_mask_fraction():
+    img, _ = _slide((250, 250, 250))
+    padded = _padded(img)
+    slide = padded.max(axis=2) >= config.BLACK_RGB_MAX
+    mask = slide.copy()
+    mask[::2] = False                                  # half of the slide pixels, none of the black
+    a = glass.assess(padded, mask)
+    assert not a["tinted"] and a["glass"] < config.SAT_THRESHOLD
+    assert a["mask_fraction"] == pytest.approx(0.5, abs=0.01) and mask.mean() == pytest.approx(0.15, abs=0.01)
+    assert a["black_fraction"] == pytest.approx(0.7, abs=0.02)
+
+
+def test_an_all_black_image_does_not_crash():
+    img = np.zeros((100, 100, 3), np.uint8)
+    a = glass.assess(img, np.zeros((100, 100), bool))
+    assert a["black_fraction"] == 1.0 and not a["tinted"]
+
+
 def test_a_large_mask_is_flagged_even_on_clear_glass():
     img = synthetic_he(400, 400, seed=7)
     mask = np.ones(img.shape[:2], bool)                   # as on a slide that is mostly tissue
@@ -97,6 +132,7 @@ def test_run_writes_the_table_and_the_sheet(tmp_path):
     assert res["c17_missing"] == ["patient_002_node_0"]
     t = table["test_116"]
     assert t["flagged"] == "True" and t["tinted"] == "True"
+    assert list(t)[3:6] == ["glass", "mask_fraction", "black_fraction"] and float(t["black_fraction"]) == 0.0
     assert float(t["recall"]) > 0.95 and float(t["guard_recall"]) > 0.8
     assert float(t["precision"]) < float(t["guard_precision"])
     c = table["patient_000_node_0"]

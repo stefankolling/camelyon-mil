@@ -5,6 +5,11 @@ The mask keeps the pixels whose median-filtered saturation exceeds SAT_THRESHOLD
 whole image. A slide's glass level is the most common median-filtered saturation (the mode of a 255-bin histogram):
 on a slide that is mostly glass, that is the glass.
 
+Black padding is not slide: CAMELYON17 centres 0, 1 and 3 store only the scanned regions, and their absent tiles decode
+as black (saturation 0), so the mode would be the padding. The glass level and the mask fraction are therefore measured
+over the slide pixels only (some channel >= BLACK_RGB_MAX); `black_fraction` records how much was left out. If nothing
+is slide, all pixels are used. The guard mask needs no change: black has saturation 0 and is never tissue.
+
 Two flags, kept apart in the table:
 - `tinted`: the glass level reaches SAT_THRESHOLD. This is the glass problem itself.
 - `flagged`: tinted, or the mask covers more than MASK_FRACTION_WARN of the image. A slide that is mostly tissue is
@@ -27,7 +32,7 @@ from PIL import Image, ImageDraw
 from scipy import ndimage
 from skimage.color import rgb2hsv
 
-from .config import MASK_FRACTION_WARN, MEDIAN_PX, SAT_THRESHOLD, Paths
+from .config import BLACK_RGB_MAX, MASK_FRACTION_WARN, MEDIAN_PX, SAT_THRESHOLD, Paths
 from .features import feature_files
 from .manifest import read_records
 from .probe import is_probed, load_image, probe_dir
@@ -38,8 +43,8 @@ from .tissue import tissue_mask
 BINS = 255
 CELL = 260                 # a sheet panel's edge, in pixels
 LABEL_H = 16               # the label strip above each sheet row
-COLUMNS = ["dataset", "slide_id", "center", "glass", "mask_fraction", "flagged", "tinted", "guard_threshold",
-           "guard_mask_fraction", "dice", "precision", "recall", "guard_dice", "guard_precision", "guard_recall"]
+COLUMNS = ["dataset", "slide_id", "center", "glass", "mask_fraction", "black_fraction", "flagged", "tinted",
+           "guard_threshold", "guard_mask_fraction", "dice", "precision", "recall", "guard_dice", "guard_precision", "guard_recall"]
 AGREEMENT = ["dice", "precision", "recall", "guard_dice", "guard_precision", "guard_recall"]
 
 
@@ -59,13 +64,17 @@ def guard_threshold(level: float) -> float:
 
 
 def assess(thumb: np.ndarray, mask: np.ndarray) -> dict:
-    """The glass measures of one slide. guard_mask is computed only for a tinted slide (else None)."""
-    level = glass_level(median_saturation(thumb))
-    fraction = float(mask.mean())
+    """The glass measures of one slide, over its non-black pixels (see the module docstring); black_fraction is the
+    share left out. guard_mask is computed only for a tinted slide (else None)."""
+    slide = thumb.max(axis=2) >= BLACK_RGB_MAX
+    keep = slide if slide.any() else np.ones_like(slide)
+    level = glass_level(median_saturation(thumb)[keep])
+    fraction = float(mask[keep].mean())
     tinted = level >= SAT_THRESHOLD
     flagged = tinted or fraction > MASK_FRACTION_WARN
     t = guard_threshold(level)                 # SAT_THRESHOLD when the glass is clear
-    return {"glass": level, "mask_fraction": fraction, "flagged": flagged, "tinted": tinted,
+    return {"glass": level, "mask_fraction": fraction,
+            "black_fraction": float(1 - slide.mean()), "flagged": flagged, "tinted": tinted,
             "guard_threshold": t, "guard_mask": tissue_mask(thumb, sat_threshold=t) if tinted else None}
 
 
@@ -99,7 +108,8 @@ def _one(job: tuple[str, str, int, str, str]) -> tuple[dict, list[np.ndarray | N
         thumb, mask = load_image(Path(source), sid)
     a = assess(thumb, mask)
     row = {"dataset": dataset, "slide_id": sid, "center": center, "glass": round(a["glass"], 4),
-           "mask_fraction": round(a["mask_fraction"], 4), "flagged": a["flagged"], "tinted": a["tinted"],
+           "mask_fraction": round(a["mask_fraction"], 4),
+           "black_fraction": round(a["black_fraction"], 4), "flagged": a["flagged"], "tinted": a["tinted"],
            "guard_threshold": round(a["guard_threshold"], 4), "guard_mask_fraction": ""}
     row.update(dict.fromkeys(AGREEMENT, ""))
     if not a["flagged"]:
