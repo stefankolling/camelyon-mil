@@ -23,15 +23,17 @@ FIELDS = ("vendor", "manufacturer", "mpp", "software", "tiff_software", "derivat
 MPP_REL_TOL = 0.01        # two centres' µm/px count as equal within 1 %
 
 
-_SOURCE_FILENAME = re.compile(r'sourceFilename\s*=\s*(?:"[^"]*"?|[^\s,"]*)')
-_QUOTED_FILE = re.compile(r'"[^"]*\.\w{1,5}"')
+# the key, the separators cases.CASE_PATTERN accepts (up to 6 characters that are not letters or digits, here without
+# the quote), then its value: quoted (possibly cut off), or unquoted up to a space, comma or quote
+_SOURCE_FILENAME = re.compile(r'sourceFilename[^A-Za-z0-9"]{0,6}(?:"[^"]*"?|[^\s,"]*)')
 
 
 def _derivation(value: str) -> str:
-    """The converter's derivation text without the slide's own file name: `sourceFilename = "<name>"` and any other
-    quoted file name are removed. The name is unique per slide and holds a pathology case number (an accession
-    number, which does not belong in data/qc or the report); what stays is the converter and its settings."""
-    value = _QUOTED_FILE.sub("", _SOURCE_FILENAME.sub("", value))
+    """The converter's derivation text without the slide's own file name: the value of the `sourceFilename` key
+    (quoted, unquoted or cut off) is removed; any other quoted value, such as a version, stays. The name is unique
+    per slide and holds a pathology case number (an accession number, which does not belong in data/qc or the report);
+    what stays is the converter and its settings."""
+    value = _SOURCE_FILENAME.sub("", value)
     return re.sub(r"\s+", " ", value).strip(" ,;-")
 
 

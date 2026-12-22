@@ -47,7 +47,18 @@ def test_the_derivation_loses_the_source_file_name_and_slides_differing_only_in_
     assert "XY99" not in hospitals.signature(unterminated)["derivation"]
     other = info("n")
     other["metadata"]["philips.DICOM_DERIVATION_DESCRIPTION"] = 'tool=a, "scan_001.tif", v=2'
-    assert hospitals.signature(other)["derivation"] == "tool=a, , v=2"
+    assert hospitals.signature(other)["derivation"] == 'tool=a, "scan_001.tif", v=2'   # only the source file name goes
+
+
+def test_a_quoted_version_string_stays_in_the_derivation_and_a_differing_one_shows():
+    def info(version, name):
+        i = _info("a", "c16", 0, "3D Histech", 0.243094, "aaa")
+        i["metadata"]["philips.DICOM_DERIVATION_DESCRIPTION"] = f'tool="{version}", sourceFilename: "{name}"'
+        return i
+    a, b = hospitals.signature(info("1.8", "XY99-12345 - 1.tif")), hospitals.signature(info("1.8", "QQ1_2.ntf"))
+    c = hospitals.signature(info("1.9", "QQ1_2.ntf"))
+    assert a["derivation"] == b["derivation"] == 'tool="1.8"'
+    assert c["derivation"] == 'tool="1.9"' != a["derivation"]
 
 
 def test_signature_reads_the_fields_and_tolerates_a_slide_openslide_could_not_open():
