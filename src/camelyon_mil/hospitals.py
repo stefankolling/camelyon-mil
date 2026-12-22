@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -20,6 +21,18 @@ from .probe import probe_dir
 FIELDS = ("vendor", "manufacturer", "mpp", "software", "tiff_software", "derivation", "compression_ratio",
           "tile", "compression", "jpegtables", "levels")
 MPP_REL_TOL = 0.01        # two centres' µm/px count as equal within 1 %
+
+
+_SOURCE_FILENAME = re.compile(r'sourceFilename\s*=\s*(?:"[^"]*"?|[^\s,"]*)')
+_QUOTED_FILE = re.compile(r'"[^"]*\.\w{1,5}"')
+
+
+def _derivation(value: str) -> str:
+    """The converter's derivation text without the slide's own file name: `sourceFilename = "<name>"` and any other
+    quoted file name are removed. The name is unique per slide and holds a pathology case number (an accession
+    number, which does not belong in data/qc or the report); what stays is the converter and its settings."""
+    value = _QUOTED_FILE.sub("", _SOURCE_FILENAME.sub("", value))
+    return re.sub(r"\s+", " ", value).strip(" ,;-")
 
 
 def signature(info: dict) -> dict[str, str]:
@@ -32,7 +45,7 @@ def signature(info: dict) -> dict[str, str]:
         "mpp": f"{mpp:.4f}" if mpp else "",
         "software": m.get("philips.DICOM_SOFTWARE_VERSIONS", ""),
         "tiff_software": m.get("tiff.Software", ""),
-        "derivation": m.get("philips.DICOM_DERIVATION_DESCRIPTION", ""),
+        "derivation": _derivation(m.get("philips.DICOM_DERIVATION_DESCRIPTION", "")),
         "compression_ratio": m.get("philips.DICOM_LOSSY_IMAGE_COMPRESSION_RATIO", ""),
         "tile": "x".join(str(v) for v in p0["tile"]) if p0.get("tile") else "",
         "compression": str(p0["compression"]) if "compression" in p0 else "",

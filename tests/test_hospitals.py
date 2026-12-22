@@ -32,6 +32,24 @@ def paths(tmp_path):
     return p
 
 
+def test_the_derivation_loses_the_source_file_name_and_slides_differing_only_in_it_agree():
+    def info(name):
+        i = _info("a", "c16", 0, "3D Histech", 0.243094, "aaa")
+        i["metadata"]["philips.DICOM_DERIVATION_DESCRIPTION"] = (
+            f'use-BigTIFF=1,Compression=JPEG-sourceFilename="{name}"')
+        return i
+    a = hospitals.signature(info("XY99-12345 - 2011-01-01 10.00.00.0001"))
+    b = hospitals.signature(info("QQ1_2 (x).ntf"))
+    assert a["derivation"] == b["derivation"] == "use-BigTIFF=1,Compression=JPEG"
+    assert "XY99" not in str(a) and "sourceFilename" not in str(a)
+    unterminated = info('XY99-12345')
+    unterminated["metadata"]["philips.DICOM_DERIVATION_DESCRIPTION"] += "no end"
+    assert "XY99" not in hospitals.signature(unterminated)["derivation"]
+    other = info("n")
+    other["metadata"]["philips.DICOM_DERIVATION_DESCRIPTION"] = 'tool=a, "scan_001.tif", v=2'
+    assert hospitals.signature(other)["derivation"] == "tool=a, , v=2"
+
+
 def test_signature_reads_the_fields_and_tolerates_a_slide_openslide_could_not_open():
     s = hospitals.signature(_info("a", "c16", 0, "3D Histech", 0.243094, "aaa"))
     assert s["manufacturer"] == "3D Histech" and s["mpp"] == "0.2431" and s["jpegtables"] == "aaa"
