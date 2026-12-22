@@ -4,8 +4,10 @@
 # Usage, next to a running `cm extract --set <set>`:
 #   docs/notes/power_guard.sh [LOW %=20] [HIGH %=45] [MAXPAUSE s=1500] [SET=c16]
 # The M5 Max's charger falls about 8 W short under full GPU load (docs/pilot-report.md, Operations).
-# - The PID is the one `cm extract` writes into its lock, data/logs/extract-<set>.lock. It must be alive and a
-#   python process running `extract`, so a wrapper (caffeinate, time, uv, zsh -c) or a reused PID is never stopped.
+# - The PID is the one `cm extract` writes into its lock, data/logs/extract-<set>.lock. The lock must be held (a run
+#   killed with -9 leaves its PID in the file, unlocked), and the PID alive and a python process running `extract`,
+#   so a wrapper (caffeinate, time, uv, zsh -c) or a reused PID is never stopped. The lock check takes the lock for
+#   an instant if it is free, and releases it at once.
 # - MAXPAUSE stays at or below 1500 s. The downloader gives up after an outage of 1800 s (config.NET_MAX_OUTAGE_S),
 #   timed on a monotonic clock, and that clock runs on while the process is stopped. A pause that lands inside an
 #   outage counts against it; a pause of over 1800 s would stop the run at the next network error (cleanly: the
@@ -21,6 +23,19 @@ PID=$(head -1 $LOCK 2>/dev/null | tr -dc 0-9)
 if [[ -z $PID ]] || ! kill -0 $PID 2>/dev/null; then
   echo "no running cm extract --set $SET: no live PID in $LOCK"; exit 1
 fi
+python3 -c 'import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+fcntl.flock(fd, fcntl.LOCK_UN)
+sys.exit(3)' $LOCK
+case $? in   # 0: held by a run; 3: free, so the PID in it is stale
+  0) ;;
+  3) echo "no running cm extract --set $SET (stale lock file: $LOCK is not locked; pid $PID)"; exit 1 ;;
+  *) echo "cannot check the lock on $LOCK"; exit 1 ;;
+esac
 if [[ $(ps -o comm= -p $PID) != *python* || $(ps -o args= -p $PID) != *extract* ]]; then
   echo "pid $PID in $LOCK is not a python process running cm extract: $(ps -o args= -p $PID)"; exit 1
 fi
