@@ -150,6 +150,8 @@ The pilot took the first 8 `normal_` and the first 8 `tumor_` slides, and all of
 | test (both) | 129 | 12,958 | 1,922,456 | 4.8 | 111.4 | 15.1 % | 45.6 | 0.17 |
 | **all** | **399** | **13,224** | **5,694,812** | **30.2** | **52.4** | **14.2 %** | **101.2** | **0.15** |
 
+`uv run python docs/notes/full_run_numbers.py` reproduces this table from the feature files.
+
 - **Training slides run at about 41 tiles/s** because each tile is encoded 5 times (the original and 4 HED views). Test slides run at about 111 tiles/s, with no views.
 - **Test slides carry their JPEG tiles,** for the demo and the heatmaps, so they take 45.6 of the 101 GB.
 - **The extremes:** test_069 has the most tiles (61,695) and normal_042 the fewest (332).

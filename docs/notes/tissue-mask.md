@@ -127,7 +127,7 @@ drew each tile one pixel larger).
 lesions are excluded, none on the pilot: small tumour annotations lying wholly inside a larger exclusion
 (tumor_088: 1; tumor_110: 2). The challenge's reference masks disagree on them. tumor_088's mask erases its one:
 all of it carries the label that mask gives exclusions. tumor_110's mask keeps both as tumour (92.8 % and 84.6 %
-of their pixels, read at 16× downsampling). So the rule here is the conservative one: such a lesion is tumour,
+of their pixels, read at 16× downsampling; `docs/notes/reference_mask_nesting.py`). So the rule here is the conservative one: such a lesion is tumour,
 and fails the criterion when no kept tile touches its own outline. The tumour area and its % in tiles still
 subtract every exclusion. With the exclusions ignored, all three lie entirely in kept tiles, so the criterion is
 met: 0 missed, 0 unmeasured, 0 excluded ones untouched. The classes were added after the run and computed
