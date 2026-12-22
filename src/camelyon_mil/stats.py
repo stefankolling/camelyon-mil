@@ -11,6 +11,8 @@ import numpy as np
 from scipy import stats as _sps
 from statsmodels.nonparametric.smoothers_lowess import lowess
 
+from .config import FLAG_SPECIFICITY, LOWESS_FRAC, TRIAGE_SENSITIVITY, UNDEFINED_FLAG_FRACTION
+
 
 @dataclass(frozen=True)
 class BootResult:
@@ -18,7 +20,7 @@ class BootResult:
     lo: float
     hi: float
     n_undefined: int  # resamples where stat was nan, left out
-    flagged: bool  # n_undefined / len(index_sets) > 0.01
+    flagged: bool  # n_undefined / len(index_sets) > UNDEFINED_FLAG_FRACTION (0.01)
 
 
 @dataclass(frozen=True)
@@ -125,11 +127,11 @@ def bootstrap(stat: Callable[..., float], index_sets: Sequence[np.ndarray], *arr
     defined = vals[~np.isnan(vals)]
     n_undefined = len(vals) - len(defined)
     lo, hi = percentile_ci(defined) if len(defined) else (math.nan, math.nan)
-    flagged = n_undefined / len(index_sets) > 0.01 if len(index_sets) else False
+    flagged = n_undefined / len(index_sets) > UNDEFINED_FLAG_FRACTION if len(index_sets) else False
     return BootResult(point, lo, hi, n_undefined, flagged)
 
 
-def triage_threshold(y, p, sensitivity: float = 0.95) -> float:
+def triage_threshold(y, p, sensitivity: float = TRIAGE_SENSITIVITY) -> float:
     """Highest t at which at least ceil(sensitivity * n_pos) positives score >= t."""
     y, p = _arrays(y, p)
     pos = np.sort(p[y == 1])[::-1]
@@ -139,7 +141,7 @@ def triage_threshold(y, p, sensitivity: float = 0.95) -> float:
     return float(pos[k - 1])
 
 
-def flagging_threshold(y, p, specificity: float = 0.95) -> float:
+def flagging_threshold(y, p, specificity: float = FLAG_SPECIFICITY) -> float:
     """Lowest t at which at least ceil(specificity * n_neg) negatives score below t."""
     y, p = _arrays(y, p)
     neg = np.sort(p[y == 0])
@@ -271,10 +273,10 @@ def calibration(y, p) -> dict:
 
 
 def lowess_curve(y, p, grid) -> np.ndarray:
-    """statsmodels lowess (frac=0.75, it=0), interpolated on grid; nan outside the range of p."""
+    """statsmodels lowess (frac=LOWESS_FRAC, 0.75; it=0), interpolated on grid; nan outside the range of p."""
     y, p = _arrays(y, p)
     grid = np.asarray(grid, dtype=float)
-    fit = lowess(y, p, frac=0.75, it=0, return_sorted=True)
+    fit = lowess(y, p, frac=LOWESS_FRAC, it=0, return_sorted=True)
     out = np.interp(grid, fit[:, 0], fit[:, 1])
     out[(grid < p.min()) | (grid > p.max())] = math.nan
     return out

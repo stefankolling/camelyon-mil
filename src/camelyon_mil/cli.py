@@ -117,6 +117,18 @@ def build_parser() -> argparse.ArgumentParser:
         q.add_argument("--arm", choices=arms, required=True)
         q.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto")
         q.add_argument("--force", action="store_true", help="overwrite the existing outputs")
+    sub.add_parser("frozen-files", help="list the files stamp 2 freezes, one path per line: every arm's models, "
+                                        "thresholds and adaptation files, and the predictions (refuses an incomplete "
+                                        "arm); for `cm stamp stamp2 $(cm frozen-files)`")
+    ev = sub.add_parser("evaluate", help="the SAP's evaluation, once, after stamp 2: the gate, then H1, H2 and every "
+                                         "analysis (writes runs/results/)")
+    ev.add_argument("--allow-code-change", metavar="REASON", default=None,
+                    help="run although evaluate.py or stats.py differ from stamp 2's commit; recorded as a deviation")
+    ev.add_argument("--n-boot", type=int, default=None,
+                    help="bootstrap resamples (default: the SAP's 10,000); for tests and dry runs only, and recorded")
+    ev.add_argument("--force", metavar="REASON", default=None,
+                    help="run again over runs/results/results.json: the earlier results are kept and the rerun "
+                         "recorded with its reason")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
                                       "OpenTimestamps (sends one SHA-256 to the public calendars)")
@@ -578,6 +590,26 @@ def _main(argv: list[str] | None) -> int:
         return 0
     if args.cmd in ("adapt", "predict"):
         return _adapt_predict(args, paths)
+    if args.cmd == "frozen-files":
+        from . import evaluate
+        if problems := evaluate.check_frozen(paths):
+            print("cm frozen-files: " + "; ".join(" ".join(p.split()) for p in problems), file=sys.stderr)
+            return 1
+        print("\n".join(evaluate.frozen_files(paths)))
+        return 0
+    if args.cmd == "evaluate":
+        from . import evaluate
+        try:
+            results = evaluate.run(paths, allow_code_change=args.allow_code_change,
+                                   n_boot=evaluate.N_BOOT if args.n_boot is None else args.n_boot,
+                                   rerun_reason=args.force)
+        except evaluate.EvaluationError as e:
+            print("cm evaluate: " + " ".join(str(e).split()), file=sys.stderr)
+            return 1
+        print("\n".join(evaluate.decision_lines(results)))
+        out = paths.runs / "results"
+        print(f"wrote {out / 'results.json'} and {out / 'tables'}/")
+        return 0
     if args.cmd == "data-report":
         from .validation import write_report
         print(f"wrote {write_report(paths)}")

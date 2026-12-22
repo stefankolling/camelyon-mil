@@ -55,6 +55,19 @@ MIN_EPOCHS = 50            # §6.3: never stop before
 FT_EPOCHS = 10             # §6.6: fine-tuning epochs on the adaptation set
 FT_LR = 1e-4               # §6.6
 
+# The analysis (SAP §4, §6.5, §7)
+TRIAGE_SENSITIVITY = 0.95  # §6.5: triage, the highest threshold with >= 95 % sensitivity
+FLAG_SPECIFICITY = 0.95    # §6.5: flagging, the lowest threshold with >= 95 % specificity
+H1_ANCHOR = 0.884          # §2.2, §7.2: the best pathologist under time pressure; H1 met if the lower bound is above
+H2_ANCHOR = 0.810          # §2.2, §7.2: the mean of the 11 pathologists; H2 met if the lower bound is above
+N_BOOT = 10_000            # §4.1: percentile bootstrap resamples
+BOOT_SEED = 1              # §4.1: one set of resample indices per analysis set, seed 1
+UNDEFINED_FLAG_FRACTION = 0.01   # §4.1: an interval is flagged if more resamples than this are left out
+H2_CENTRES = (1, 3, 4)     # §3.2, §7.2: the CAMELYON17 hospitals that contributed nothing to CAMELYON16
+H2_ALT_CENTRES = ((0, 3, 4), (0, 1, 4))   # §7.4 (5): the new hospitals if Radboud is centre 1, or centre 3
+LOWESS_FRAC = 0.75         # §7.3 (2): R's loess span default, as in Van Calster's val.prob.ci.2
+TEST_116 = "test_116"      # §7.4 (6): H1 also without the test slide that shares a case with a training slide
+
 PHIKON_REPO = "owkin/phikon-v2"
 PHIKON_REVISION = "2ae989a9c40cffaa27f0a6cb29cc94d1d6f9a5fd"
 

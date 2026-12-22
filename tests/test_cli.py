@@ -1,5 +1,6 @@
 import csv
 import functools
+import json
 import logging
 import os
 import re
@@ -12,8 +13,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 import tifffile
+from helpers import evaluation_root
 
-from camelyon_mil import bucket, cli, config, extract, fetch, manifest, runner, sparse, store
+from camelyon_mil import bucket, cli, config, evaluate, extract, fetch, manifest, runner, sparse, store
 
 
 def test_the_overlap_help_describes_the_registration_score_not_hashes():
@@ -470,3 +472,47 @@ def test_cm_adapt_and_predict_reject_mps_without_mps(tmp_path, monkeypatch, caps
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
     assert cli.main([cmd, "--arm", "A-raw", "--device", "mps"]) == 1
     assert len(capsys.readouterr().err.strip().splitlines()) == 1
+
+
+# --- the commands -------------------------------------------------------------------------------------------------
+
+def test_cm_frozen_files_prints_the_paths_only(tmp_path, monkeypatch, capsys):
+    paths = evaluation_root(tmp_path, make_stamp=False)
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["frozen-files"]) == 0
+    assert capsys.readouterr().out.splitlines() == evaluate.frozen_files(paths)
+
+
+def test_cm_frozen_files_refuses_an_incomplete_arm(tmp_path, monkeypatch, capsys):
+    paths = evaluation_root(tmp_path, make_stamp=False)
+    (paths.runs / "A-mac" / "ft_recal.json").unlink()
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["frozen-files"]) == 1
+    out = capsys.readouterr()
+    assert out.out == "" and "runs/A-mac/ft_recal.json: missing" in out.err
+
+
+def test_cm_evaluate_refuses_before_the_gate_with_one_line(tmp_path, monkeypatch, capsys):
+    paths = evaluation_root(tmp_path, make_stamp=False)
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["evaluate", "--n-boot", "5"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("cm evaluate: ") and err.count("\n") == 1
+
+
+def test_cm_evaluate_runs_once_unless_forced(tmp_path, monkeypatch, capsys):
+    paths = evaluation_root(tmp_path)
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["evaluate", "--n-boot", "5"]) == 0
+    out = capsys.readouterr().out
+    assert "H1" in out and "H2" in out and "results.json" in out
+    first = json.loads((paths.runs / "results" / "results.json").read_text())
+    assert first["rerun"] is False and first["n_boot"] == 5
+    assert cli.main(["evaluate", "--n-boot", "5"]) == 1
+    err = capsys.readouterr().err
+    assert "--force" in err and err.count("\n") == 1
+    assert cli.main(["evaluate", "--n-boot", "5", "--force", "a crash in the report step"]) == 0
+    again = json.loads((paths.runs / "results" / "results.json").read_text())
+    assert again["rerun"] is True and again["rerun_reason"] == "a crash in the report step"
+    assert any(d["sap_section"] == "§3.6" for d in again["deviations"])
+    assert again["previous_results"] and (paths.root / again["previous_results"] / "results.json").exists()
