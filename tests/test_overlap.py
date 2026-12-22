@@ -127,7 +127,8 @@ def test_run_finds_the_rotated_copy_and_only_it(tmp_path):
     for sid, img in c17.items():
         np.savez_compressed(out17 / f"{sid}.npz", thumb=img, mask=tissue.tissue_mask(img))
         (out17 / f"{sid}.json").write_text(json.dumps({"probe_version": probe.PROBE_VERSION, "coarse": True,
-                                                       "thumb": True, "mask_mpp": MPP}))
+                                                       "thumb": True, "mask_mpp": MPP,
+                                                       "mask_method": config.MASK_METHOD}))
     recs = [SlideRecord(s, "c16", "train", 0, s, f"k/{s}", 1, "", "") for s in ("tumor_001", "normal_001")]
     recs += [SlideRecord(s, "c17", "labelled", 0, s[:11], f"k/{s}", 1, "", "") for s in c17]
     manifest.write_records(paths.manifest, recs)
@@ -172,7 +173,8 @@ def _corpus(tmp_path, c16: dict, c17: dict, missing: tuple[str, ...] = ()):
     for sid, img in c17.items():
         np.savez_compressed(out17 / f"{sid}.npz", thumb=img, mask=tissue.tissue_mask(img))
         (out17 / f"{sid}.json").write_text(json.dumps({"probe_version": probe.PROBE_VERSION, "coarse": True,
-                                                       "thumb": True, "mask_mpp": MPP}))
+                                                       "thumb": True, "mask_mpp": MPP,
+                                                       "mask_method": config.MASK_METHOD}))
     recs = [SlideRecord(s, "c16", "train", 0, s, f"k/{s}", 1, "", "") for s in c16]
     recs += [SlideRecord(s, "c17", "labelled", 0, s[:11], f"k/{s}", 1, "", "") for s in (*c17, *missing)]
     manifest.write_records(paths.manifest, recs)
@@ -312,3 +314,15 @@ def test_the_fine_signal_is_signed_float32_and_padded_around_the_stain():
     pad = 3 * int(overlap.BANDPASS_SIGMA_PX) + 2
     assert f.dtype == np.float32 and f.min() < 0 < f.max()
     assert f.shape == (c.shape[0] + 2 * pad, c.shape[1] + 2 * pad)
+
+
+def test_run_refuses_a_probe_image_made_with_another_tissue_mask(tmp_path):
+    import json
+
+    from camelyon_mil import probe
+
+    paths = _corpus(tmp_path, {"normal_001": _layout(2)}, {"patient_000_node_0": _layout(1)})
+    j = paths.qc / "probe" / "c17" / "patient_000_node_0.json"
+    j.write_text(json.dumps({**json.loads(j.read_text()), "mask_method": "clam-v0"}))
+    with pytest.raises(probe.ProbeMaskError, match="clam-v0"):
+        overlap.run(paths, jobs=1)

@@ -83,6 +83,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--set", choices=["c16", "c17"], required=True)
     pr.add_argument("--only", nargs="+", default=None)
     pr.add_argument("--jobs", type=int, default=4, help="slides probed at a time")
+    pr.add_argument("--redo-no-image", action="store_true",
+                    help="probe again the slides whose JSON exists but holds no image (thumb false, a coarse_reason): "
+                         "removes their JSON and npz first (--set c17)")
     sub.add_parser("qc-hospitals", help="check 3: the scanner signature of each centre, and which CAMELYON17 "
                                         "centres match a CAMELYON16 one (needs `cm probe` of both sets)")
     sub.add_parser("qc-overlap", help="check 4: near-duplicate slides across CAMELYON16 and CAMELYON17 "
@@ -305,7 +308,8 @@ def _probe(args, parser, paths) -> int:
         records = [r for r in records if r.slide_id in set(args.only)]
     log = _logger(paths.logs / f"probe-{args.set}.log")
     with _forward_package_logs(log):
-        s = run_probe(records, probe_dir(paths, args.set), coarse=args.set == "c17", jobs=args.jobs, log=log)
+        s = run_probe(records, probe_dir(paths, args.set), coarse=args.set == "c17", jobs=args.jobs, log=log,
+                      redo_no_image=args.redo_no_image)
     log(f"probe {args.set}: done {s.done}, skipped {s.skipped}, failed {s.failed}"
         + (f", stopped: {s.stop_reason}" if s.stopped else ""))
     return 3 if s.stopped else (1 if s.failed else 0)

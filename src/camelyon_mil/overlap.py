@@ -50,7 +50,7 @@ from scipy.ndimage import gaussian_filter
 from .config import BLACK_RGB_MAX, Paths
 from .features import feature_files
 from .manifest import read_records
-from .probe import is_probed, load_image, probe_dir
+from .probe import check_mask_method, is_probed, load_image, probe_dir
 from .store import read_attrs, read_mask_and_thumbnail
 
 UM_PER_PX = 256.0        # the coarse signal's scale: tissue layout (lymph node sections are mm wide), not cells
@@ -206,6 +206,8 @@ def run(paths: Paths, min_score: float = MIN_SCORE, jobs: int = 4) -> dict:
     out17 = probe_dir(paths, "c17")
     c17 = [r for r in read_records(paths.manifest) if r.dataset == "c17"]
     have = [r for r in c17 if is_probed(out17, r.slide_id, coarse=True) and (out17 / f"{r.slide_id}.npz").exists()]
+    for r in have:
+        check_mask_method(out17, r.slide_id)              # the reader rule for probe images, before any scoring
     have_ids = {r.slide_id for r in have}
     missing = sorted(r.slide_id for r in c17 if r.slide_id not in have_ids)
     patient = {}

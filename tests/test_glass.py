@@ -34,7 +34,8 @@ def _probe(out17, sid, img):
     out17.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out17 / f"{sid}.npz", thumb=img, mask=tissue.tissue_mask(img))
     (out17 / f"{sid}.json").write_text(
-        json.dumps({"probe_version": probe.PROBE_VERSION, "coarse": True, "thumb": True}))
+        json.dumps({"probe_version": probe.PROBE_VERSION, "coarse": True, "thumb": True,
+                    "mask_method": config.MASK_METHOD}))
 
 
 def _table(paths):
@@ -175,4 +176,17 @@ def test_a_feature_file_missing_from_the_manifest_is_named(tmp_path):
     _c16(paths, "test_999", tinted)
     manifest.write_records(paths.manifest, [SlideRecord("test_116", "c16", "test", 1, "test_116", "k", 1, "", "")])
     with pytest.raises(ValueError, match="test_999"):
+        glass.run(paths, jobs=1)
+
+
+def test_glass_refuses_a_probe_image_made_with_another_tissue_mask(tmp_path):
+    paths = config.project_paths(tmp_path)
+    clear, _ = _slide((250, 250, 250))
+    out17 = paths.qc / "probe" / "c17"
+    _probe(out17, "patient_000_node_0", clear)
+    info = json.loads((out17 / "patient_000_node_0.json").read_text())
+    (out17 / "patient_000_node_0.json").write_text(json.dumps({**info, "mask_method": "clam-v0"}))
+    manifest.write_records(paths.manifest, [
+        SlideRecord("patient_000_node_0", "c17", "labelled", 3, "patient_000", "k", 1, "", "")])
+    with pytest.raises(probe.ProbeMaskError, match="clam-v0"):
         glass.run(paths, jobs=1)

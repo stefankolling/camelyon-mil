@@ -55,7 +55,24 @@ def is_probed(out_dir: Path, slide_id: str, coarse: bool) -> bool:
     return not (coarse and info.get("thumb")) or (out_dir / f"{slide_id}.npz").exists()
 
 
+class ProbeMaskError(RuntimeError):
+    """A probe image was made with a tissue mask other than config.MASK_METHOD."""
+
+
+def check_mask_method(out_dir: Path, slide_id: str) -> None:
+    """The reader rule for probe images (spec §4.5, as features.feature_files is for feature files): a slide's probe
+    image is read only if its JSON says it was made with config.MASK_METHOD. Raises ProbeMaskError otherwise; a slide
+    with no image is not checked."""
+    info = json.loads((out_dir / f"{slide_id}.json").read_text())
+    if info.get("thumb") and (method := info.get("mask_method")) != MASK_METHOD:
+        raise ProbeMaskError(f"{out_dir / (slide_id + '.json')}: the probe image was made with tissue mask "
+                             f"{method or 'not recorded'}, not {MASK_METHOD}: probe the slide again "
+                             "(remove its JSON and npz, then `cm probe`)")
+
+
 def load_image(out_dir: Path, slide_id: str) -> tuple[np.ndarray, np.ndarray]:
+    """The probe image and mask of a slide; ProbeMaskError if made with another tissue mask (check_mask_method)."""
+    check_mask_method(out_dir, slide_id)
     with np.load(out_dir / f"{slide_id}.npz") as z:
         return z["thumb"], z["mask"]
 
@@ -142,9 +159,26 @@ class ProbeSummary:
 _BREAKER_ERRORS = (fetch.LocalFileError, fetch.BadResponse, OSError)
 
 
+def drop_no_image(records: list[SlideRecord], out_dir: Path) -> list[str]:
+    """Remove the JSON and npz of every slide of `records` whose coarse probe has no image (`thumb` false and a
+    `coarse_reason`), so that the next run probes it again, e.g. after the layout code that failed on it was fixed.
+    Returns the slide ids."""
+    dropped = []
+    for r in records:
+        try:
+            info = json.loads((out_dir / f"{r.slide_id}.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if info.get("coarse") and not info.get("thumb") and info.get("coarse_reason"):
+            (out_dir / f"{r.slide_id}.json").unlink()
+            (out_dir / f"{r.slide_id}.npz").unlink(missing_ok=True)
+            dropped.append(r.slide_id)
+    return dropped
+
+
 def run_probe(records: list[SlideRecord], out_dir: Path, *, coarse: bool, jobs: int = 4,
               url_for: Callable[[SlideRecord], str] | None = None, policy: fetch.NetPolicy | None = None,
-              log: Callable[[str], None] = print) -> ProbeSummary:
+              log: Callable[[str], None] = print, redo_no_image: bool = False) -> ProbeSummary:
     """Probe every record not probed yet, `jobs` slides at a time, those that failed in the last run last. The
     caller holds the set's lock (as `cm probe` does): leftover sparse copies in out_dir/.parts are removed first.
 
@@ -153,8 +187,13 @@ def run_probe(records: list[SlideRecord], out_dir: Path, *, coarse: bool, jobs: 
     are added. It is written however the run ends. A slide cancelled by a stop was not attempted. A network outage
     over budget, or MAX_CONSECUTIVE_DOWNLOAD_FAILURES bucket or disk errors in a row (_BREAKER_ERRORS; only slides
     not in the previous failures.csv count, and only their successes reset the count), stops the run. Slides done
-    are skipped, so the same command resumes."""
+    are skipped, so the same command resumes.
+
+    redo_no_image (`--redo-no-image`, coarse probes): first drop_no_image, so that the slides whose JSON exists but
+    holds no image (`thumb` false, a `coarse_reason`) are probed again."""
     shutil.rmtree(out_dir / ".parts", ignore_errors=True)
+    if redo_no_image and coarse and (dropped := drop_no_image(records, out_dir)):
+        log(f"--redo-no-image: probing {len(dropped)} slides again that had no image")
     previous = _read_failures(out_dir / "failures.csv", log)
     todo = sorted((r for r in records if not is_probed(out_dir, r.slide_id, coarse)),
                   key=lambda r: r.slide_id in previous)           # stable: the slides never tried come first
@@ -233,8 +272,8 @@ def run_probe(records: list[SlideRecord], out_dir: Path, *, coarse: bool, jobs: 
                 + f"  [{done + len(run_failures)}/{len(todo)}]")
         log_stop()                                # before failures.csv is written: a full disk keeps the reason
     except BaseException:
-        cancel.set()
-        log_stop()                              # e.g. Ctrl-C: the threads stop at their next block
+        cancel.set()                            # e.g. Ctrl-C: the threads stop at their next block
+        log_stop()
         ex.shutdown(wait=True, cancel_futures=True)
         for fut, r in futs.items():               # what finished meanwhile was attempted
             if fut.done() and not fut.cancelled() and (e := fut.exception()) is not None \

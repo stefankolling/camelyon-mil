@@ -35,7 +35,7 @@ from skimage.color import rgb2hsv
 from .config import BLACK_RGB_MAX, MASK_FRACTION_WARN, MEDIAN_PX, SAT_THRESHOLD, Paths
 from .features import feature_files
 from .manifest import read_records
-from .probe import is_probed, load_image, probe_dir
+from .probe import check_mask_method, is_probed, load_image, probe_dir
 from .qc import agreement, load_official_mask
 from .store import read_mask_and_thumbnail
 from .tissue import tissue_mask
@@ -152,7 +152,9 @@ def _sheet(flagged: list[tuple[dict, list[np.ndarray | None]]], out_png: Path) -
 def run(paths: Paths, jobs: int = 4) -> dict:
     """Every CAMELYON16 feature file and every CAMELYON17 probe image. Writes data/qc/glass.csv and, for the flagged
     slides, data/qc/glass_flagged.png (image | current mask | guard mask, what a mask leaves out dimmed; a row per
-    slide). Returns {"rows": one dict per slide, "c17_missing": the CAMELYON17 slides with no probe image}."""
+    slide). A CAMELYON17 probe image made with another tissue mask than config.MASK_METHOD raises
+    probe.ProbeMaskError. Returns {"rows": one dict per slide, "c17_missing": the CAMELYON17 slides with no probe
+    image}."""
     records = sorted(read_records(paths.manifest), key=lambda r: r.slide_id)
     centre = {r.slide_id: r.center for r in records}
     jobs_list = []
@@ -166,6 +168,7 @@ def run(paths: Paths, jobs: int = 4) -> dict:
         if r.dataset != "c17":
             continue
         if is_probed(out17, r.slide_id, coarse=True) and (out17 / f"{r.slide_id}.npz").exists():
+            check_mask_method(out17, r.slide_id)          # the reader rule: before any worker starts
             jobs_list.append(("c17", r.slide_id, r.center, str(out17), ""))
         else:
             missing.append(r.slide_id)

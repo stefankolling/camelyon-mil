@@ -69,6 +69,54 @@ def test_a_level_not_in_jpeg_is_recorded_and_gets_no_image(tmp_path):
     assert not (tmp_path / "p" / "z.npz").exists()
 
 
+def test_redo_no_image_probes_again_only_the_slides_whose_json_holds_no_image(src, tmp_path):
+    zsrc = write_pyramid_tiff(tmp_path / "z.tif", synthetic_he(1536, 2048, seed=2), 0.25, compression="zlib")
+    out = tmp_path / "p"
+    good, zl = _rec("good", src.stat().st_size), _rec("zl", zsrc.stat().st_size)
+    with serve_file(src) as (url, st), serve_file(zsrc) as (zurl, zst):
+        urls = {"good": url, "zl": zurl}
+
+        def run(**kw):
+            return probe.run_probe([good, zl], out, coarse=True, jobs=1, url_for=lambda r: urls[r.slide_id],
+                                   log=lambda m: None, **kw)
+        assert run().done == 2
+        gets, zgets = st.gets, zst.gets
+        assert (run().done, st.gets, zst.gets) == (0, gets, zgets)             # done: skipped, as before
+        s = run(redo_no_image=True)
+        assert (s.done, s.skipped, st.gets, zst.gets > zgets) == (1, 1, gets, True)   # only the no-image slide
+    assert probe.is_probed(out, "good", coarse=True) and (out / "good.npz").exists()
+
+
+def test_drop_no_image_leaves_slides_with_an_image_and_metadata_probes(tmp_path):
+    out = tmp_path
+    for sid, body in (("a", {"coarse": True, "thumb": False, "coarse_reason": "compression 8"}),
+                      ("b", {"coarse": True, "thumb": True, "coarse_reason": None}),
+                      ("c", {"coarse": False, "thumb": False, "coarse_reason": None}),
+                      ("d", {"coarse": True, "thumb": False, "coarse_reason": None})):
+        (out / f"{sid}.json").write_text(json.dumps(body))
+    (out / "a.npz").write_bytes(b"x")
+    assert probe.drop_no_image([_rec(s, 1) for s in "abcde"], out) == ["a"]    # "e" has no JSON at all
+    assert sorted(p.name for p in out.iterdir()) == ["b.json", "c.json", "d.json"]
+
+
+def test_cm_probe_has_a_redo_no_image_flag():
+    assert cli.build_parser().parse_args(["probe", "--set", "c17", "--redo-no-image"]).redo_no_image is True
+    assert cli.build_parser().parse_args(["probe", "--set", "c17"]).redo_no_image is False
+
+
+def test_a_probe_image_made_with_another_tissue_mask_is_refused(tmp_path):
+    for sid, method in (("ok", config.MASK_METHOD), ("old", "clam-v0"), ("none", None)):
+        np.savez_compressed(tmp_path / f"{sid}.npz", thumb=np.zeros((4, 4, 3), np.uint8), mask=np.zeros((4, 4), bool))
+        (tmp_path / f"{sid}.json").write_text(json.dumps({"thumb": True, "mask_method": method}))
+    (tmp_path / "noimg.json").write_text(json.dumps({"thumb": False, "mask_method": None}))
+    assert probe.load_image(tmp_path, "ok")[0].shape == (4, 4, 3)
+    probe.check_mask_method(tmp_path, "noimg")                     # no image: nothing to refuse
+    with pytest.raises(probe.ProbeMaskError, match="clam-v0"):
+        probe.load_image(tmp_path, "old")
+    with pytest.raises(probe.ProbeMaskError, match="not recorded"):
+        probe.load_image(tmp_path, "none")
+
+
 def test_run_probe_skips_done_slides_and_keeps_the_failed_ones_row(src, tmp_path):
     out = tmp_path / "p"
     good, bad = _rec("good", src.stat().st_size), _rec("bad", 64)
