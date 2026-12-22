@@ -15,6 +15,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from .cases import CASE_NUMBER
 from .config import Paths
 from .probe import probe_dir
 
@@ -23,17 +24,37 @@ FIELDS = ("vendor", "manufacturer", "mpp", "software", "tiff_software", "derivat
 MPP_REL_TOL = 0.01        # two centres' µm/px count as equal within 1 %
 
 
-# the key, the separators cases.CASE_PATTERN accepts (up to 6 characters that are not letters or digits, here without
-# the quote), then its value: quoted (possibly cut off), or unquoted up to a space, comma or quote
-_SOURCE_FILENAME = re.compile(r'sourceFilename[^A-Za-z0-9"]{0,6}(?:"[^"]*"?|[^\s,"]*)')
+# the key, then up to 6 separator characters that are not letters or digits (as cases.CASE_PATTERN accepts; a quote
+# may be among them)
+_KEY = re.compile(r"sourceFilename(?P<sep>[^A-Za-z0-9]{0,6})")
+_UNQUOTED = re.compile(r"[^\s,\"']*")
+_LEFTOVER_CASE = re.compile(rf"(?<![A-Za-z0-9])(?:{CASE_NUMBER})(?![A-Za-z0-9])")
+CASE_TOKEN = "<case>"
+
+
+def _without_source_filename(value: str) -> str:
+    """Removes each `sourceFilename` key's value: if a quote opened it (in the separator), up to the closing quote or
+    the end of the text (a cut-off value); else up to the next space, comma or quote."""
+    out, pos = [], 0
+    for m in _KEY.finditer(value):
+        if m.start() < pos:
+            continue
+        out.append(value[pos:m.start()])
+        if any(q in m["sep"] for q in "\"'"):
+            close = re.search(r"[\"']", value[m.end():])
+            pos = m.end() + close.end() if close else len(value)
+        else:
+            pos = _UNQUOTED.match(value, m.end()).end()
+    return "".join(out) + value[pos:]
 
 
 def _derivation(value: str) -> str:
     """The converter's derivation text without the slide's own file name: the value of the `sourceFilename` key
-    (quoted, unquoted or cut off) is removed; any other quoted value, such as a version, stays. The name is unique
-    per slide and holds a pathology case number (an accession number, which does not belong in data/qc or the report);
-    what stays is the converter and its settings."""
-    value = _SOURCE_FILENAME.sub("", value)
+    (quoted in any form, unquoted or cut off) is removed; any other quoted value, such as a version, stays. The name is
+    unique per slide and holds a pathology case number (an accession number, which does not belong in data/qc or the
+    report). As a backstop, any text left that looks like a case number (cases.CASE_NUMBER) becomes CASE_TOKEN, so two
+    slides that differ only in it agree. What stays is the converter and its settings."""
+    value = _LEFTOVER_CASE.sub(CASE_TOKEN, _without_source_filename(value))
     return re.sub(r"\s+", " ", value).strip(" ,;-")
 
 

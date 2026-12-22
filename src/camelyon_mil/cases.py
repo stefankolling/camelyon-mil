@@ -26,7 +26,8 @@ from collections import defaultdict
 from .config import Paths
 from .probe import probe_dir
 
-CASE_PATTERN = re.compile(r"sourceFilename[^A-Za-z0-9]{0,6}([A-Za-z]{0,2}\d{2,4}[-_]\d{2,7})")
+CASE_NUMBER = r"[A-Za-z]{0,2}\d{2,4}[-_]\d{2,7}"
+CASE_PATTERN = re.compile(rf"sourceFilename[^A-Za-z0-9]{{0,6}}({CASE_NUMBER})")
 GROUPS = ("c16-train", "c16-test", "c17")
 
 

@@ -61,6 +61,19 @@ def test_a_quoted_version_string_stays_in_the_derivation_and_a_differing_one_sho
     assert c["derivation"] == 'tool="1.9"' != a["derivation"]
 
 
+def test_the_source_file_name_goes_whatever_quotes_surround_the_separator():
+    forms = ['"sourceFilename":"XY99-12345.tif"', 'sourceFilename = ""XY99-12345"',
+             "sourceFilename: 'XY99-12345 - a b'", 'sourceFilename="XY99-12345 - a b',
+             "sourceFilename=XY99-12345 ok", 'sourceFilename="A1-2" sourceFilename="XY99-12345"']
+    for form in forms:
+        got = hospitals._derivation(f'tool="1.8", {form}')
+        assert "XY99" not in got and "12345" not in got, form
+        assert '"1.8"' in got, form
+    a = hospitals._derivation('x sourceFilename="XY99-12345" again XY99-12345')
+    b = hospitals._derivation('x sourceFilename="QQ11-777" again QQ11-777')
+    assert a == b == f"x again {hospitals.CASE_TOKEN}"
+
+
 def test_signature_reads_the_fields_and_tolerates_a_slide_openslide_could_not_open():
     s = hospitals.signature(_info("a", "c16", 0, "3D Histech", 0.243094, "aaa"))
     assert s["manufacturer"] == "3D Histech" and s["mpp"] == "0.2431" and s["jpegtables"] == "aaa"
