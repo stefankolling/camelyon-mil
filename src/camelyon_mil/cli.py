@@ -139,6 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
                                         "the error-review sheets (writes runs/explain/)")
     sub.add_parser("report", help="after `cm evaluate` and the explain commands (and stamp 2): write docs/figures/ and "
                                   "docs/results.md from the result files; a missing input leaves its section out")
+    sub.add_parser("package", help="after stamp 2 (the gate), `cm adapt` and ideally `cm evaluate`: build "
+                                   "release/model-m/ (safetensors, config.json, model card, inference.py); local only")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
                                       "OpenTimestamps (sends one SHA-256 to the public calendars)")
@@ -658,6 +660,15 @@ def _main(argv: list[str] | None) -> int:
             print("cm report: " + " ".join(str(e).split()), file=sys.stderr)
             return 1
         print(f"wrote {res['results_md']} and {len(res['figures'])} figures in {res['results_md'].parent / 'figures'}/")
+        return 0
+    if args.cmd == "package":
+        from . import evaluate, package
+        try:
+            out = package.run(paths)
+        except (evaluate.EvaluationError, FileNotFoundError, ValueError) as e:
+            print("cm package: " + " ".join(str(e).split()), file=sys.stderr)
+            return 1
+        print(f"wrote {out}/ ({len(list(out.iterdir()))} files); not uploaded")
         return 0
     if args.cmd == "data-report":
         from .validation import write_report

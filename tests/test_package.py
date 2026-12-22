@@ -1,0 +1,230 @@
+"""`cm package` (the release): release/model-m/ from a synthetic fold set, results and thresholds under tmp_path.
+inference.py is loaded by file path, and in a subprocess, to prove it stands alone."""
+import ast
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+from camelyon_mil import cli, evaluate, mil, package
+from camelyon_mil.config import PHIKON_REVISION, Paths
+
+N_FOLDS = 3          # the real run has 5; three keep the test fast and prove the general case
+THRESH = {"triage": 0.31, "flagging": 0.77}
+RECAL = {"a": -0.42, "b": 1.37, "method": "logistic", "triage": 0.5, "flagging": 0.9}
+GATE = {"stamp_commit": "c0ffee1234567890c0ffee1234567890c0ffee12", "stamp_created": "x", "code_changed": False,
+        "reason": None, "changes": [], "diffstat": ""}
+
+
+def _est(point, lo, hi, n=129, pos=49):
+    return {"point": point, "lo": lo, "hi": hi, "n_undefined": 0, "flagged": False, "n": n, "n_pos": pos,
+            "n_neg": n - pos}
+
+
+def results_json(h1_met=True, h2_status="tested", h2_met=True):
+    def cell(auc, n, pos):
+        return {"n": n, "n_pos": pos, "n_neg": n - pos, "auc": _est(*auc),
+                "sens_triage": _est(0.951, 0.9, 0.99, n, pos), "spec_triage": _est(0.5, 0.4, 0.6, n, pos)}
+    return {
+        "stamp": dict(GATE),
+        "h1": {"hypothesis": "H1", "anchor": 0.885, "n": 129, "n_pos": 49, "n_neg": 80,
+               "auc": _est(0.9512, 0.9123, 0.9811), "met": h1_met},
+        "h2": {"hypothesis": "H2", "anchor": 0.810, "status": h2_status,
+               "met": h2_met if h2_status == "tested" else None,
+               "centres": [1, 3, 4], "n": 225, "n_pos": 72, "n_neg": 153, "n_patients": 45,
+               "auc": _est(0.8333, 0.7611, 0.8999, 225, 72)},
+        "slide_level": {"M": {"unadapted": {
+            "c16-test": cell((0.9512, 0.9123, 0.9811, 129, 49), 129, 49),
+            "c17-held": cell((0.8444, 0.8011, 0.8822, 375, 142), 375, 142),
+            "c17-h2": cell((0.8333, 0.7611, 0.8999, 225, 72), 225, 72)}}},
+    }
+
+
+def make_root(tmp_path, results=None):
+    """A synthetic root: n fold models in runs/M (the real checkpoint format), thresholds, recal, optional results."""
+    paths = Paths(tmp_path / "root")
+    d = paths.runs / "M"
+    d.mkdir(parents=True)
+    for k in range(N_FOLDS):
+        torch.manual_seed(k)
+        m = mil.ABMIL(1024, "attention")
+        for p in m.parameters():                       # non-zero biases so the contributions carry a bias share
+            p.data += 0.05 * torch.randn_like(p)
+        ck = {"state_dict": m.state_dict(), "arm": "M", "fold": k, "code_commit": "f01dc0de" * 5}
+        torch.save(ck, d / f"fold{k}.pt")
+    (d / "thresholds.json").write_text(json.dumps({"arm": "M", **THRESH, "n_pos": 111, "n_neg": 159}))
+    (d / "recal.json").write_text(json.dumps(RECAL))
+    if results is not None:
+        (paths.runs / "results").mkdir()
+        (paths.runs / "results" / "results.json").write_text(json.dumps(results))
+    return paths
+
+
+@pytest.fixture
+def gate_ok(monkeypatch):
+    monkeypatch.setattr(evaluate, "check_stamp2", lambda paths, allow_code_change=None: dict(GATE))
+
+
+@pytest.fixture
+def built(tmp_path, gate_ok):
+    paths = make_root(tmp_path, results_json())
+    out = package.run(paths, tmp_path / "out" / "model-m")
+    return paths, out
+
+
+def load_inference(out):
+    spec = importlib.util.spec_from_file_location("model_m_inference", out / "inference.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_folder_holds_the_weights_config_card_and_inference(built):
+    paths, out = built
+    names = sorted(p.name for p in out.iterdir())
+    assert names == sorted([*(f"fold{k}.safetensors" for k in range(N_FOLDS)), "config.json", "README.md",
+                            "inference.py"])
+    assert not (paths.root / "release").exists()
+
+
+def test_the_safetensors_round_trip_gives_the_same_logits(built):
+    paths, out = built
+    inf = load_inference(out)
+    orig = mil.load_fold_models(paths, "M")
+    loaded = inf.load_model_m(out)
+    assert len(loaded) == len(orig) == N_FOLDS and all(not m.training for m in loaded)
+    h = torch.randn(11, 1024)
+    for a, b in zip(orig, loaded, strict=True):
+        assert abs(float(a(h)[0].detach()) - float(b(h)[0].detach())) < 1e-6
+    prob, _ = inf.score(loaded, h.numpy())
+    assert abs(prob - mil.prob_from_logit(float(mil.ensemble_logit(orig, h)))) < 1e-6
+
+
+def test_the_contributions_equal_the_repos_and_sum_to_the_logit(built):
+    paths, out = built
+    inf = load_inference(out)
+    orig = mil.load_fold_models(paths, "M")
+    models = inf.load_model_m(out)
+    h = torch.randn(9, 1024)
+    prob, contrib = inf.score(models, h.numpy())
+    ref = mil.ensemble_contributions(orig, h).numpy()
+    assert contrib.shape == (9,)
+    assert np.abs(contrib - ref).max() < 1e-6
+    logit = float(mil.ensemble_logit(orig, h))
+    assert abs(float(contrib.sum()) - logit) < 1e-5
+    assert isinstance(prob, float) and abs(prob - 1 / (1 + np.exp(-logit))) < 1e-6
+
+
+def test_the_inference_file_stands_alone(built, tmp_path):
+    _, out = built
+    src = (out / "inference.py").read_text()
+    assert not re.search(r"^\s*(import|from)\s+camelyon_mil", src, re.M)
+    imported = set()
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Import):
+            imported |= {n.name.split(".")[0] for n in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(node.module.split(".")[0])
+    assert imported <= {"__future__", "json", "math", "pathlib", "numpy", "torch", "safetensors"}
+    np.save(tmp_path / "h.npy", np.random.default_rng(0).normal(size=(5, 1024)).astype("float16"))
+    code = ("import sys, importlib.util, numpy as np\n"
+            "spec = importlib.util.spec_from_file_location('inf', sys.argv[1])\n"
+            "m = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(m)\n"
+            "models = m.load_model_m(sys.argv[2]); p, c = m.score(models, np.load(sys.argv[3]))\n"
+            "assert 'camelyon_mil' not in sys.modules\n"
+            "print(round(p, 6), c.shape[0])\n")
+    r = subprocess.run([sys.executable, "-I", "-c", code, str(out / "inference.py"), str(out), str(tmp_path / "h.npy")],
+                       capture_output=True, text=True, timeout=60, cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split()[1] == "5"
+
+
+def test_triage_is_prob_at_or_above_the_threshold(built):
+    _, out = built
+    inf = load_inference(out)
+    cfg = json.loads((out / "config.json").read_text())
+    assert inf.triage(0.31, cfg) is True and inf.triage(0.3099, cfg) is False and inf.triage(0.9, cfg) is True
+
+
+def test_config_holds_the_architecture_encoder_tiles_thresholds_recalibration_and_commits(built):
+    _, out = built
+    cfg = json.loads((out / "config.json").read_text())
+    assert cfg["thresholds"]["triage"] == THRESH["triage"] and cfg["thresholds"]["flagging"] == THRESH["flagging"]
+    assert "95 %" in cfg["thresholds"]["rule"]
+    assert cfg["recalibration"] == {"a": RECAL["a"], "b": RECAL["b"], "method": "logistic", "optional": True,
+                                    "fitted_on": "125 CAMELYON17 adaptation slides (25 patients, centres 0–4)"}
+    assert cfg["stamp2_commit"] == GATE["stamp_commit"] and cfg["code_commit"] == "f01dc0de" * 5
+    a = cfg["architecture"]
+    assert (a["in_dim"], a["hidden_dim"], a["attention_dim"], a["dropout"]) == (1024, 512, 256, 0.25)
+    assert a["weights"] == [f"fold{k}.safetensors" for k in range(N_FOLDS)] and a["gated"] is True
+    assert cfg["encoder"]["model"] == "owkin/phikon-v2" and cfg["encoder"]["revision"] == PHIKON_REVISION
+    t = cfg["tiles"]
+    assert (t["size_um"], t["target_mpp"], t["size_px"], t["min_tissue_fraction"]) == (112.0, 0.5, 224, 0.25)
+    assert t["mask_method"].startswith("clam_sat8")
+    assert cfg["ensemble"]["rule"].startswith("mean of the fold logits")
+
+
+def test_the_model_card_has_the_front_matter_licences_and_statements(built):
+    _, out = built
+    md = (out / "README.md").read_text()
+    head = md.split("---")[1]
+    assert "license: cc-by-nc-4.0" in head and "library_name: pytorch" in head
+    for tag in ("pathology", "histology", "multiple-instance-learning", "camelyon"):
+        assert tag in head
+    assert "Stefan Kolling" in md and not re.search(r"\S+@\S+\.\w", md)
+    assert "not a medical device" in md and "research" in md.lower()
+    assert "owkin/phikon-v2" in md and "non-commercial" in md and "accept" in md
+    assert "physician" in md and "not a pathologist" in md
+    for limit in ("one seed", "ITC", "hospital mapping", "demographic"):
+        assert limit.lower() in md.lower(), limit
+    assert not re.search(r"\b(he|she|his|her|him)\b", md, re.I)
+
+
+def test_the_model_card_renders_the_numbers_from_results_json(built):
+    _, out = built
+    md = (out / "README.md").read_text()
+    assert "0.951 (0.912–0.981)" in md and "n = 129" in md
+    assert "0.833 (0.761–0.900)" in md and "225" in md
+    assert "0.844 (0.801–0.882)" in md and "375" in md
+    assert "H1: met" in md and "H2: met" in md
+    assert "Not yet evaluated" not in md
+
+
+def test_a_missing_results_json_gives_not_yet_evaluated_and_no_number(tmp_path, gate_ok):
+    paths = make_root(tmp_path, None)
+    out = package.run(paths, tmp_path / "o")
+    md = (out / "README.md").read_text()
+    assert "Not yet evaluated" in md
+    body = md.split("## Evaluation")[1].split("\n## ")[0]
+    assert not re.search(r"\d\.\d{3}", body)
+
+
+def test_h1_not_met_is_said_plainly_and_h2_is_not_tested(tmp_path, gate_ok):
+    paths = make_root(tmp_path, results_json(h1_met=False, h2_status="not tested"))
+    md = (package.run(paths, tmp_path / "o") / "README.md").read_text()
+    assert "H1: not met" in md and "H2: not tested" in md
+    assert "H2: met" not in md
+
+
+def test_the_gate_refuses_without_stamp_two_and_writes_nothing(tmp_path):
+    paths = make_root(tmp_path, results_json())
+    out = tmp_path / "out"
+    with pytest.raises(evaluate.EvaluationError, match="no stamp 2"):
+        package.run(paths, out)
+    assert not out.exists()
+
+
+def test_cm_package_builds_under_the_root_and_reports_a_refusal(tmp_path, monkeypatch, capsys):
+    paths = make_root(tmp_path, results_json())
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["package"]) == 1
+    assert "cm package: no stamp 2" in capsys.readouterr().err
+    monkeypatch.setattr(evaluate, "check_stamp2", lambda paths, allow_code_change=None: dict(GATE))
+    assert cli.main(["package"]) == 0
+    assert (paths.root / "release" / "model-m" / "fold0.safetensors").is_file()

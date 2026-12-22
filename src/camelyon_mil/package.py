@@ -1,0 +1,249 @@
+"""The release (`cm package`): release/model-m/, a self-contained Hugging Face model folder for the main model M.
+
+It holds the five unadapted fold models as safetensors, config.json, the model card (README.md) and a standalone
+inference.py. Built locally only; uploading is the owner's decision. The stamp-2 gate (evaluate.check_stamp2) runs
+first, so the released weights are the stamped ones. Every number on the card comes from runs/results/results.json,
+with its 95 % interval and n; without that file the card says "Not yet evaluated" and states no number."""
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import torch
+from safetensors.torch import save_file
+
+from . import evaluate, mil
+from .config import (
+    ATTN_DIM,
+    DROPOUT,
+    HIDDEN_DIM,
+    MASK_METHOD,
+    MASK_UM_PER_PX,
+    MEDIAN_PX,
+    MIN_OBJECT_PX,
+    MIN_TISSUE_FRACTION,
+    PHIKON_REPO,
+    PHIKON_REVISION,
+    SAT_THRESHOLD,
+    TARGET_MPP,
+    TILE_PX,
+    TILE_UM,
+    Paths,
+)
+from .report import est, n_text
+
+ARM = "M"
+INFERENCE_SRC = Path(__file__).with_name("release_inference.py")
+RECAL_FITTED_ON = "125 CAMELYON17 adaptation slides (25 patients, centres 0–4)"
+TRIAGE_RULE = ("triage: the highest threshold at which at least 95 % of the CAMELYON16 training tumour slides are "
+               "positive, on the out-of-fold scores of the single fold models; flagging: the lowest threshold at "
+               "which at least 95 % of the normal training slides are negative (SAP §6.5). A score at or above a "
+               "threshold is positive; the thresholds apply to the unrecalibrated ensemble probability.")
+AUTHOR = "Stefan Kolling"
+
+
+def release_dir(paths: Paths) -> Path:
+    return paths.root / "release" / "model-m"
+
+
+def _read(path: Path) -> dict:
+    return json.loads(path.read_text())
+
+
+def _write_weights(paths: Paths, out: Path) -> tuple[list[str], str]:
+    """fold{k}.safetensors from runs/M/fold{k}.pt; returns the file names and the (single) code commit."""
+    files = sorted((paths.runs / ARM).glob("fold[0-9]*.pt"), key=lambda p: int(p.stem[len("fold"):]))
+    if not files:
+        raise FileNotFoundError(f"no fold models in runs/{ARM}/")
+    names, commits = [], set()
+    for f in files:
+        ck = torch.load(f, map_location="cpu", weights_only=False)
+        if ck.get("arm") != ARM or ck.get("fine_tuned"):
+            raise ValueError(f"{f.name} is not an unadapted model-{ARM} fold model")
+        mil.ABMIL(1024, "attention").load_state_dict(ck["state_dict"])        # the keys and shapes are the arm's
+        name = f"{f.stem}.safetensors"
+        save_file({k: v.detach().cpu().contiguous().clone() for k, v in ck["state_dict"].items()}, out / name,
+                  metadata={"arm": ARM, "fold": str(ck.get("fold", "")), "format": "pt"})
+        names.append(name)
+        commits.add(ck.get("code_commit", ""))
+    if len(commits) != 1:
+        raise ValueError(f"the fold models come from different code commits: {sorted(commits)}")
+    return names, commits.pop()
+
+
+def build_config(paths: Paths, weights: list[str], code_commit: str, stamp2_commit: str) -> dict:
+    th = _read(paths.runs / ARM / "thresholds.json")
+    rc = _read(paths.runs / ARM / "recal.json")
+    return {
+        "model": "model-m",
+        "arm": ARM,
+        "architecture": {"type": "abmil", "gated": True, "pooling": "attention", "in_dim": 1024,
+                         "hidden_dim": HIDDEN_DIM, "attention_dim": ATTN_DIM, "dropout": DROPOUT,
+                         "n_folds": len(weights), "weights": weights},
+        "encoder": {"model": PHIKON_REPO, "revision": PHIKON_REVISION, "output": "CLS token", "dim": 1024,
+                    "licence": "Owkin's non-commercial licence; accept it on Hugging Face to use the encoder"},
+        "tiles": {"size_um": TILE_UM, "target_mpp": TARGET_MPP, "size_px": TILE_PX,
+                  "min_tissue_fraction": MIN_TISSUE_FRACTION, "mask_method": MASK_METHOD,
+                  "mask": {"saturation_threshold": round(SAT_THRESHOLD * 255), "median_px": MEDIAN_PX,
+                           "min_object_px": MIN_OBJECT_PX, "um_per_px": MASK_UM_PER_PX}},
+        "ensemble": {"rule": "mean of the fold logits, then the sigmoid (float64)",
+                     "contributions": "mean over the folds of the per-tile contributions; they sum to the mean logit"},
+        "thresholds": {"triage": float(th["triage"]), "flagging": float(th["flagging"]), "rule": TRIAGE_RULE},
+        "recalibration": {"a": rc["a"], "b": rc["b"], "method": rc["method"], "optional": True,
+                          "fitted_on": RECAL_FITTED_ON},
+        "stamp2_commit": stamp2_commit,
+        "code_commit": code_commit,
+        "license": "cc-by-nc-4.0",
+    }
+
+
+# --- the model card -------------------------------------------------------------------------------------------------
+
+def _g(d, *keys):
+    for k in keys:
+        if not isinstance(d, dict) or k not in d:
+            return None
+        d = d[k]
+    return d
+
+
+def _evaluation(res: dict | None) -> list[str]:
+    if res is None:
+        return ["Not yet evaluated. This folder was built before the evaluation results existed, so the card states "
+                "no performance number.", ""]
+    h1, h2 = res.get("h1"), res.get("h2")
+    met1 = _g(h1, "met")
+    lines = []
+    if isinstance(met1, bool):
+        lines += [f"**H1: {'met' if met1 else 'not met'}.** AUC of model M on the 129 CAMELYON16 test slides: "
+                  f"{est(_g(h1, 'auc'))}, n = {n_text(h1)}. The rule: the lower 95 % bound is above "
+                  f"{_g(h1, 'anchor')}, the best pathologist under time pressure (SAP §4.2).", ""]
+    else:
+        lines += ["**H1:** Not yet evaluated (no decision in the results).", ""]
+    status = _g(h2, "status")
+    if status == "tested" and isinstance(_g(h2, "met"), bool):
+        lines += [f"**H2: {'met' if h2['met'] else 'not met'}.** AUC of model M, unadapted, on the CAMELYON17 "
+                  f"hospitals new to the model (centres 1, 3, 4): {est(_g(h2, 'auc'))}, n = {n_text(h2)}. The "
+                  f"rule: the lower 95 % bound is above {_g(h2, 'anchor')} (SAP §4.2).", ""]
+    elif status == "not tested":
+        lines += [f"**H2: not tested** (H1 was not met, so the SAP draws no decision). Descriptive AUC on the "
+                  f"CAMELYON17 hospitals 1, 3, 4: {est(_g(h2, 'auc'))}, n = {n_text(h2)}.", ""]
+    else:
+        lines += ["**H2:** Not yet evaluated.", ""]
+    rows = []
+    for label, key in (("CAMELYON16 test", "c16-test"), ("CAMELYON17 held-out, all five hospitals", "c17-held"),
+                       ("CAMELYON17 held-out, hospitals 1, 3, 4 (H2 set)", "c17-h2")):
+        cell = _g(res, "slide_level", ARM, "unadapted", key)
+        rows.append(f"| {label} | {n_text(cell)} | {est(_g(cell, 'auc'))} | {est(_g(cell, 'sens_triage'))} | "
+                    f"{est(_g(cell, 'spec_triage'))} |")
+    lines += ["Model M, unadapted, slide level; every estimate with its 95 % interval (bootstrap):", "",
+              "| Set | n slides | AUC | Sensitivity at triage | Specificity at triage |", "|---|---|---|---|---|",
+              *rows, "",
+              "CAMELYON17 ITC (isolated tumour cells) slides count as negative. Full results, every analysis and "
+              "every deviation from the plan are in the repository's `docs/results.md`.", ""]
+    return lines
+
+
+def build_card(config: dict, res: dict | None) -> str:
+    th, rc, enc = config["thresholds"], config["recalibration"], config["encoder"]
+    front = ["---", "license: cc-by-nc-4.0", "library_name: pytorch", "tags:", "- pathology", "- histology",
+             "- multiple-instance-learning", "- camelyon", "---", ""]
+    body = [
+        "# Model M: lymph-node metastasis detection in whole-slide images", "",
+        "A gated attention multiple-instance-learning model (ABMIL) that scores a whole-slide image of a sentinel "
+        "lymph-node section for metastatic breast cancer. It runs on Phikon-v2 tile features, which you compute "
+        "yourself (below). It is the main model, \"M\", of a pre-registered study on CAMELYON16 and CAMELYON17. This "
+        f"folder holds the {config['architecture']['n_folds']} fold models of the cross-validated ensemble.",
+        "",
+        f"Author: {AUTHOR}, a physician, not a pathologist.", "",
+        "## Intended use", "",
+        "Research only. The intended use is research triage: ranking and flagging slides at 95 % sensitivity on the "
+        "training data. **This model is not a medical device**, has not been cleared or approved for any clinical "
+        "use and must not inform a diagnosis or treatment. The author is a physician, not a pathologist, so no "
+        "pathological judgement is offered with it; a clinical use would need a pathologist's review and a "
+        "regulatory process.", "",
+        "## How to use", "",
+        "1. Cut the slide into 224 px tiles at 0.5 µm/px (112 µm), keeping tiles with at least "
+        f"{MIN_TISSUE_FRACTION:.0%} tissue (mask: `{MASK_METHOD}`).",
+        f"2. Compute the Phikon-v2 CLS feature of every tile (`{enc['model']}`, revision `{enc['revision']}`). "
+        "The extraction code is in the study repository: `src/camelyon_mil/extract.py` and "
+        "`src/camelyon_mil/encoders.py`.",
+        "3. Score the (n, 1024) feature array with `inference.py` (torch, safetensors and numpy only):", "",
+        "```python", "from inference import load_model_m, score, triage", "import json", "",
+        "models = load_model_m(\".\")",
+        "prob, contributions = score(models, features)      # features: (n_tiles, 1024)",
+        "flagged = triage(prob, json.load(open(\"config.json\")))", "```", "",
+        "`prob` is the sigmoid of the mean fold logit. `contributions` (n,) are per-tile shares of that mean logit "
+        "and sum to it; positive values push towards tumour.", "",
+        "The triage threshold in `config.json` is "
+        f"{th['triage']:.4g} and the flagging threshold {th['flagging']:.4g} (probability scale). Rule: {th['rule']}",
+        "",
+        "`config.json` also holds an optional recalibration, `sigmoid(a + b * logit)` with "
+        f"a = {rc['a']:.4g}, b = {rc['b']:.4g} ({rc['method']}), fitted on {rc['fitted_on']}. The released weights "
+        "are the unadapted ones; the recalibration is not part of `inference.py` and the thresholds above do not "
+        "apply to recalibrated scores.", "",
+        "## Training data", "",
+        "- **Weights:** 270 CAMELYON16 training slides (159 normal, 111 tumour), 5-fold cross-validation, one model "
+        "per fold. Only slide-level labels were used (weak supervision). Training used HED stain augmentation of the "
+        "tile features.",
+        "- **Not trained on:** the CAMELYON16 test slides and the CAMELYON17 held-out slides, which stayed unopened "
+        "until the models were frozen and time-stamped (OpenTimestamps).",
+        "- **Recalibration only:** 125 CAMELYON17 adaptation slides of 25 patients.",
+        "- Source: the CAMELYON open data (CC0; Litjens et al., GigaScience 2018).", "",
+        "## Evaluation", "",
+        *_evaluation(res),
+        "## Limitations", "",
+        "- **One seed:** the results are for a single training seed; seed-to-seed variation is not measured.",
+        "- **ITC counted negative:** isolated tumour cells count as negative on CAMELYON17; the model is not "
+        "evaluated for them as positives.",
+        "- **The hospital mapping is an assumption:** CAMELYON17's centre indices were assigned to hospitals by the "
+        "dataset README's order, which no source states outright (it is checked by scanner metadata for two "
+        "centres). Per-hospital statements rest on it.",
+        "- **No demographics:** the public data carry no age, sex or other patient information, so performance by "
+        "subgroup is unknown.",
+        "- Scanners and hospitals beyond those in CAMELYON16 and CAMELYON17 are untested.",
+        "- Slide-level model for breast-cancer metastases in lymph nodes only; no other organ or tumour type.",
+        "- The contribution maps are an explanation of the model, not a pathological finding.", "",
+        "## Licences", "",
+        "- **These weights and this folder:** CC BY-NC 4.0 (`license: cc-by-nc-4.0`), non-commercial use.",
+        f"- **The tile features come from Phikon-v2 ({enc['model']})**, which is under Owkin's own non-commercial "
+        "licence. You must accept that licence on Hugging Face to download the encoder and compute features.",
+        "- **CAMELYON data:** CC0.", "",
+        "## Provenance", "",
+        f"Trained with the study code at commit `{config['code_commit']}`; the models were frozen in time-stamp 2 at "
+        f"commit `{config['stamp2_commit']}`.", "",
+        "## Citation", "",
+        "```bibtex", "@misc{kolling2026modelm,",
+        f"  author = {{{AUTHOR}}},",
+        "  title  = {Slide-level detection of breast-cancer metastases in sentinel lymph-node sections: a weakly "
+        "supervised model developed on CAMELYON16, adapted and validated in the CAMELYON17 hospitals},",
+        "  year   = {2026},", "  note   = {Model M, statistical analysis plan v1.0}", "}", "```", "",
+        "Please also cite: Litjens G, et al. 1399 H&E-stained sentinel lymph node sections of breast cancer "
+        "patients: the CAMELYON dataset. GigaScience 2018;7(6):giy065; Filiot A, Jacob P, Mac Kain A, Saillard C. "
+        "Phikon-v2, a large and public feature extractor for biomarker prediction. arXiv:2409.09173, 2024; Ilse M, "
+        "Tomczak JM, Welling M. Attention-based deep multiple instance learning. ICML 2018.", ""]
+    return "\n".join(front + body)
+
+
+def run(paths: Paths, out: Path | None = None) -> Path:
+    """The gate, then the folder. Returns the folder; an existing one is replaced."""
+    gate = evaluate.check_stamp2(paths)
+    out = out or release_dir(paths)
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    weights, code_commit = _write_weights(paths, out)
+    config = build_config(paths, weights, code_commit, gate["stamp_commit"])
+    (out / "config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+    rp = paths.runs / "results" / "results.json"
+    res = None
+    if rp.is_file():
+        try:
+            loaded = json.loads(rp.read_text())
+            res = loaded if isinstance(loaded, dict) else None
+        except ValueError:
+            res = None
+    (out / "README.md").write_text(build_card(config, res))
+    shutil.copyfile(INFERENCE_SRC, out / "inference.py")
+    return out
