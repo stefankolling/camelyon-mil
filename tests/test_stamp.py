@@ -117,6 +117,22 @@ def test_upgrade_and_info_call_ots_on_the_proof(repo):
                                          [*stamp.ots_command(), "info", str(proof)]]
 
 
+def test_upgrade_and_info_turn_a_missing_ots_into_a_stamp_error(repo, monkeypatch, capsys):
+    stamp.create(repo, "stamp1", FILES, run_ots=False)
+    (repo / "stamps" / "stamp1" / "MANIFEST.txt.ots").write_bytes(b"proof")
+
+    def missing(cmd, **kw):
+        raise FileNotFoundError(2, "No such file or directory: 'ots'")
+    for call in (stamp.upgrade, stamp.info):
+        with pytest.raises(stamp.StampError, match="ots .* failed .*No such file"):
+            call(repo, "stamp1", runner=missing)
+    monkeypatch.setenv("CM_ROOT", str(repo))
+    monkeypatch.setattr(stamp, "ots_command", lambda: ["/nonexistent/ots"])
+    assert cli.main(["stamp-upgrade", "stamp1"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("cm stamp-upgrade: ots upgrade failed") and len(err.splitlines()) == 1
+
+
 def test_the_cli_stamps_without_ots_and_verifies(repo, monkeypatch, capsys):
     monkeypatch.setenv("CM_ROOT", str(repo))
     assert cli.main(["stamp", "stamp1", *FILES, "--no-ots"]) == 0

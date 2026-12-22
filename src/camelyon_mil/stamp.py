@@ -128,10 +128,19 @@ def _ots_file(root: Path, name: str) -> Path:
     return ots
 
 
+def _run_ots(what: str, cmd: list[str], runner: Callable[..., subprocess.CompletedProcess],
+             **kwargs) -> subprocess.CompletedProcess:
+    try:
+        return runner(cmd, **kwargs)
+    except OSError as e:                      # e.g. `ots` is not installed: one line, not a traceback
+        raise StampError(f"ots {what} failed ({(str(e).splitlines() or [type(e).__name__])[0]}); is `ots` installed "
+                         "(`uv sync`)?") from e
+
+
 def upgrade(root: Path, name: str, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> int:
-    return runner([*ots_command(), "upgrade", str(_ots_file(root, name))]).returncode
+    return _run_ots("upgrade", [*ots_command(), "upgrade", str(_ots_file(root, name))], runner).returncode
 
 
 def info(root: Path, name: str, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str:
-    r = runner([*ots_command(), "info", str(_ots_file(root, name))], capture_output=True, text=True)
+    r = _run_ots("info", [*ots_command(), "info", str(_ots_file(root, name))], runner, capture_output=True, text=True)
     return r.stdout or r.stderr
