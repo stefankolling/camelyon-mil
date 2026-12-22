@@ -74,8 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
                                           "and the kept tiles (never a test annotation)")
     for q in (qt, qm):
         q.add_argument("--any-mask", action="store_true",
-                       help="also check feature files made with another tissue mask (skipped by default), e.g. to "
-                            "compare the masks; the rows record each file's mask_method")
+                       help="also read feature files made with another tissue mask (refused by default: the reader "
+                            "rule), e.g. to compare the masks; the rows record each file's mask_method")
     qa = sub.add_parser("qc-augment", help="gallery: raw, Macenko and HED views for one slide")
     qa.add_argument("slide_id", nargs="?", default="tumor_108")
     pr = sub.add_parser("probe", help="before extraction: each slide's metadata, and for c17 its tissue-mask level "
@@ -169,24 +169,22 @@ def _download_reason(e: OSError) -> str:
     return f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else repr(e)
 
 
-def _current_mask_only(h5s: list, any_mask: bool) -> list:
-    """The feature files made with the current tissue mask (config.MASK_METHOD); each other one gets a warning line
-    naming it and is skipped, or kept with any_mask. The QC figures then never mix two masks unasked."""
+def _c16_feature_files(paths, any_mask: bool) -> list:
+    """The CAMELYON16 feature files `cm qc-tissue` and `cm qc-tumour` read: through features.feature_files (the reader
+    rule: a file that is incomplete or made with another tissue mask raises FeatureSetError). With --any-mask, the
+    deliberate exception for comparing masks, every complete file directly in data/features/c16/, each other-mask file
+    with a warning line; the CSV rows record each file's mask_method."""
+    from .features import feature_files
+    if not any_mask:
+        return list(feature_files(paths, "c16").values())
     from .config import MASK_METHOD
-    from .store import read_attr
-    kept, other = [], []
+    from .store import is_complete, read_attr
+    h5s = sorted(p for p in (paths.features / "c16").glob("*.h5") if is_complete(p))
     for p in h5s:
-        method = read_attr(p, "mask_method")
-        if method == MASK_METHOD:
-            kept.append(p)
-            continue
-        print(f"warning: {p.stem} was made with the tissue mask {method or 'none recorded'}, not {MASK_METHOD}: "
-              + ("included (--any-mask)" if any_mask else "skipped"))
-        (kept if any_mask else other).append(p)
-    if other:
-        print(f"skipped {len(other)} feature files made with another tissue mask: `cm extract` extracts them again "
-              "(or pass --any-mask to include them)")
-    return kept
+        if (method := read_attr(p, "mask_method")) != MASK_METHOD:
+            print(f"warning: {p.stem} was made with the tissue mask {method or 'none recorded'}, not {MASK_METHOD}: "
+                  "included (--any-mask)")
+    return h5s
 
 
 def _qc_tumour(paths, any_mask: bool = False) -> int:
@@ -194,9 +192,7 @@ def _qc_tumour(paths, any_mask: bool = False) -> int:
     Only tumor_NNN annotations are requested or read: qc.annotation_key and qc.read_annotation refuse any other."""
     from .bucket import download_small
     from .qc import AnnotationError, annotation_key, is_train_tumour, slide_tumour_coverage
-    from .store import is_complete
-    h5s = sorted(p for p in (paths.features / "c16").glob("*.h5") if is_train_tumour(p.stem) and is_complete(p))
-    h5s = _current_mask_only(h5s, any_mask)
+    h5s = [p for p in _c16_feature_files(paths, any_mask) if is_train_tumour(p.stem)]
     if not h5s:
         print(f"no complete CAMELYON16 train tumour slides made with the current tissue mask in "
               f"{paths.features / 'c16'}: run `cm extract --set c16` first")
@@ -362,13 +358,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "qc-tissue":
         from .bucket import download_small
         from .qc import contact_sheet, official_mask_key, tissue_agreement
-        from .store import is_complete, read_attr
-        h5s = sorted(p for p in (paths.features / "c16").glob("*.h5") if is_complete(p))
+        from .store import read_attr
+        h5s = _c16_feature_files(paths, args.any_mask)
         if args.only:
             if missing := sorted(set(args.only) - {p.stem for p in h5s}):
                 parser.error(f"no complete CAMELYON16 feature file for: {', '.join(missing)}")
             h5s = [p for p in h5s if p.stem in set(args.only)]
-        h5s = _current_mask_only(h5s, args.any_mask)
         if not h5s:
             print(f"no complete slides made with the current tissue mask in {paths.features / 'c16'}: "
                   "run `cm extract --set c16` first")

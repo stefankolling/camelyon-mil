@@ -13,6 +13,7 @@ import pytest
 import tifffile
 
 from camelyon_mil import bucket, cli, config, extract, fetch, manifest, runner, sparse, store
+from camelyon_mil.features import FeatureSetError
 
 
 def test_help_exits_cleanly(capsys):
@@ -363,8 +364,9 @@ def test_qc_tumour_without_train_tumour_slides_says_so(tmp_path, monkeypatch, ca
     assert "no complete CAMELYON16 train tumour slides" in capsys.readouterr().out
 
 
-def test_both_qc_commands_skip_files_made_with_another_tissue_mask_unless_asked(tmp_path, monkeypatch, capsys):
-    """A pilot file (no mask method recorded) or a file of an older mask never mixes into the figures unasked."""
+def test_both_qc_commands_refuse_files_made_with_another_tissue_mask_unless_asked(tmp_path, monkeypatch, capsys):
+    """The reader rule (features.feature_files): a pilot file (no mask method recorded) or a file of an older mask
+    stops the command, so the QC figures never mix two masks; --any-mask is the deliberate exception."""
     monkeypatch.setenv("CM_ROOT", str(tmp_path))
     paths = config.project_paths(tmp_path)
     mask = np.ones((40, 60), bool)
@@ -378,19 +380,20 @@ def test_both_qc_commands_skip_files_made_with_another_tissue_mask_unless_asked(
     monkeypatch.setattr(bucket, "download_small", lambda key, dest: pytest.fail(f"requested {key}"))
     m = config.MASK_METHOD
     for cmd, csv_name in (("qc-tissue", "tissue_dice.csv"), ("qc-tumour", "tumour_coverage.csv")):
-        assert cli.main([cmd]) == 0
-        out = capsys.readouterr().out
-        assert f"warning: tumor_002 was made with the tissue mask none recorded, not {m}: skipped" in out
-        assert f"warning: tumor_003 was made with the tissue mask clam_sat8_med7, not {m}: skipped" in out
-        assert "skipped 2 feature files made with another tissue mask" in out
-        with open(paths.qc / csv_name) as f:
-            assert [(r["slide_id"], r["mask_method"]) for r in csv.DictReader(f)] == [("tumor_001", m)]
+        with pytest.raises(FeatureSetError, match=f"tumor_002.h5: tissue mask not recorded.*tumor_003.h5: tissue mask "
+                                                  f"clam_sat8_med7, not {m}"):
+            cli.main([cmd])
+        assert not (paths.qc / csv_name).exists()
         assert cli.main([cmd, "--any-mask"]) == 0
         out = capsys.readouterr().out
         assert f"warning: tumor_002 was made with the tissue mask none recorded, not {m}: included (--any-mask)" in out
         with open(paths.qc / csv_name) as f:
             assert [(r["slide_id"], r["mask_method"]) for r in csv.DictReader(f)] == [
                 ("tumor_001", m), ("tumor_002", "none"), ("tumor_003", "clam_sat8_med7")]
+        (paths.qc / csv_name).unlink()
+    for sid in ("tumor_002", "tumor_003"):
+        (paths.features / "c16" / f"{sid}.h5").unlink()
+    assert cli.main(["qc-tumour"]) == 0                               # only current-mask files left: no error
     (paths.features / "c16" / "tumor_001.h5").unlink()
     assert cli.main(["qc-tumour"]) == 1
     assert "no complete CAMELYON16 train tumour slides made with the current tissue mask" in capsys.readouterr().out

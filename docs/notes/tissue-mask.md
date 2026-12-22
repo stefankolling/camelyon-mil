@@ -15,7 +15,7 @@ CAMELYON16 train tumour slides. No test label and no test annotation was read.
 
 The pilot ran end to end (20 done, 0 failed), but its tissue mask failed the QC. The mask was the HSV saturation
 above max(Otsu, 0.05), holes filled, specks under 64 px removed. Against the official masks (`cm qc-tissue
---any-mask`: the pilot files record no mask method, and the QC commands skip such files by default):
+--any-mask`: the pilot files record no mask method, and the QC commands refuse such files by default):
 
 - Dice: median 0.576, min 0.153 (normal_008).
 - Precision (our mask inside the official one): median 0.998, min 0.957. What we called tissue was tissue.
@@ -148,9 +148,9 @@ Every feature file records `mask_method`. What is guaranteed:
   recursively.
 - A run with `--only` touches only its own slides: the files of other slides stay where they are, whatever their
   mask, until a run includes them.
-- `cm qc-tissue` and `cm qc-tumour` read only files made with the current mask. Each other one gets a warning
-  line, and the number skipped is printed; `--any-mask` includes them, and each CSV row records the file's
-  `mask_method`.
+- `cm qc-tissue` and `cm qc-tumour` read the features through `features.feature_files`: a file made with another
+  mask (or none recorded), or incomplete, is an error naming it. `--any-mask` is the deliberate exception: it
+  includes them with a warning line each, and each CSV row records the file's `mask_method`.
 - A sparse slide copy records the mask it was planned with, and is fetched again for another one.
 
 Code that reads the feature files later (Plan 2 on) follows the reader rule of the spec (§4.5): it reads
