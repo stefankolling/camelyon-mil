@@ -40,6 +40,21 @@ MAX_CONSECUTIVE_DOWNLOAD_FAILURES = 3     # other download errors in a row (disk
 
 TUMOR_108_MD5 = "115fc4481e0519fff513f34d975d4397"   # the benchmark slide, kept on disk for `cm smoke`
 
+# MIL training (SAP §6.2-6.4, §6.6, §6.7); CLAM's own CAMELYON16 values (decision D1)
+MASTER_SEED = 1            # §6.7: fixes folds, inner split, initialisation and epoch order
+N_FOLDS = 5                # §6.4: outer folds
+INNER_VAL_FRACTION = 0.15  # §6.4: share of each training fold held out for early stopping
+HIDDEN_DIM = 512           # §6.2: CLAM "small"
+ATTN_DIM = 256             # §6.2
+DROPOUT = 0.25             # §6.2, §6.3
+LR = 2e-4                  # §6.3
+WEIGHT_DECAY = 1e-5        # §6.3
+MAX_EPOCHS = 200           # §6.3
+PATIENCE = 20              # §6.3: epochs without a better validation loss
+MIN_EPOCHS = 50            # §6.3: never stop before
+FT_EPOCHS = 10             # §6.6: fine-tuning epochs on the adaptation set
+FT_LR = 1e-4               # §6.6
+
 PHIKON_REPO = "owkin/phikon-v2"
 PHIKON_REVISION = "2ae989a9c40cffaa27f0a6cb29cc94d1d6f9a5fd"
 
@@ -80,6 +95,11 @@ class Paths:
     def docs_data(self) -> Path:
         """docs/data/: the owner's decisions on the data checks (committed, and stamped with the SAP)."""
         return self.root / "docs" / "data"
+
+    @property
+    def runs(self) -> Path:
+        """runs/: models, predictions and results (git-ignored)."""
+        return self.root / "runs"
 
     @property
     def manifest(self) -> Path:
