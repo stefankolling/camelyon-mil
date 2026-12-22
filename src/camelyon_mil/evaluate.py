@@ -3,8 +3,9 @@
 The one reader of the sealed test labels; it opens them only after check_stamp2 passes (SAP §1, Stamps). The gate
 checks that stamps/stamp2/ holds a manifest and its OpenTimestamps proof, that every file it lists still has its
 hash, that it lists exactly the frozen files (frozen_files), that every arm has all of them, and that the evaluation
-code (EVAL_CODE) is the code of the stamp's commit. The analyses read the frozen predictions and thresholds of
-runs/, never a model.
+code (EVAL_CODE: every package module the evaluation runs) is the code of the stamp's commit: in the working tree, in
+the modules actually running, byte for byte, and with no untracked module beside them. The analyses read the frozen
+predictions and thresholds of runs/, never a model.
 
 Scores: the AUC ranks each stage's linear predictor, whose sigmoid is the probability in the predictions file (the
 logit unadapted; a + b·logit recalibrated, with recal.json or ft_recal.json). That is the probability's ranking,
@@ -22,6 +23,8 @@ draw; the hypotheses (H1, H2 and their sensitivity analyses) call stats.bootstra
 from __future__ import annotations
 
 import csv
+import hashlib
+import importlib
 import json
 import math
 import shutil
@@ -58,10 +61,16 @@ from .predict import HEADER as PREDICTION_HEADER
 from .split import C17_SLIDE, NEGATIVE_STAGES, POSITIVE_STAGES, SLIDE_STAGES, patient_positive
 
 STAMP2 = "stamp2"
-EVAL_CODE = ("src/camelyon_mil/evaluate.py", "src/camelyon_mil/stats.py")
+SRC = "src/camelyon_mil"
+# Every package module the evaluation runs: evaluate.py and its package imports, transitively (tests/test_evaluate.py
+# checks it with ast); cli.py, __init__.py and Plan 4's explain and report stay out on purpose.
+EVAL_MODULES = ("adapt", "config", "evaluate", "features", "gitinfo", "manifest", "mil", "predict", "split", "stamp",
+                "stats", "store")
+EVAL_CODE = tuple(f"{SRC}/{m}.py" for m in EVAL_MODULES)
 ARM_FILES = ("thresholds.json", "recal.json", "ft_recal.json", "recal_per_hospital.json", "oof.csv")
 C16_TEST_LABELS = "c16_test_labels.csv"
 DEVIATIONS_CSV = "deviations.csv"
+STARTED = "STARTED"                                            # runs/results/STARTED: a run got as far as the labels
 MAIN = "M"                                                     # §6.1: the model of H1 and H2
 STAGES = ("unadapted", "recalibrated", "fine-tuned")
 SETS = ("c16-test", "c17-held", "c17-adapt")                   # c17-adapt is adaptation data, never evaluated
@@ -133,12 +142,60 @@ def _diffstat(root: Path, commit: str, *pathspec: str) -> str:
     return _git(root, "diff", "--no-ext-diff", "--no-textconv", "--stat", commit, "--", *pathspec).stdout.strip()
 
 
+def _untracked(root: Path, *pathspec: str) -> list[str]:
+    """Untracked files under pathspec (git status --porcelain -z --untracked-files=all; ignored files are not shown)."""
+    out = _git(root, "status", "--porcelain", "-z", "--untracked-files=all", "--", *pathspec).stdout
+    return sorted(e[3:] for e in out.split("\0") if e.startswith("?? "))
+
+
+def running_file(rel: str) -> Path:
+    """The file the running module of EVAL_CODE entry rel was loaded from (its __file__)."""
+    return Path(importlib.import_module(f"camelyon_mil.{Path(rel).stem}").__file__)
+
+
+def _sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()[:12]
+
+
+def _code_changes(root: Path, commit: str) -> tuple[list[str], str]:
+    """How the evaluation code differs from the stamp's commit, as (names, record), by three checks: the root's
+    working tree (git diff <commit> -- EVAL_CODE), the code actually running (each EVAL_CODE module's __file__, byte
+    for byte, against its blob in the commit) and untracked *.py under src/camelyon_mil."""
+    diff = _git(root, "diff", "--no-ext-diff", "--no-textconv", "--quiet", commit, "--", *EVAL_CODE)
+    if diff.returncode not in (0, 1):
+        raise EvaluationError(f"git diff against the stamp's commit {commit[:12]} failed: "
+                              + " ".join(diff.stderr.split()))
+    names: list[str] = []
+    record: list[str] = []
+    if diff.returncode == 1:
+        names += _git(root, "diff", "--no-ext-diff", "--name-only", commit, "--", *EVAL_CODE).stdout.split()
+        record.append(_diffstat(root, commit, *EVAL_CODE))
+    for rel in EVAL_CODE:
+        blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{commit}:{rel}"], capture_output=True)
+        if blob.returncode:
+            raise EvaluationError(f"{rel} is not in the stamp's commit {commit[:12]}")
+        path = running_file(rel)
+        running = path.read_bytes()
+        if running != blob.stdout:
+            where = path.resolve()
+            shown = where.relative_to(root.resolve()).as_posix() if where.is_relative_to(root.resolve()) else str(where)
+            names.append(f"{rel} (the running module)")
+            record.append(f"{rel}: the running module {shown} differs from the stamp's commit (sha256 "
+                          f"{_sha(blob.stdout)} in the commit, {_sha(running)} running)")
+    for rel in _untracked(root, SRC):
+        if rel.endswith(".py"):
+            names.append(f"{rel} (untracked)")
+            record.append(f"{rel}: an untracked module")
+    return names, "\n".join(record)
+
+
 def check_stamp2(paths: Paths, allow_code_change: str | None = None) -> dict:
     """The stamp-2 gate (SAP §1, Stamps). Raises EvaluationError unless stamps/stamp2/MANIFEST.txt and its .ots
     exist, stamp.verify is clean, the manifest lists exactly frozen_files(paths), every arm has its files, and
-    EVAL_CODE is in the manifest's git commit and unchanged since (git diff --quiet <commit> -- EVAL_CODE, the
-    working tree included). With allow_code_change="<reason>" a change is allowed and recorded. Returns
-    {"stamp_commit", "stamp_created", "code_changed", "reason", "diffstat"}."""
+    EVAL_CODE is in the manifest's git commit and unchanged since: in the working tree (git diff <commit> --
+    EVAL_CODE), in the modules actually running (byte for byte) and with no untracked *.py under src/camelyon_mil.
+    With allow_code_change="<reason>" a change is allowed and recorded. Returns {"stamp_commit", "stamp_created",
+    "code_changed", "reason", "changes", "diffstat"}."""
     if allow_code_change is not None and not allow_code_change.strip():
         raise EvaluationError("--allow-code-change needs a reason")
     root = paths.root
@@ -166,19 +223,13 @@ def check_stamp2(paths: Paths, allow_code_change: str | None = None) -> dict:
     for rel in EVAL_CODE:
         if _git(root, "cat-file", "-e", f"{commit}:{rel}").returncode:
             raise EvaluationError(f"{rel} is not in the stamp's commit {commit[:12]}")
-    diff = _git(root, "diff", "--no-ext-diff", "--no-textconv", "--quiet", commit, "--", *EVAL_CODE)
-    if diff.returncode not in (0, 1):
-        raise EvaluationError(f"git diff against the stamp's commit {commit[:12]} failed: "
-                              + " ".join(diff.stderr.split()))
-    changed = diff.returncode == 1
-    diffstat = _diffstat(root, commit, *EVAL_CODE) if changed else ""
-    if changed and allow_code_change is None:
-        names = _git(root, "diff", "--no-ext-diff", "--name-only", commit, "--", *EVAL_CODE).stdout.split()
+    names, record = _code_changes(root, commit)
+    if names and allow_code_change is None:
         raise EvaluationError(f"the evaluation code changed since stamp 2's commit {commit[:12]} ({', '.join(names)});"
                               " restore it, or pass --allow-code-change REASON to record the change")
     _GATED.add(str(root.resolve()))
-    return {"stamp_commit": commit, "stamp_created": header.get("created"), "code_changed": changed,
-            "reason": allow_code_change, "diffstat": diffstat}
+    return {"stamp_commit": commit, "stamp_created": header.get("created"), "code_changed": bool(names),
+            "reason": allow_code_change, "changes": names, "diffstat": record}
 
 
 def _require_gate(paths: Paths) -> None:
@@ -461,6 +512,17 @@ def _roc(y: np.ndarray, s: np.ndarray, p: np.ndarray) -> list[tuple[float, float
     return [(0.0, 0.0, math.inf), *zip((fp / n_neg).tolist(), (tp / n_pos).tolist(), ps[last].tolist(), strict=True)]
 
 
+def _saturated(eta: np.ndarray, p: np.ndarray) -> dict:
+    """Slides whose probability is exactly 1.0 or 0.0 in float64: how many, and how many of them lie in such a group
+    whose linear predictors differ (ties in the probability that the AUC on the linear predictor breaks)."""
+    out = {"n": len(p), "prob_1": int((p == 1.0).sum()), "prob_0": int((p == 0.0).sum()), "ties_broken": 0}
+    for v in (0.0, 1.0):
+        k = p == v
+        if len(np.unique(eta[k])) > 1:
+            out["ties_broken"] += int(k.sum())
+    return out
+
+
 def _patient_max(values: np.ndarray, pidx: np.ndarray, n_patients: int) -> np.ndarray:
     out = np.full(n_patients, -np.inf)
     np.maximum.at(out, pidx, values)
@@ -646,15 +708,17 @@ def _analysis_sets(paths: Paths, arms: dict[str, ArmFiles], n_boot: int):
 
 def run(paths: Paths, allow_code_change: str | None = None, n_boot: int = N_BOOT,
         rerun_reason: str | None = None) -> dict:
-    """The evaluation, once (§3.6): check_stamp2 first; then the predictions; only then the labels; then every
-    analysis. Writes runs/results/results.json and runs/results/tables/*.csv and returns the results. Refuses an
-    existing results.json unless rerun_reason is given (`cm evaluate --force REASON`): the earlier results are moved
+    """The evaluation, once (§3.6): check_stamp2 first; then the predictions and the label-free analysis sets; then
+    runs/results/STARTED; only then the labels; then every analysis. Writes runs/results/results.json and
+    runs/results/tables/*.csv and returns the results. Refuses an existing results.json or STARTED (a run that got as
+    far as the labels) unless rerun_reason is given (`cm evaluate --force REASON`): the earlier run's files are moved
     to runs/results-previous-<time>/ and the rerun is recorded."""
     out_dir = paths.runs / "results"
-    previous = (out_dir / "results.json").exists()
+    markers = [f for f in (out_dir / "results.json", out_dir / STARTED) if f.exists()]
+    previous = bool(markers)
     if previous and rerun_reason is None:
-        raise EvaluationError(f"{(out_dir / 'results.json').relative_to(paths.root)} exists: the evaluation is one run"
-                              " (SAP §3.6); pass --force REASON to run it again")
+        raise EvaluationError(f"{markers[0].relative_to(paths.root)} exists: the evaluation is one run (SAP §3.6); "
+                              "pass --force REASON to run it again")
     if rerun_reason is not None and not rerun_reason.strip():
         raise EvaluationError("--force needs a reason")
     if n_boot < 1:
@@ -662,6 +726,17 @@ def run(paths: Paths, allow_code_change: str | None = None, n_boot: int = N_BOOT
     gate = check_stamp2(paths, allow_code_change)
     arms = load_frozen(paths)
     split, held, c17, patient17, centre17, pat, pidx17, pcentre = _analysis_sets(paths, arms, n_boot)
+
+    # the run starts here: the earlier run's files are kept, and STARTED marks this one before any label is read
+    started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    code_commit = gitinfo.git_head(paths.root)
+    previous_dir, previous_finished = None, (out_dir / "results.json").exists()
+    if previous:
+        previous_dir = paths.runs / f"results-previous-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+        shutil.move(out_dir, previous_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / STARTED).write_text(f"started: {started}\ncode commit: {code_commit}\n"
+                                   f"stamp commit: {gate['stamp_commit']}\nn_boot: {n_boot}\n")
 
     # the labels, after the gate
     c16_lab = read_c16_test_labels(paths)
@@ -726,7 +801,8 @@ def run(paths: Paths, allow_code_change: str | None = None, n_boot: int = N_BOOT
                 for stat in ADAPT_STATS:
                     p1, d1 = out.draws[("slide_level", a, s1, set_name, stat)]
                     p0, d0 = out.draws[("slide_level", a, s0, set_name, stat)]
-                    out.put_draws("adaptation", a, f"{s1} minus {s0}", set_name, "slide", stat, p1 - p0, d1 - d0)
+                    out.put_draws("adaptation", a, f"{s1} minus {s0}", set_name, "slide", stat, p1 - p0, d1 - d0,
+                                  table="adaptation" if a == MAIN else "adaptation_appendix")
 
     # §7.3 (6): the arms, unadapted, on C16-test and C17-H2, with each arm's own AUC
     for set_name in ("c16-test", "c17-h2"):
@@ -837,12 +913,19 @@ def run(paths: Paths, allow_code_change: str | None = None, n_boot: int = N_BOOT
         worst = _worst_case(out, arms[MAIN], c16_lab, ids16, eta16, p16, c17_slide, expected17, c17.ids, eta17_m,
                             p17_m, split, c17_patient, n_boot)
 
+    # ties in float64 probabilities (1.0 or 0.0) that the AUC on the linear predictor breaks, per arm, stage and set
+    ties = {a: {st: {"c17-held": _saturated(*d.scores17[(a, st)][1:])} for st in STAGES} for a in arms}
+    for a in arms:
+        ties[a]["unadapted"] = {"c16-test": _saturated(*d.scores16[a]), **ties[a]["unadapted"]}
+    since = ("src", "pyproject.toml", "uv.lock")
     results = {
         "sap": "docs/SAP.md v1.0",
         "date": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "code_commit": gitinfo.git_head(paths.root),
+        "started": started,
+        "code_commit": code_commit,
         "stamp": gate,
-        "changes_since_stamp": _diffstat(paths.root, gate["stamp_commit"], "src", "pyproject.toml", "uv.lock"),
+        "changes_since_stamp": "\n".join([s for s in [_diffstat(paths.root, gate["stamp_commit"], *since)] if s]
+                                         + [f"?? {u}" for u in _untracked(paths.root, *since)]),
         "n_boot": n_boot, "n_boot_override": n_boot != N_BOOT, "boot_seed": BOOT_SEED,
         "lowess_band_resamples": n_curve,
         "rerun": previous, "rerun_reason": rerun_reason if previous else None, "previous_results": None,
@@ -858,6 +941,7 @@ def run(paths: Paths, allow_code_change: str | None = None, n_boot: int = N_BOOT
                               for st in f.recal} for a, f in arms.items()},
         "thresholds": {a: {st: {"triage": t[0], "flagging": t[1]} for st, t in f.thresholds.items()}
                        for a, f in arms.items()},
+        "probability_ties": ties,
         "sets": {**{s: {"n": int(m.sum())} for s, m in c16.subsets.items()},
                  **{s: {"n": int(m.sum()), "n_patients": len(set(patient17[m].tolist()))}
                     for s, m in c17.subsets.items()}},
@@ -877,14 +961,15 @@ def run(paths: Paths, allow_code_change: str | None = None, n_boot: int = N_BOOT
                                                 f"{gate['stamp_commit'][:12]} (cm evaluate --allow-code-change)",
                                       "reason": gate["reason"], "decided_before": "",
                                       "consequence": gate["diffstat"]})
-    if previous:
-        keep_dir = paths.runs / f"results-previous-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
-        shutil.move(out_dir, keep_dir)
-        results["previous_results"] = keep_dir.relative_to(paths.root).as_posix()
+    if previous_dir is not None:
+        results["previous_results"] = previous_dir.relative_to(paths.root).as_posix()
         results["deviations"].append({"date": results["date"][:10], "sap_section": "§3.6",
                                       "change": "the evaluation was run again (cm evaluate --force)",
                                       "reason": rerun_reason, "decided_before": "",
-                                      "consequence": f"the earlier results are kept in {results['previous_results']}"})
+                                      "consequence": "the earlier run's files ("
+                                                     + ("finished: results.json" if previous_finished else
+                                                        "not finished: STARTED, no results.json")
+                                                     + f") are kept in {results['previous_results']}"})
     results = _clean(results)
     _write_outputs(out_dir, results, out.rows, curve_rows, roc_rows)
     return results
@@ -929,13 +1014,16 @@ def _counts_record(c16_lab, ids16, c17_slide, c17_patient, expected17, scored17,
 
 def _worst_case(out: _Out, m: ArmFiles, c16_lab, ids16, eta16, p16, c17_slide, expected17, scored17, eta17, p17,
                 split, c17_patient, n_boot: int) -> dict:
-    """§7.4 (4), §7.6: H1 and H2 again over all slides, a failed positive scored lowest (logit -inf, probability 0)
-    and a failed negative highest (+inf, 1): for the AUC and for sensitivity and specificity at triage. At patient
-    level the failed nodes take those scores too, and the patient keeps the highest. The decisions stay with the
-    main analysis."""
+    """§7.4 (4), §7.6: H1 and H2 again over all slides, a failed positive slide scored lowest (logit -inf, probability
+    0) and a failed negative slide highest (+inf, 1): for the AUC and for sensitivity and specificity at triage. At
+    patient level (C17-held and C17-H2; deviation 2) a patient with a failed node counts as misclassified: a positive
+    patient gets the lowest patient score (-inf, 0) and a negative patient the highest (+inf, 1), whatever their other
+    nodes score; a patient whose nodes all scored keeps the highest node score. Neither can be better than the main
+    analysis. The decisions stay with the main analysis."""
     t = m.thresholds["unadapted"][0]
-    res = {"note": "failed positive slides scored lowest, failed negative slides highest (§7.6); the decisions stay "
-                   "with the main analysis"}
+    res: dict = {"note": "failed positive slides scored lowest, failed negative slides highest (§7.6); at patient "
+                         "level a patient with a failed node is misclassified (deviation 2); the decisions stay with "
+                         "the main analysis"}
 
     def fill(ids, scored_ids, y, eta, p):
         pos = {s: i for i, s in enumerate(scored_ids)}
@@ -943,26 +1031,27 @@ def _worst_case(out: _Out, m: ArmFiles, c16_lab, ids16, eta16, p16, c17_slide, e
         q = np.array([p[pos[s]] if s in pos else (0.0 if yy else 1.0) for s, yy in zip(ids, y, strict=True)])
         return e, q
 
-    def record(key, analysis, set_name, level, index_sets, y, e, q, anchor, n_failed, extra):
+    def record(analysis, set_name, level, index_sets, y, e, q, anchor, extra) -> dict:
         counts = _counts(index_sets, len(y))
         b = stats.bootstrap(stats.auc, index_sets, y, e)
         entry = out.entry(analysis, m.name, "unadapted", set_name, n=len(y), n_pos=int(y.sum()),
-                          n_neg=int((y == 0).sum()), n_failed=n_failed)
+                          n_neg=int((y == 0).sum()), **extra)
         out.put(analysis, m.name, "unadapted", set_name, level, "auc", _boot(b), table="worst_case")
         sens, spec = stats.sens_spec(y, q, t)
         out.put_draws(analysis, m.name, "unadapted", set_name, level, "sens_triage", sens,
                       _rate_draws(counts[:, y == 1], q[y == 1] >= t), table="worst_case")
         out.put_draws(analysis, m.name, "unadapted", set_name, level, "spec_triage", spec,
                       _rate_draws(counts[:, y == 0], q[y == 0] < t), table="worst_case")
-        res[key] = {**entry, **extra}
+        rec = dict(entry)
         if anchor is not None:
-            res[key]["lo_above_anchor"] = bool(b.lo > anchor)
+            rec["lo_above_anchor"] = bool(b.lo > anchor)
+        return rec
 
     ids = sorted(c16_lab)
     y = np.array([c16_lab[s][0] for s in ids], dtype=int)
     e, q = fill(ids, ids16, y, eta16, p16)
-    record("h1", "worst_case_slide", "c16-test", "slide", stats.stratified_indices(y, n_boot, BOOT_SEED), y, e, q,
-           H1_ANCHOR, len(ids) - len(ids16), {})
+    res["h1"] = record("worst_case_slide", "c16-test", "slide", stats.stratified_indices(y, n_boot, BOOT_SEED), y, e,
+                       q, H1_ANCHOR, {"n_failed": len(ids) - len(ids16)})
     patient = np.array([C17_SLIDE.match(s).group(1) for s in expected17])
     centre = np.array([split[p][0] for p in patient], dtype=int)
     y = np.isin([c17_slide[s] for s in expected17], list(SLIDE_POSITIVE)).astype(int)
@@ -970,17 +1059,26 @@ def _worst_case(out: _Out, m: ArmFiles, c16_lab, ids16, eta16, p16, c17_slide, e
     draws = stats.cluster_indices(patient, centre, n_boot, BOOT_SEED)
     h2m = np.isin(centre, H2_CENTRES)
     scored = np.isin(expected17, list(scored17))
-    record("h2", "worst_case_slide", "c17-h2", "slide", _restrict(draws, h2m), y[h2m], e[h2m], q[h2m], H2_ANCHOR,
-           int((h2m & ~scored).sum()), {})
+    res["h2"] = record("worst_case_slide", "c17-h2", "slide", _restrict(draws, h2m), y[h2m], e[h2m], q[h2m],
+                       H2_ANCHOR, {"n_failed": int((h2m & ~scored).sum())})
+    # patient level: every held-out patient; one with a failed node is misclassified (deviation 2)
     pats = sorted(set(patient.tolist()))
     pnum = {p: i for i, p in enumerate(pats)}
     pidx = np.array([pnum[p] for p in patient], dtype=int)
     yp = np.array([int(patient_positive(c17_patient[p])) for p in pats])
-    pdraws = stats.cluster_indices(np.array(pats), np.array([split[p][0] for p in pats], dtype=int), n_boot,
-                                   BOOT_SEED)
-    record("patient_level", "worst_case_patient", "c17-held", "patient", pdraws, yp,
-           _patient_max(e, pidx, len(pats)), _patient_max(q, pidx, len(pats)), None,
-           len(expected17) - len(scored17), {})
+    pcentre = np.array([split[p][0] for p in pats], dtype=int)
+    failed_p = np.zeros(len(pats), bool)
+    failed_p[pidx[~scored]] = True
+    ep, qp = _patient_max(e, pidx, len(pats)), _patient_max(q, pidx, len(pats))     # all nodes scored where kept
+    ep[failed_p] = np.where(yp[failed_p] == 1, -np.inf, np.inf)
+    qp[failed_p] = np.where(yp[failed_p] == 1, 0.0, 1.0)
+    pdraws = stats.cluster_indices(np.array(pats), pcentre, n_boot, BOOT_SEED)
+    res["patient_level"] = {}
+    for set_name, mk in (("c17-held", np.ones(len(pats), bool)), ("c17-h2", np.isin(pcentre, H2_CENTRES))):
+        res["patient_level"][set_name] = record(
+            "worst_case_patient", set_name, "patient", _restrict(pdraws, mk), yp[mk], ep[mk], qp[mk], None,
+            {"n_failed": int((mk[pidx] & ~scored).sum()),
+             "patients_with_a_failed_node": int(failed_p[mk].sum())})
     return res
 
 
