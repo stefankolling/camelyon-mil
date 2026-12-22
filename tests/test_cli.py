@@ -2,6 +2,7 @@ import csv
 import functools
 import logging
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -13,7 +14,6 @@ import pytest
 import tifffile
 
 from camelyon_mil import bucket, cli, config, extract, fetch, manifest, runner, sparse, store
-from camelyon_mil.features import FeatureSetError
 
 
 def test_the_overlap_help_describes_the_registration_score_not_hashes():
@@ -386,9 +386,11 @@ def test_both_qc_commands_refuse_files_made_with_another_tissue_mask_unless_aske
     monkeypatch.setattr(bucket, "download_small", lambda key, dest: pytest.fail(f"requested {key}"))
     m = config.MASK_METHOD
     for cmd, csv_name in (("qc-tissue", "tissue_dice.csv"), ("qc-tumour", "tumour_coverage.csv")):
-        with pytest.raises(FeatureSetError, match=f"tumor_002.h5: tissue mask not recorded.*tumor_003.h5: tissue mask "
-                                                  f"clam_sat8_med7, not {m}"):
-            cli.main([cmd])
+        assert cli.main([cmd]) == 1
+        err = capsys.readouterr().err
+        assert err.startswith("cm: error: ") and err.count("\n") == 1 and "Traceback" not in err
+        assert re.search(f"tumor_002.h5: tissue mask not recorded.*tumor_003.h5: tissue mask clam_sat8_med7, not {m}",
+                         err)
         assert not (paths.qc / csv_name).exists()
         assert cli.main([cmd, "--any-mask"]) == 0
         out = capsys.readouterr().out

@@ -316,6 +316,19 @@ def _probe(args, parser, paths) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Runs a command. A feature file or probe image the reader rule refuses (FeatureSetError, ProbeMaskError) ends a
+    qc-* command with one line, `cm: error: …`, on stderr and exit code 1, not a traceback."""
+    from .features import FeatureSetError
+    from .probe import ProbeMaskError
+
+    try:
+        return _main(argv)
+    except (FeatureSetError, ProbeMaskError) as e:
+        print("cm: error: " + " ".join(str(e).split()), file=sys.stderr)
+        return 1
+
+
+def _main(argv: list[str] | None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.cmd == "extract" and args.pilot and args.set != "c16":

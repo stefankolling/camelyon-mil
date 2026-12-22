@@ -388,6 +388,20 @@ def test_a_mismatched_mask_in_the_last_slide_leaves_the_earlier_pages_untouched(
     assert sorted(p.name for p in paths.qc.glob("contact_sheet_c17_*.png")) == [f.name for f in earlier]
 
 
+def test_cm_qc_contact_turns_a_mismatched_probe_mask_into_one_error_line(tmp_path, monkeypatch, capsys):
+    import json
+
+    from camelyon_mil import cli, probe
+
+    paths = _c17_corpus(tmp_path, ["patient_000_node_0", "patient_001_node_0"])
+    (paths.qc / "probe" / "c17" / "patient_001_node_0.json").write_text(
+        json.dumps({"probe_version": probe.PROBE_VERSION, "coarse": True, "thumb": True, "mask_method": "another"}))
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["qc-contact", "--set", "c17"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("cm: error: ") and err.count("\n") == 1 and "patient_001_node_0" in err
+
+
 def test_cm_qc_contact_writes_the_pages(tmp_path, monkeypatch, capsys):
     from camelyon_mil import cli
     paths = _c17_corpus(tmp_path, [f"patient_{p:03d}_node_0" for p in range(3)])
