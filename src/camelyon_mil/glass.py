@@ -51,6 +51,8 @@ AGREEMENT = ["dice", "precision", "recall", "guard_dice", "guard_precision", "gu
 
 def median_saturation(rgb: np.ndarray) -> np.ndarray:
     """The saturation tissue_mask thresholds: HSV saturation (0–1), median-filtered over MEDIAN_PX pixels."""
+    # Runs over any black padding too: a rim about 3 px wide at the black/slide edge is pulled toward 0, negligible
+    # against a padded region hundreds of pixels across (the rim is not measured: it is outside the glass mode).
     return ndimage.median_filter(rgb2hsv(rgb)[..., 1], size=MEDIAN_PX)
 
 
@@ -74,9 +76,11 @@ def assess(thumb: np.ndarray, mask: np.ndarray) -> dict:
     tinted = level >= SAT_THRESHOLD
     flagged = tinted or fraction > MASK_FRACTION_WARN
     t = guard_threshold(level)                 # SAT_THRESHOLD when the glass is clear
+    guard = tissue_mask(thumb, sat_threshold=t) if tinted else None
     return {"glass": level, "mask_fraction": fraction,
             "black_fraction": float(1 - slide.mean()), "flagged": flagged, "tinted": tinted,
-            "guard_threshold": t, "guard_mask": tissue_mask(thumb, sat_threshold=t) if tinted else None}
+            "guard_threshold": t, "guard_mask": guard,
+            "guard_mask_fraction": float(guard[keep].mean()) if guard is not None else None}
 
 
 def _dimmed(thumb: np.ndarray, keep: np.ndarray) -> np.ndarray:
@@ -116,7 +120,7 @@ def _one(job: tuple[str, str, int, str, str]) -> tuple[dict, list[np.ndarray | N
     if not a["flagged"]:
         return row, None
     if a["tinted"]:
-        row["guard_mask_fraction"] = round(float(a["guard_mask"].mean()), 4)
+        row["guard_mask_fraction"] = round(a["guard_mask_fraction"], 4)
     if official and Path(official).exists():
         off = load_official_mask(Path(official), mask.shape)
         before = agreement(mask, off)

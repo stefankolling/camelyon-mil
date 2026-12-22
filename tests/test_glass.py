@@ -82,6 +82,18 @@ def test_black_padding_does_not_hide_tinted_glass():
     assert a["black_fraction"] == pytest.approx(0.7, abs=0.02)
 
 
+def test_guard_mask_fraction_is_measured_over_the_slide_pixels():
+    img, _ = _slide((230, 215, 190))
+    base = glass.assess(img, tissue.tissue_mask(img))
+    padded = np.vstack([img, np.zeros((934, img.shape[1], 3), np.uint8)])      # 70 % black, tissue intact
+    a = glass.assess(padded, tissue.tissue_mask(padded))
+    assert a["black_fraction"] == pytest.approx(0.7, abs=0.01)
+    keep = padded.max(axis=2) >= config.BLACK_RGB_MAX
+    assert a["guard_mask_fraction"] == pytest.approx(a["guard_mask"][keep].mean())
+    assert a["guard_mask_fraction"] == pytest.approx(base["guard_mask"].mean(), abs=0.01)
+    assert a["guard_mask"].mean() < a["guard_mask_fraction"]       # the whole-image mean would be diluted
+
+
 def test_black_padding_does_not_dilute_the_mask_fraction():
     img, _ = _slide((250, 250, 250))
     padded = _padded(img)
