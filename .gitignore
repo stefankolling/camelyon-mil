@@ -1,5 +1,5 @@
 # Data, features, models and environments stay out of git
-data/
+/data/
 runs/
 release/
 .venv/
