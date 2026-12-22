@@ -559,3 +559,67 @@ def test_a_run_that_reached_the_labels_counts_as_a_run(tmp_path):
     row = res["deviations"][-1]
     assert row["sap_section"] == "§3.6" and "not finished" in row["consequence"]
     assert (out / "STARTED").is_file() and (out / "results.json").is_file()
+
+
+def _patient_worst_case(paths, drop):
+    """By hand: every held-out patient's (positive, centre, main score, worst-case score). The main score is the max
+    of the scored nodes (nan without one); the worst case misclassifies a patient with a failed node (deviation 2)."""
+    t = c17_truth(paths)
+    failed = {s[:11] for s in drop}
+    rows = {}
+    for p, (y, c) in held_out_patients(paths).items():
+        k = t["patient"] == p
+        main = t["eta"][k].max() if k.any() else np.nan
+        rows[p] = (y, c, main, (-np.inf if y else np.inf) if p in failed else main)
+    return rows
+
+
+def test_a_failed_node_of_a_negative_patient_makes_that_patient_a_false_positive_in_the_worst_case(tmp_path):
+    drop = ("patient_020_node_1",)                        # centre 1 (H2), a negative patient (pN0)
+    paths = build(tmp_path, drop=drop)
+    res = evaluate.run(paths, n_boot=40)
+    rows = _patient_worst_case(paths, drop)
+    assert rows["patient_020"][0] == 0 and rows["patient_020"][1] in H2_CENTRES
+    assert rows["patient_020"][3] == np.inf and np.isfinite(rows["patient_020"][2])    # kept 4 nodes in the main
+    t_triage = json.loads((paths.runs / "M" / "thresholds.json").read_text())["triage"]
+    main, worst = res["patient_level"]["M"]["unadapted"], res["worst_case"]["patient_level"]
+    for set_name, keep in (("c17-held", lambda c: True), ("c17-h2", lambda c: c in H2_CENTRES)):
+        sel = [r for r in rows.values() if keep(r[1])]
+        y = np.array([r[0] for r in sel])
+        s_main, s_worst = np.array([r[2] for r in sel]), np.array([r[3] for r in sel])
+        w, m = worst[set_name], main[set_name]
+        assert w["patients_with_a_failed_node"] == 1 and w["n"] == m["n"] == len(sel)
+        assert m["auc"]["point"] == stats.auc(y, s_main)
+        assert w["auc"]["point"] == stats.auc(y, s_worst) < stats.auc(y, s_main)      # +inf: above every positive
+        assert w["auc"]["point"] <= m["auc"]["point"]
+        # specificity at triage: the patient counts as flagged (probability 1), a false positive
+        assert expit(s_worst[[r is rows["patient_020"] for r in sel]]) == 1.0
+        assert w["spec_triage"]["point"] == pytest.approx(np.mean(expit(s_worst[y == 0]) < t_triage), abs=1e-15)
+        assert w["spec_triage"]["point"] <= m["spec_triage"]["point"]
+
+
+def test_a_positive_patient_with_every_node_failed_leaves_the_main_analysis_and_is_missed_in_the_worst_case(tmp_path):
+    drop = tuple(f"patient_022_node_{n}" for n in range(5))   # centre 1 (H2), a positive patient (pN1)
+    paths = build(tmp_path, drop=drop)
+    res = evaluate.run(paths, n_boot=40)
+    rows = _patient_worst_case(paths, drop)
+    assert rows["patient_022"][0] == 1 and np.isnan(rows["patient_022"][2]) and rows["patient_022"][3] == -np.inf
+    for set_name in ("c17-held", "c17-h2"):
+        c = res["counts"][set_name]
+        assert c["patients_without_a_scored_node"] == 1 and c["patients_with_a_failed_node"] == 1
+        assert c["patients_scored"] == c["patients"] - 1 and c["failed"] == 5
+    main, worst = res["patient_level"]["M"]["unadapted"], res["worst_case"]["patient_level"]
+    for set_name, keep in (("c17-held", lambda c: True), ("c17-h2", lambda c: c in H2_CENTRES)):
+        sel = [r for r in rows.values() if keep(r[1])]
+        scored = [r for r in sel if np.isfinite(r[2])]
+        assert main[set_name]["n"] == len(scored) == len(sel) - 1          # the main analysis drops the patient
+        assert main[set_name]["auc"]["point"] == stats.auc(np.array([r[0] for r in scored]),
+                                                           np.array([r[2] for r in scored]))
+        w = worst[set_name]
+        assert w["n"] == len(sel) and w["n_pos"] == main[set_name]["n_pos"] + 1   # the worst case keeps it, missed
+        assert w["patients_with_a_failed_node"] == 1 and w["n_failed"] == 5
+        assert w["auc"]["point"] == stats.auc(np.array([r[0] for r in sel]), np.array([r[3] for r in sel]))
+        assert w["auc"]["point"] <= main[set_name]["auc"]["point"]
+        assert w["sens_triage"]["point"] <= main[set_name]["sens_triage"]["point"]
+    assert res["worst_case"]["h2"]["n"] == res["h2"]["n"] + 5
+    assert res["worst_case"]["h2"]["auc"]["point"] <= res["h2"]["auc"]["point"]
