@@ -337,6 +337,7 @@ def localisation(paths: Paths, out_csv: Path) -> dict:
     A slide whose annotation is not on disk is listed under annotation_missing; one with no tumour tile is reported
     as such and has no AUC. out_csv: slide_id, class, n_tiles, n_tumour, n_excluded, auc, note. Returns
     {"n_positive", "n_scored", "median", "q1", "q3", "no_tumour_tile", "annotation_missing"}."""
+    evaluate.check_stamp2(paths)
     labels = evaluate.read_c16_test_labels(paths)
     rows, aucs, missing, no_tumour = [], [], [], []
     for sid in _positives(paths):
@@ -370,19 +371,24 @@ def localisation(paths: Paths, out_csv: Path) -> dict:
 
 class _Removal:
     """The ensemble logit of one slide after any set of tiles is removed, without re-running the models on the bag.
-    The tile embeddings do not depend on the other tiles, and the attention softmax renormalises over the kept tiles:
-    softmax over a subset is w[keep] / w[keep].sum(), so the logit is exactly mil.ensemble_logit on h[keep]."""
+    The tile embeddings do not depend on the other tiles, and the attention softmax renormalises over the kept tiles,
+    so the logit is exactly mil.ensemble_logit on h[keep]. The kept weights come from the attention scores by a
+    log-sum-exp over the kept tiles, so no kept subset can underflow to 0/0."""
 
     def __init__(self, models: list[mil.ABMIL], h: Tensor):
         h = h.float()
-        self.w, self.s, self.bias = [], [], []
+        self.a, self.s, self.bias = [], [], []
         with torch.no_grad():
             was = [m.training for m in models]
             try:
                 for m in models:
                     m.eval()
-                    x, w = m._embed(h)
-                    self.w.append(w.double().numpy())
+                    x = m.fc(h)
+                    if m.pooling == "mean":
+                        a = torch.zeros(len(h))
+                    else:
+                        a = m.attention_c(m.attention_a(x) * m.attention_b(x)).squeeze(-1)
+                    self.a.append(a.double().numpy())
                     self.s.append((x @ m.classifier.weight.T).squeeze(-1).double().numpy())
                     self.bias.append(float(m.classifier.bias.squeeze()))
             finally:
@@ -390,8 +396,12 @@ class _Removal:
                     m.train(t)
 
     def logit(self, keep: np.ndarray) -> float:
-        return float(np.mean([(w[keep] * s[keep]).sum() / w[keep].sum() + b
-                              for w, s, b in zip(self.w, self.s, self.bias, strict=True)]))
+        out = []
+        for a, s, b in zip(self.a, self.s, self.bias, strict=True):
+            ak = a[keep]
+            w = np.exp(ak - (ak.max() + np.log(np.exp(ak - ak.max()).sum())))      # softmax via log-sum-exp
+            out.append(float((w * s[keep]).sum()) + b)
+        return float(np.mean(out))
 
 
 def _conditions(n: int) -> list[tuple[str, int]]:
@@ -415,6 +425,11 @@ def _errors(paths: Paths) -> dict[str, list[str]]:
     """Model M at its triage threshold on CAMELYON16 test (positive = prob >= triage, as stats.sens_spec):
     the true positives, false negatives and false positives, sorted."""
     labels, prob, t = evaluate.read_c16_test_labels(paths), _predictions(paths), _triage(paths)
+    if set(prob) != set(labels):
+        raise evaluate.EvaluationError(
+            f"runs/predictions/M.csv ({len(prob)} c16-test slides) and the test labels ({len(labels)}) do not cover "
+            f"the same slides: {len(set(labels) - set(prob))} without a prediction, "
+            f"{len(set(prob) - set(labels))} without a label")
     out: dict[str, list[str]] = {"TP": [], "FN": [], "FP": []}
     for sid in sorted(prob):
         y = labels[sid][0]
@@ -432,6 +447,7 @@ def deletion_test(paths: Paths, out_csv: Path) -> dict:
     positives]), without replacement). k >= n tiles is recorded and skipped. out_csv: slide_id, condition, n_tiles,
     k, top_drop, random_drop, note. Returns {"n_slides", "conditions": {name: {n_slides, n_skipped,
     median_top_drop, median_random_drop, ratio}}}."""
+    evaluate.check_stamp2(paths)
     models = mil.load_fold_models(paths, "M")
     if not models:
         raise FileNotFoundError(f"no fold models in {paths.runs / 'M'}")
@@ -469,7 +485,7 @@ def deletion_test(paths: Paths, out_csv: Path) -> dict:
         done = [r for r in mine if not r["note"]]
         top = float(np.median([float(r["top_drop"]) for r in done])) if done else math.nan
         rand = float(np.median([float(r["random_drop"]) for r in done])) if done else math.nan
-        ratio = top / rand if done and rand not in (0.0,) and not math.isnan(rand) else None
+        ratio = top / rand if done and rand != 0 and not math.isnan(rand) else None
         conditions[name] = {"n_slides": len(done), "n_skipped": len(mine) - len(done), "median_top_drop": top,
                             "median_random_drop": rand, "ratio": ratio}
     return {"n_slides": len(tp), "conditions": conditions}
@@ -505,6 +521,7 @@ def error_review_sheets(paths: Paths, out_dir: Path) -> Path:
     """One PNG per false negative and false positive of model M at its triage threshold on CAMELYON16 test (thumbnail,
     contribution map, the GALLERY_TILES top tiles), and out_dir/error_review.csv: slide_id, error (FN/FP), category,
     note. The author fills category with one of ERROR_CATEGORIES; a rerun keeps what is already filled in."""
+    evaluate.check_stamp2(paths)
     err = _errors(paths)
     todo = sorted([(s, "FN") for s in err["FN"]] + [(s, "FP") for s in err["FP"]])
     files = feature_files(paths, "c16", [s for s, _ in todo])
@@ -522,15 +539,25 @@ def error_review_sheets(paths: Paths, out_dir: Path) -> Path:
                out_dir / f"{sid}.png")
         old = kept.get(sid, {})
         rows.append({"slide_id": sid, "error": kind, "category": old.get("category", ""), "note": old.get("note", "")})
+    stale = "no longer an error at this threshold; "
+    now = {sid for sid, _ in todo}
+    for sid, old in sorted(kept.items()):
+        if sid not in now and old["category"]:
+            note = old["note"] if old["note"].startswith(stale) else stale + old["note"]
+            rows.append({"slide_id": sid, "error": old["error"], "category": old["category"], "note": note})
     _write_csv(csv_path, ["slide_id", "error", "category", "note"], rows)
     return out_dir
 
 
-def download_test_annotations(paths: Paths, urlopen=urllib.request.urlopen) -> list[str]:
+ABSENT_STATUS = (403, 404)      # a public bucket answers 403 as well as 404 for a key that is not there
+
+
+def download_test_annotations(paths: Paths, urlopen=urllib.request.urlopen) -> dict[str, int]:
     """The annotations of the positive CAMELYON16 test slides, into data/qc/annotations_test/; a file already there
-    is kept, a 404 is recorded and the slide skipped. Behind the gate. Returns the slides the bucket has none for."""
+    is kept, a 404 or 403 is recorded with its status and the slide skipped, any other HTTP error aborts. Behind the
+    gate. Returns {slide_id: status} of the slides the bucket has none for."""
     evaluate.check_stamp2(paths)
-    missing = []
+    missing: dict[str, int] = {}
     for sid in _positives(paths):
         dest = test_annotation_dir(paths) / f"{sid}.xml"
         if dest.is_file():
@@ -538,9 +565,9 @@ def download_test_annotations(paths: Paths, urlopen=urllib.request.urlopen) -> l
         try:
             bucket.download_small(c16_test_annotation_key(sid), dest, urlopen)
         except urllib.error.HTTPError as e:
-            if e.code != 404:
+            if e.code not in ABSENT_STATUS:
                 raise
-            missing.append(sid)
+            missing[sid] = e.code
     return missing
 
 
@@ -557,7 +584,7 @@ def run_eval(paths: Paths, urlopen=urllib.request.urlopen) -> dict:
     """The gate, the annotation download, then localisation, the deletion test and the error-review sheets. Writes
     runs/explain/{localisation.csv, deletion.csv, error_review/, explain.json} and returns the summary."""
     evaluate.check_stamp2(paths)
-    download_test_annotations(paths, urlopen)
+    statuses = download_test_annotations(paths, urlopen)
     base = explain_dir(paths)
     need = [s for s in _test_ids(paths) if not _contrib_path(paths, s).is_file()]
     if need:
@@ -569,7 +596,9 @@ def run_eval(paths: Paths, urlopen=urllib.request.urlopen) -> dict:
     summary = {"localisation": loc, "deletion": dele,
                "error_review": {"false_negatives": len(err["FN"]), "false_positives": len(err["FP"])},
                "not_exhaustively_annotated": [],        # the CAMELYON16 README lists no test slide as such
-               "annotation_missing": loc["annotation_missing"], "no_tumour_tile": loc["no_tumour_tile"]}
+               "annotation_missing": loc["annotation_missing"],
+               "annotation_http_status": statuses,          # this run's 403/404 answers, by slide
+               "no_tumour_tile": loc["no_tumour_tile"]}
     summary = _clean(summary)
     (base / "explain.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
     return summary

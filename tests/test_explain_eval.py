@@ -303,3 +303,110 @@ def test_cm_explain_eval_prints_counts_only(tmp_path, monkeypatch, capsys):
 
 def test_explain_py_never_names_the_hidden_directory():
     assert "sealed" not in explain.__loader__.get_source("camelyon_mil.explain").lower()
+
+
+def test_every_public_check_gates_before_it_touches_a_file(tmp_path):
+    paths = evaluation_root(tmp_path, make_stamp=False)
+    for call in (lambda: explain.localisation(paths, tmp_path / "l.csv"),
+                 lambda: explain.deletion_test(paths, tmp_path / "d.csv"),
+                 lambda: explain.error_review_sheets(paths, tmp_path / "sheets")):
+        with pytest.raises(evaluate.EvaluationError):
+            call()
+    assert not (paths.qc / "annotations_test").exists() and not (tmp_path / "l.csv").exists()
+    assert not (tmp_path / "sheets").exists()
+
+
+def test_the_subset_logit_survives_attention_scores_that_underflow_the_full_softmax():
+    m = mil.ABMIL(8, "attention")
+    with torch.no_grad():
+        for p in m.parameters():
+            p.zero_()
+        m.fc[0].weight[0, 0] = 1.0
+        m.fc[0].weight[1, 1] = 1.0
+        m.attention_a[0].weight[0, 0] = 1.0
+        m.attention_b[0].bias[0] = 10.0
+        m.attention_c.weight[0, 0] = 2000.0
+        m.classifier.weight[0, 1] = 1.0
+    h = torch.zeros(12, 8)
+    h[0, 0] = 10.0                                    # the one tile that holds all of the attention
+    h[:, 1] = torch.arange(12.0)
+    removal = explain._Removal([m], h)
+    keep = np.ones(12, bool)
+    keep[0] = False                                   # w[keep] is 0 everywhere in the full softmax
+    got = removal.logit(keep)
+    assert np.isfinite(got)
+    assert got == pytest.approx(float(mil.ensemble_logit([m], h[1:])), abs=1e-5)
+
+
+def test_ratio_is_none_when_the_random_median_is_zero_and_the_csv_keeps_both(tmp_path, monkeypatch):
+    paths = _eval_root(tmp_path, monkeypatch)
+    explain.write_contributions(paths)
+    res = explain.deletion_test(paths, paths.runs / "explain" / "deletion.csv")
+    assert all(c["ratio"] is None or c["median_random_drop"] != 0 for c in res["conditions"].values())
+    with open(paths.runs / "explain" / "deletion.csv", newline="") as f:
+        assert all(r["top_drop"] and r["random_drop"] for r in csv.DictReader(f) if not r["note"])
+
+
+def test_predictions_and_labels_must_cover_the_same_slides(tmp_path, monkeypatch):
+    paths = _eval_root(tmp_path, monkeypatch)
+    explain.write_contributions(paths)
+    lines = (paths.runs / "predictions" / "M.csv").read_text().splitlines()
+    kept = [x for x in lines if not x.startswith("test_004,")]
+    (paths.runs / "predictions" / "M.csv").write_text("\n".join(kept) + "\n")
+    with pytest.raises(evaluate.EvaluationError, match="1 without a prediction"):
+        explain.error_review_sheets(paths, paths.runs / "explain" / "error_review")
+    with pytest.raises(evaluate.EvaluationError, match="do not cover the same slides"):
+        explain.deletion_test(paths, paths.runs / "explain" / "d.csv")
+
+
+def test_a_categorised_row_that_is_no_longer_an_error_is_kept_with_a_note(tmp_path, monkeypatch):
+    paths = _eval_root(tmp_path, monkeypatch)
+    explain.write_contributions(paths)
+    out = paths.runs / "explain" / "error_review"
+    explain.error_review_sheets(paths, out)
+    stale = ("slide_id,error,category,note\ntest_002,FN,,\ntest_003,FP,,\n"
+             "test_004,FP,artefact,a fold\ntest_001,FN,,\n")
+    (out / "error_review.csv").write_text(stale)
+    for _ in range(2):                                           # a second rerun must not prefix twice
+        explain.error_review_sheets(paths, out)
+        with open(out / "error_review.csv", newline="") as f:
+            rows = {r["slide_id"]: r for r in csv.DictReader(f)}
+        assert sorted(rows) == ["test_002", "test_003", "test_004"]      # the uncategorised stale test_001 is gone
+        assert rows["test_004"]["category"] == "artefact"
+        assert rows["test_004"]["note"] == "no longer an error at this threshold; a fold"
+
+
+@pytest.mark.parametrize("code", [403, 404])
+def test_a_403_or_404_is_a_missing_annotation_with_its_status(tmp_path, monkeypatch, code):
+    paths = _eval_root(tmp_path, monkeypatch)
+
+    def fake(url, timeout):
+        if url.endswith("test_005.xml"):
+            raise urllib.error.HTTPError(url, code, "x", None, None)
+        return FakeResp(_xml([("Tumor", _square(0, 0, 672, 224))]).encode())
+    res = explain.run_eval(paths, urlopen=fake)
+    assert res["annotation_missing"] == ["test_005"] and res["annotation_http_status"] == {"test_005": code}
+
+
+def test_another_http_error_aborts(tmp_path, monkeypatch):
+    paths = _eval_root(tmp_path, monkeypatch)
+
+    def fake(url, timeout):
+        raise urllib.error.HTTPError(url, 500, "boom", None, None)
+    with pytest.raises(urllib.error.HTTPError):
+        explain.run_eval(paths, urlopen=fake)
+
+
+@pytest.mark.parametrize("exc", [FileNotFoundError("x/normal_001.h5"), qc.AnnotationError("tumor_002.xml: not XML"),
+                                 urllib.error.HTTPError("http://u/tumor_003.xml", 500, "boom", None, None)])
+def test_cm_explain_eval_reports_expected_failures_in_one_line(tmp_path, monkeypatch, capsys, exc):
+    paths = _eval_root(tmp_path, monkeypatch)
+
+    def boom(p, urlopen=None):
+        raise exc
+    monkeypatch.setattr(explain, "run_eval", boom)
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["explain-eval"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("cm explain-eval: ") and err.count("\n") == 1
+    assert "normal_" not in err and "tumor_" not in err and "Traceback" not in err

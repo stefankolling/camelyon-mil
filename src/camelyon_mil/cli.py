@@ -629,12 +629,15 @@ def _main(argv: list[str] | None) -> int:
         print(f"wrote {explain.explain_dir(paths)}/")
         return 0
     if args.cmd == "explain-eval":
-        from . import evaluate, explain
+        import re
+
+        from . import evaluate, explain, qc
         try:
             evaluate.check_stamp2(paths)
             res = explain.run_eval(paths)
-        except evaluate.EvaluationError as e:
-            print("cm explain-eval: " + " ".join(str(e).split()), file=sys.stderr)
+        except (evaluate.EvaluationError, FileNotFoundError, qc.AnnotationError, urllib.error.HTTPError) as e:
+            msg = re.sub(r"(?:normal|tumor)_\d+", "<slide>", " ".join(str(e).split()))     # never a training slide id
+            print(f"cm explain-eval: {type(e).__name__}: {msg}", file=sys.stderr)
             return 1
         loc, dele, err = res["localisation"], res["deletion"], res["error_review"]
         print(f"localisation: {loc['n_scored']} of {loc['n_positive']} positive slides scored, tile AUC median "
