@@ -73,6 +73,46 @@ def test_levels_map_to_pages_exactly_or_for_philips_through_the_tile_padding():
         tifflayout.map_levels([(512, 512)], strips, "generic-tiff")
 
 
+_P80_LEVELS = [(155136, 78336), (77568, 39168), (38784, 19584), (19392, 9792), (9696, 4896), (4848, 2448),
+               (2424, 1224), (1212, 612), (606, 306), (303, 153)]
+_P80_PAGES = [(155136, 78336), (77824, 39424), (38912, 19968), (19456, 9728), (9728, 5120), (5120, 2560),
+              (2560, 1536), (1536, 1024), (1024, 512), (512, 512)]
+
+
+def _p80_layout(pages=_P80_PAGES, extra_tiled=()):
+    tiled = tuple(_layout_page(w, h) for w, h in [*pages, *extra_tiled])
+    strips = PageLayout(1756, 801, False, 0, 0, np.zeros(1), np.ones(1), 7)
+    return tiled, TiffLayout(0, True, (*tiled, strips), ())
+
+
+def test_philips_pages_a_little_smaller_than_their_level_map_in_file_order():
+    # patient_080_node_2: level 3 is 19392 × 9792, its page 19456 × 9728 (64 px wider, 64 px shorter)
+    tiled, layout = _p80_layout()
+    assert tifflayout.map_levels(_P80_LEVELS, layout, "philips") == list(tiled)
+    with pytest.raises(SparseLayoutError, match="level 1"):
+        tifflayout.map_levels(_P80_LEVELS, layout, "generic-tiff")
+
+
+def test_the_order_rule_refuses_a_page_a_whole_tile_off_or_a_tiled_page_too_many():
+    pages = [*_P80_PAGES]
+    pages[3] = (19456, 9728 - 512)
+    _, short = _p80_layout(pages)
+    with pytest.raises(SparseLayoutError, match="order rule"):
+        tifflayout.map_levels(_P80_LEVELS, short, "philips")
+    _, more = _p80_layout(extra_tiled=[(300, 300)])
+    with pytest.raises(SparseLayoutError, match="11 tiled pages for 10 levels"):
+        tifflayout.map_levels(_P80_LEVELS, more, "philips")
+
+
+def test_box_tiles_on_a_page_shorter_than_its_level_stays_inside_the_pages_grid():
+    page = _layout_page(19456, 9728)                     # 38 × 19 tiles; the level is 9792 px high: 20 rows
+    got = tifflayout.box_tiles([(0, 9792 - 64, 19392, 64)], page)
+    assert page.tiles_down == 19
+    assert got and len(got) <= page.tiles_across
+    assert all(0 <= o < len(page.offsets) for o, _ in got)           # offsets here are the tile indices
+    assert all(o // page.tiles_across == page.tiles_down - 1 for o, _ in got)   # only the last row of the page
+
+
 def copy_ranges(src: Path, dst: Path, ranges) -> Path:
     """A sparse copy of src by hand: the file's size, with only the given (offset, length) ranges filled in."""
     with open(src, "rb") as fin, open(dst, "wb") as fout:

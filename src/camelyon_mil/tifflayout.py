@@ -122,12 +122,7 @@ def file_layout(path: Path | str) -> TiffLayout:
         return parse_layout(fh, os.fstat(fh.fileno()).st_size)
 
 
-def map_levels(level_dims, layout: TiffLayout, vendor: str) -> list[PageLayout]:
-    """The TIFF page behind each OpenSlide level: the tiled page of exactly the level's size. A Philips slide
-    (vendor "philips") stores its levels padded to whole tiles, and OpenSlide clips the padding: there the page may
-    be larger, by less than one tile. Anything but exactly one candidate page per level raises SparseLayoutError,
-    and so does a level's page in a compression that might decode an absent tile silently (ABSENT_TILE_FAILS)."""
-    tiled = [p for p in layout.pages if p.tiled]
+def _match_levels(level_dims, tiled: list[PageLayout], vendor: str) -> list[PageLayout]:
     out = []
     for k, (w, h) in enumerate(level_dims):
         cands = [p for p in tiled if (p.width, p.height) == (w, h)]
@@ -138,6 +133,43 @@ def map_levels(level_dims, layout: TiffLayout, vendor: str) -> list[PageLayout]:
             raise SparseLayoutError(f"OpenSlide level {k} ({w} × {h} px) matches {len(cands)} tiled TIFF pages, "
                                     "not exactly one")
         out.append(cands[0])
+    return out
+
+
+def _order_rule_failure(level_dims, tiled: list[PageLayout]) -> str:
+    """Why the tiled pages in file order are not the levels in order; "" when they are."""
+    if len(tiled) != len(level_dims):
+        return f"{len(tiled)} tiled pages for {len(level_dims)} levels"
+    for k, ((w, h), p) in enumerate(zip(level_dims, tiled, strict=True)):
+        if not (abs(p.width - w) < p.tile_w and abs(p.height - h) < p.tile_h):
+            return f"level {k} ({w} × {h} px) is not within one tile of page {p.width} × {p.height}"
+    return ""
+
+
+def map_levels(level_dims, layout: TiffLayout, vendor: str) -> list[PageLayout]:
+    """The TIFF page behind each OpenSlide level: the tiled page of exactly the level's size. A Philips slide
+    (vendor "philips") stores its levels padded to whole tiles, and OpenSlide clips the padding: there the page may
+    be larger, by less than one tile, with the same tile counts. Anything but exactly one candidate page per level
+    raises SparseLayoutError, and so does a level's page in a compression that might decode an absent tile silently
+    (ABSENT_TILE_FAILS).
+
+    Only when that per-level matching fails, and only for Philips, the order rule applies to the whole slide: the
+    k-th tiled page is the k-th level, provided there are exactly as many tiled pages as levels and every page is
+    within less than one tile of its level on both axes (so a page may also be a little smaller, e.g. 64 px shorter).
+    That is right because OpenSlide's philips driver takes the tiled directories in file order as its levels and
+    sets each level's size from level 0 and the level's downsample, which cuts off the padding. A tile outside a
+    page's grid does not exist and OpenSlide's simple grid reads it as empty; box_tiles clips to the page's grid, so
+    a sparse copy decodes what the whole file decodes. A generic TIFF has no fallback."""
+    tiled = [p for p in layout.pages if p.tiled]
+    try:
+        out = _match_levels(level_dims, tiled, vendor)
+    except SparseLayoutError as e:
+        if vendor != "philips":
+            raise
+        reason = _order_rule_failure(level_dims, tiled)
+        if reason:
+            raise SparseLayoutError(f"{e}; order rule: {reason}") from None
+        out = list(tiled)
     if len({id(p) for p in out}) != len(out):
         raise SparseLayoutError("two OpenSlide levels map to the same TIFF page")
     for k, p in enumerate(out):
