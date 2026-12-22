@@ -334,7 +334,9 @@ def test_the_card_says_the_test_slides_were_processed_with_their_labels_withheld
     for claim in ("unopened", "unseen", "never seen"):
         assert claim not in md.lower(), claim
     assert ("Their slides were processed like the others (features extracted, thumbnails checked), but their labels "
-            "were withheld until the models and their predictions were frozen and time-stamped") in md
+            "were withheld from the author and from training until the models and their predictions were frozen and "
+            "time-stamped (OpenTimestamps). The one exception is the split code: it read the CAMELYON17 node status "
+            "to stratify the split, and only aggregate class counts were shown.") in md
 
 
 def test_the_anchors_carry_their_source_and_the_h2_anchor_is_a_benchmark_for_camelyon17(built):
@@ -345,6 +347,8 @@ def test_the_anchors_carry_their_source_and_the_h2_anchor_is_a_benchmark_for_cam
     assert "0.884, the AUC of the best of the 11 pathologists reading under time pressure, measured on the " \
            "CAMELYON16 test slides (Ehteshami Bejnordi et al., JAMA 2017)" in h1
     assert "0.810, the panel mean" in h2 and "measured on the CAMELYON16 test slides" in h2
+    assert "reading under time pressure (the same panel as the H1 anchor)" in h2
+    assert "a pathologist without a time limit reached an AUC of 0.966 in the same study" in h2
     assert "a benchmark, not a measurement in these hospitals (SAP §2.2)" in h2
 
 

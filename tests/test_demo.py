@@ -412,7 +412,6 @@ def test_the_space_card_has_the_required_front_matter_and_text():
     assert pins["gradio"] == front["sdk_version"]
 
 
-
 def test_the_space_card_states_its_licences_limits_and_mask_approximation():
     text = " ".join((DEMO / "README.md").read_text().split())
     assert "This Space's code (`app.py`, `core.py`) and the model weights: CC BY-NC 4.0." in text

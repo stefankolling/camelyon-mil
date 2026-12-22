@@ -70,10 +70,14 @@ def h1_anchor_text(a: str) -> str:
             f"test slides ({ANCHOR_SOURCE})")
 
 
-def h2_anchor_text(a: str, c17: bool = True) -> str:
-    """The H2 anchor with its context; beside CAMELYON17 results it is a benchmark, not a measurement there."""
-    return (f"{a}, the panel mean: the mean AUC of the 11 pathologists, measured on the CAMELYON16 test slides "
-            f"({ANCHOR_SOURCE})" + (f"; for the CAMELYON17 hospitals {BENCHMARK}" if c17 else ""))
+def h2_anchor_text(a: str, c17: bool = True, also: str = "") -> str:
+    """The H2 anchor with its context; beside CAMELYON17 results it is a benchmark, not a measurement there.
+    `also` is a further SAP section to cite in the same parentheses as the benchmark's (SAP §2.2)."""
+    bench = BENCHMARK.replace("(SAP §2.2)", f"(SAP §2.2, {also})") if also else BENCHMARK
+    return (f"{a}, the panel mean: the mean AUC of the 11 pathologists reading under time pressure (the same panel as "
+            f"the H1 anchor), measured on the CAMELYON16 test slides ({ANCHOR_SOURCE}); a pathologist without a time "
+            f"limit reached an AUC of 0.966 in the same study"
+            + (f"; for the CAMELYON17 hospitals {bench}" if c17 else ""))
 
 
 class NotRun(Exception):
@@ -336,7 +340,7 @@ def _roc_axes(title: str, c17: bool = False):
 
 
 @marks_flags
-@reads("runs/results/results.json")
+@reads("runs/results/results.json and runs/results/tables/roc_curves.csv")
 def fig_roc_c16(ctx: Ctx, path: Path) -> None:
     res, rows = ctx.need_results(), ctx.csv(ctx.tables / "roc_curves.csv", ROC_COLUMNS)
     pts = _roc_points(rows, MAIN, "unadapted", "c16-test")
@@ -354,7 +358,7 @@ def fig_roc_c16(ctx: Ctx, path: Path) -> None:
 
 
 @marks_flags
-@reads("runs/results/results.json")
+@reads("runs/results/results.json and runs/results/tables/roc_curves.csv")
 def fig_roc_c17(ctx: Ctx, path: Path) -> None:
     res, rows = ctx.need_results(), ctx.csv(ctx.tables / "roc_curves.csv", ROC_COLUMNS)
     pts = _roc_points(rows, MAIN, "unadapted", "c17-h2")
@@ -714,7 +718,7 @@ def sec_hypotheses(ctx: Ctx, notes: list[str]) -> list[str]:
     else:
         h2_text = (f"**H2: not tested (H1 not met); descriptive only.** The AUC of model M, unadapted, on C17-H2 is "
                    f"{est(h2['auc'])}, n = {n_text(h2)} slides of {h2['n_patients']} patients; no decision is "
-                   f"drawn against {h2_anchor_text(f'{a2:.3f}')} (SAP §4.2). Status in results.json: {status}.")
+                   f"drawn against {h2_anchor_text(f'{a2:.3f}', also='§4.2')}. Status in results.json: {status}.")
     lines += [h2_text, ""]
     sb = h2["slide_bootstrap"]
     dl = h1["delong"]
@@ -1016,6 +1020,8 @@ def sec_sensitivity(ctx: Ctx) -> list[str]:
                     [[", ".join(map(str, e.get("centres", []))), n_text(e), est(e.get("auc")),
                       {True: "yes", False: "no"}.get(e.get("lo_above_h2_anchor"), "–")] for e in hm.values()])
               if hm else ["Not run: results.json has no hospital-mapping analysis.", ""])
+    if hm and (res.get("h2") or {}).get("status") == "not tested":
+        lines += ["The \"lower bound above the H2 anchor\" column is descriptive; H2 was not tested (H1 not met).", ""]
     # (6) test_116
     t = res.get("test_116")
     lines += ["**6. H1 without test_116** (it shares a pathology case with a training slide, SAP §3.2)", ""]
@@ -1123,7 +1129,7 @@ def _deletion_lines(ctx: Ctx, ex: dict, notes: list[str]) -> list[str]:
              "when the top tiles are removed, against the same number of random tiles (mean of 100 draws). Per "
              "number of tiles removed: the median drop for the top tiles, the median drop for random tiles and their "
              "difference (top − random). Removing random low-contribution tiles barely moves the logit, so the "
-             f"random median sits near 0 with an unstable sign: the ratio top / random is given only where the "
+             f"random median can sit near 0, with an unstable sign: the ratio top / random is given only where the "
              f"median random drop exceeds {cutoff:g} in the logit, and is otherwise not defined (deviations entry "
              f"{ctx.deviation('ratio')}). Every slide's values are in `runs/explain/deletion.csv`.", ""]
     cond = dele["conditions"]

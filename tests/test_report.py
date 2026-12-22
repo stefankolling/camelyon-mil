@@ -152,6 +152,22 @@ def test_without_h1_met_h2_is_reported_as_not_tested_and_descriptive(root, monke
     assert "**H1: not met.**" in md and "**H2: not tested (H1 not met); descriptive only.**" in md
 
 
+def test_the_hospital_mapping_table_says_it_is_descriptive_when_h2_was_not_tested(root, monkeypatch):
+    res_path = root.runs / "results" / "results.json"
+    res = json.loads(res_path.read_text())
+    res["h1"]["met"] = False
+    res["h2"].update(status="not tested", met=None, label="descriptive")
+    res_path.write_text(json.dumps(res))
+    monkeypatch.setattr(evaluate, "check_stamp2", lambda p: {"stamp_commit": "abc"})
+    report.run(root)
+    md = (root.root / "docs" / "results.md").read_text()
+    sens = md.split("**5. The hospital mapping**")[1].split("**6.")[0]
+    assert "lower bound above the H2 anchor" in sens
+    assert "is descriptive; H2 was not tested (H1 not met)." in sens
+    assert "(SAP §2.2, §4.2)" in md and "(SAP §2.2) (SAP §4.2)" not in md
+    assert "a pathologist without a time limit reached an AUC of 0.966 in the same study" in md
+
+
 def test_the_deviations_section_lists_every_row_the_firth_arms_and_the_changes(root, monkeypatch):
     res_path = root.runs / "results" / "results.json"
     res = json.loads(res_path.read_text())

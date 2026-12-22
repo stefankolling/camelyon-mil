@@ -247,8 +247,10 @@ def build_card(config: dict, res: dict | None) -> str:
         "every slide was drawn: the raw tiles, or one of 4 precomputed versions in which the tile images were "
         "perturbed in HED colour space before feature extraction (SAP §6.3, §6.4).",
         "- **Not trained on:** the CAMELYON16 test slides and the CAMELYON17 held-out slides. Their slides were "
-        "processed like the others (features extracted, thumbnails checked), but their labels were withheld until "
-        "the models and their predictions were frozen and time-stamped (OpenTimestamps).",
+        "processed like the others (features extracted, thumbnails checked), but their labels were withheld "
+        "from the author and from training until the models and their predictions were frozen and time-stamped "
+        "(OpenTimestamps). The one exception is the split code: it read the CAMELYON17 node status to stratify the "
+        "split, and only aggregate class counts were shown.",
         f"- **Recalibration only:** {rc['fitted_on']}.",
         "- Source: the CAMELYON open data (CC0; Litjens et al., GigaScience 2018).", "",
         "## Evaluation", "",
