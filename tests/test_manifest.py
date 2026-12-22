@@ -181,7 +181,7 @@ def test_no_test_label_reaches_meta(tmp_path):
     assert not [f for f in files if "evaluation" in f.name]
 
 
-def test_only_config_bucket_and_manifest_mention_sealed():
+def test_only_config_bucket_manifest_and_split_mention_sealed():
     src = Path(manifest.__file__).parent
     assert {p.name for p in src.glob("*.py") if "sealed" in p.read_text().lower()} == {
-        "config.py", "bucket.py", "manifest.py"}
+        "config.py", "bucket.py", "manifest.py", "split.py"}

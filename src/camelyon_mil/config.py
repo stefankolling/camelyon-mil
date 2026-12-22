@@ -27,6 +27,8 @@ REGION_TILES = 8           # region edge in tiles, read in one go
 NUM_WORKERS = 4            # benchmark 2026-12-19: more readers were slower
 N_AUG_VIEWS = 4
 HED_SIGMA = 0.05           # Tellez et al. 2019 "HED-light"; verified in Task 8
+SPLIT_SEED = 2017          # the CAMELYON17 patient split (split.py): fixed before the split is drawn, drawn once
+N_ADAPT_PER_CENTRE = 5     # adaptation patients per CAMELYON17 centre; the other 15 are held out (spec §4.2)
 JPEG_QUALITY = 90
 
 # Downloads (fetch.py): a network outage pauses the run instead of failing its slides

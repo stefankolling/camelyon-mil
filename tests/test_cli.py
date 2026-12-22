@@ -413,3 +413,18 @@ def test_qc_tumour_skips_a_slide_with_an_unreadable_annotation_and_measures_the_
     assert "skipped 2 slides with an unreadable annotation: tumor_002, tumor_003" in out
     with open(paths.qc / "tumour_coverage.csv") as f:
         assert [r["slide_id"] for r in csv.DictReader(f)] == ["tumor_001"]
+
+
+def test_split_without_the_duplicates_decision_exits_1_and_says_why(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    paths = config.project_paths(tmp_path)
+    pids = [f"patient_{k:03d}" for k in range(5)]                 # one centre of 5 patients, one node each
+    manifest.write_records(paths.manifest, [manifest.SlideRecord(f"{p}_node_0", "c17", "labelled", 0, p, "k", 1, "",
+                                                                 "") for p in pids])
+    manifest.write_dicts(paths.sealed / "c17_labels.csv",
+                         [{"slide_id": p, "level": "patient", "stage": "pN0", "center": "0"} for p in pids]
+                         + [{"slide_id": f"{p}_node_0", "level": "slide", "stage": "negative", "center": "0"}
+                            for p in pids])
+    assert cli.main(["split"]) == 1
+    assert "c17_duplicates.csv is missing" in capsys.readouterr().err
+    assert not (paths.docs_data / "c17_split.csv").exists()

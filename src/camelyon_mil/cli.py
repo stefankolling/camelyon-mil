@@ -87,6 +87,8 @@ def build_parser() -> argparse.ArgumentParser:
                                         "centres match a CAMELYON16 one (needs `cm probe` of both sets)")
     sub.add_parser("qc-overlap", help="check 4: near-duplicate slides across CAMELYON16 and CAMELYON17 "
                                       "(perceptual hashes; needs `cm probe --set c17`)")
+    sub.add_parser("split", help="draw the CAMELYON17 patient split once (docs/data/c17_split.csv; needs "
+                                 "docs/data/c17_duplicates.csv)")
     qg = sub.add_parser("qc-glass", help="check 5: tinted glass the tissue mask takes for tissue, on every "
                                          "CAMELYON16 feature file and CAMELYON17 probe image")
     qg.add_argument("--jobs", type=int, default=4)
@@ -441,6 +443,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"warning: {len(res['c17_missing'])} CAMELYON17 slides have no probe image: "
                   + ", ".join(res["c17_missing"][:20]) + (" …" if len(res["c17_missing"]) > 20 else ""))
         print(f"table: {paths.qc / 'glass.csv'}; sheet: {paths.qc / 'glass_flagged.png'}")
+        return 0
+    if args.cmd == "split":
+        from collections import Counter
+
+        from .split import SplitError, run
+        try:
+            rows = run(paths)
+        except SplitError as e:
+            print(f"cm split: {e}", file=sys.stderr)
+            return 1
+        by = Counter((r["center"], r["role"]) for r in rows)
+        for c in sorted({r["center"] for r in rows}):
+            print(f"centre {c}: " + ", ".join(f"{role} {by[(c, role)]}" for role in ("adaptation", "held-out",
+                                                                                   "excluded")))
+        print(f"split: {paths.docs_data / 'c17_split.csv'}; counts: {paths.meta / 'c17_split_counts.csv'}")
         return 0
     if args.cmd == "data-report":
         from .validation import write_report
