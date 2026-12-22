@@ -100,7 +100,7 @@ def test_train_fold_learns_and_is_deterministic():
     assert hist2 == hist
 
 
-def _root(tmp_path, n=30):
+def _root(tmp_path, n=30, extra=()):
     paths = Paths(tmp_path)
     rng = np.random.default_rng(1)
     recs = []
@@ -110,8 +110,11 @@ def _root(tmp_path, n=30):
         x = rng.normal(size=(12, 16))
         if y:
             x[:3, 0] += 2
+        feats = {"phikon_raw": x}
+        for name in extra:
+            feats[name] = rng.normal(size=(4, 12, 16) if name == "phikon_hed" else (12, 16))
         store.write_slide(paths.features / "c16" / f"{sid}.h5", coords0=np.arange(24).reshape(12, 2),
-                          tile_size0=224.0, mpp0=0.5, features={"phikon_raw": x},
+                          tile_size0=224.0, mpp0=0.5, features=feats,
                           thumbnail=np.zeros((4, 4, 3), np.uint8), tissue_mask=np.ones((4, 4), bool),
                           attrs={"mask_method": MASK_METHOD})
         recs.append(manifest.SlideRecord(sid, "c16", "train", (i // 2) % 2, sid, f"k/{sid}", 1, "x",
@@ -184,3 +187,64 @@ def test_train_arms_loads_once_and_drops_after_the_last_arm(tmp_path, monkeypatc
     mil.train_arms(paths, ["A-raw", "B-mean"], torch.device("cpu"), 2, log=lambda s: None)
     assert loads == [["phikon_raw"]]
     assert (paths.runs / "A-raw" / "oof.csv").exists() and (paths.runs / "B-mean" / "oof.csv").exists()
+
+
+def test_prob_from_logit_does_not_saturate():
+    p20, p25 = mil.prob_from_logit(20.0), mil.prob_from_logit(25.0)
+    assert p20 < p25 < 1.0
+    assert mil.prob_from_logit(0.0) == 0.5 and mil.prob_from_logit(-30.0) > 0.0
+
+
+def test_train_fold_version_draw_order(monkeypatch):
+    arm = mil.Arm("V", ("phikon_raw", "phikon_hed"), "phikon_raw", "attention", in_dim=16)
+    bags, labels = _bags(n=8, tiles=5)
+    hed = {s: torch.randn(4, 5, 16).half() for s in labels}
+    bags.add(mil.Bags({"phikon_hed": hed}))
+    used = []
+    real = mil.Bags.train_version
+    monkeypatch.setattr(mil.Bags, "train_version",
+                        lambda self, a, sid, v: (used.append((sid, v)), real(self, a, sid, v))[1])
+    ids = sorted(labels)
+    fit, val = ids[:6], ids[6:]
+    mil.train_fold(arm, bags, labels, fit, val, 3, torch.device("cpu"), max_epochs=3, log=lambda s: None)
+    expect = []
+    for epoch in range(3):
+        rng = np.random.default_rng([mil.MASTER_SEED, 3, epoch])
+        order = [fit[j] for j in rng.permutation(len(fit))]
+        expect += [(sid, int(rng.integers(0, 5))) for sid in order]
+    assert used == expect
+    assert {v for _, v in used} > {0}
+
+
+def test_train_arms_drops_features_after_the_last_arm_that_needs_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(gitinfo, "git_head", lambda root: "abc123")
+    paths = _root(tmp_path, extra=("phikon_hed", "phikon_macenko"))
+    two = ("phikon_raw", "phikon_hed")
+    small = {"M": mil.Arm("M", two, "phikon_raw", "attention", in_dim=16),
+             "A-raw": mil.Arm("A-raw", ("phikon_raw",), "phikon_raw", "attention", in_dim=16),
+             "A-mac": mil.Arm("A-mac", ("phikon_macenko",), "phikon_macenko", "attention", in_dim=16),
+             "B-mean": mil.Arm("B-mean", two, "phikon_raw", "mean", in_dim=16)}
+    monkeypatch.setattr(mil, "ARMS", small)
+    during, holder = {}, []
+    real = mil.train_arm
+
+    def spy(paths, arm, bags, *a, **k):
+        holder.append(bags)
+        during[arm.name] = bags.features()
+        return real(paths, arm, bags, *a, **k)
+
+    monkeypatch.setattr(mil, "train_arm", spy)
+    mil.train_arms(paths, ["A-mac", "A-raw", "B-mean", "M"], torch.device("cpu"), 1, log=lambda s: None)
+    assert list(during) == ["M", "B-mean", "A-raw", "A-mac"]
+    assert during["M"] == during["B-mean"] == {"phikon_raw", "phikon_hed"}
+    assert during["A-raw"] == {"phikon_raw"}
+    assert during["A-mac"] == {"phikon_macenko"}
+    assert holder[0].features() == set()
+
+
+@pytest.mark.parametrize("argv", [["--max-epochs", "0"], ["--device", "mps"]])
+def test_cm_train_rejects_bad_options(tmp_path, monkeypatch, capsys, argv):
+    monkeypatch.setenv("CM_ROOT", str(tmp_path))
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    assert cli.main(["train", "--arm", "A-raw", *argv]) == 1
+    assert len(capsys.readouterr().err.strip().splitlines()) == 1

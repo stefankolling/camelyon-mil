@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy.special import expit
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from torch import Tensor, nn
 
@@ -237,6 +238,12 @@ class EarlyStopping:
         return True
 
 
+def prob_from_logit(logit: float) -> float:
+    """sigmoid(logit) in float64 and numerically stable: logits 20 and 25 stay distinct, so no ties at 1.0 for the
+    thresholds (§6.5)."""
+    return float(expit(np.float64(logit)))
+
+
 def _to(x: Tensor, device) -> Tensor:
     return x.to(device=device, dtype=torch.float32)
 
@@ -334,7 +341,7 @@ def train_arm(paths: Paths, arm: Arm, bags: Bags, labels: dict[str, int], centre
         with torch.no_grad():
             for sid in test_ids:
                 logit = float(model(_to(bags.infer(arm, sid), device))[0].item())
-                oof.append((sid, k, logit, float(torch.sigmoid(torch.tensor(logit)).item())))
+                oof.append((sid, k, logit, prob_from_logit(logit)))
     oof.sort()
     _write_csv(out / "oof.csv", ["slide_id", "fold", "logit", "prob"], oof)
     _write_csv(out / "folds.csv", ["slide_id", "fold"], sorted((sid, k) for k, f in enumerate(folds) for sid in f))

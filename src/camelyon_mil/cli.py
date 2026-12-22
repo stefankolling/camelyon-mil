@@ -104,9 +104,10 @@ def build_parser() -> argparse.ArgumentParser:
     qg.add_argument("--jobs", type=int, default=4)
     tr = sub.add_parser("train", help="train the MIL arms: stratified 5-fold CV on the CAMELYON16 training slides")
     tr.add_argument("--arm", choices=["M", "A-raw", "A-mac", "B-mean", "B-r50", "all"], required=True)
-    tr.add_argument("--max-epochs", type=int, default=None)
+    tr.add_argument("--max-epochs", type=int, default=None, help="at least 1 (default: the SAP's 200)")
     tr.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto")
-    tr.add_argument("--force", action="store_true", help="overwrite an existing runs/<arm>/")
+    tr.add_argument("--force", action="store_true", help="overwrite an existing runs/<arm>/; a crash mid-arm leaves a "
+                    "partial runs/<arm>/, so rerun with --force")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
                                       "OpenTimestamps (sends one SHA-256 to the public calendars)")
@@ -512,6 +513,9 @@ def _main(argv: list[str] | None) -> int:
         return 0
     if args.cmd == "train":
         from . import mil
+        if args.max_epochs is not None and args.max_epochs < 1:
+            print("cm train: --max-epochs must be at least 1", file=sys.stderr)
+            return 1
         names = list(mil.TRAIN_ORDER) if args.arm == "all" else [args.arm]
         existing = [n for n in names if (paths.runs / n).exists()]
         if existing and not args.force:
@@ -520,8 +524,12 @@ def _main(argv: list[str] | None) -> int:
             return 1
         import torch
         device = args.device
+        if device == "mps" and not torch.backends.mps.is_available():
+            print("cm train: --device mps, but MPS is not available on this machine", file=sys.stderr)
+            return 1
         if device == "auto":
             device = "mps" if torch.backends.mps.is_available() else "cpu"
+        print(f"cm train: device {device}")
         epochs = mil.MAX_EPOCHS if args.max_epochs is None else args.max_epochs
         mil.train_arms(paths, names, torch.device(device), epochs)
         return 0
