@@ -132,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     em = sub.add_parser("explain-maps", help="after stamp 2: per-tile contributions of model M's fold models, a "
                                              "contribution map and a tile gallery per CAMELYON16 test slide, and the "
                                              "morphology clusters (writes runs/explain/; label-free)")
-    em.add_argument("--arm", choices=["M", "A-raw", "A-mac", "B-mean", "B-r50"], default="M")
+    em.add_argument("--arm", choices=["M"], default="M", help="SAP §7.7 explains model M only")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
                                       "OpenTimestamps (sends one SHA-256 to the public calendars)")

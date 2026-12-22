@@ -136,13 +136,13 @@ def test_clusters_recover_well_separated_blobs_and_are_deterministic(tmp_path):
     res = explain.clusters(paths, out / "clusters.png", out / "clusters.csv")
     assert res["n_tiles"] == 16                      # ceil(1 % of 100) = 1 tile per slide
     by_slide = {r["slide_id"]: r["cluster"] for r in res["rows"]}
-    assert all(r["tile"] == 0 for r in res["rows"])
+    assert all(r["tile_index"] == 0 for r in res["rows"])
     assert len({by_slide[ids[j]] for j in range(16)}) == k
     for b in range(k):
         assert by_slide[ids[b]] == by_slide[ids[b + k]]
     with open(out / "clusters.csv", newline="") as f:
         rows = list(csv.DictReader(f))
-    assert list(rows[0]) == ["cluster", "slide_id", "tile", "distance"] and len(rows) == 16
+    assert list(rows[0]) == ["cluster", "slide_id", "tile_index", "distance"] and len(rows) == 16
     assert (out / "clusters.png").stat().st_size > 0
     again = explain.clusters(paths, out / "c2.png", out / "c2.csv")
     assert again["rows"] == res["rows"] and (out / "c2.csv").read_text() == (out / "clusters.csv").read_text()
@@ -173,3 +173,38 @@ def test_cm_explain_maps_writes_the_outputs_once_the_gate_passes(tmp_path, monke
     base = paths.runs / "explain"
     assert all((base / "maps" / f"{s}.png").exists() and (base / "galleries" / f"{s}.png").exists() for s in ids)
     assert (base / "clusters.png").exists() and (base / "clusters.csv").exists()
+
+
+def test_a_single_tile_slide_adds_exactly_one_tile_to_the_cluster_pool(tmp_path):
+    paths, ids, k = _blob_root(tmp_path)
+    sid = "test_single"
+    rec = manifest.SlideRecord(sid, "c16", "test", 1, sid, "k/s", 1, "m", "")
+    manifest.write_records(paths.manifest, [*manifest.read_records(paths.manifest), rec])
+    f = np.zeros((1, 1024))
+    f[0, 7] = 50.0
+    _slide(paths.features / "c16" / f"{sid}.h5", 1, f, coords=np.zeros((1, 2), np.int64))
+    np.savez(paths.runs / "explain" / "contrib" / f"{sid}.npz", coords0=np.zeros((1, 2), np.int64), tile_size0=224.0,
+             mpp0=0.5, mask_mpp=16.0, contrib=np.array([0.3]), attn=np.array([1.0]), logit=0.3)
+    out = paths.runs / "explain"
+    res = explain.clusters(paths, out / "c.png", out / "c.csv")
+    assert res["n_tiles"] == 17
+    assert [r["tile_index"] for r in res["rows"] if r["slide_id"] == sid] == [0]
+
+
+def test_fewer_pooled_tiles_than_clusters_is_a_clear_error(tmp_path):
+    paths = _root(tmp_path, ids=("test_001", "test_002", "test_003"), n=12, models=False)
+    for sid in ("test_001", "test_002", "test_003"):
+        d = paths.runs / "explain" / "contrib"
+        d.mkdir(parents=True, exist_ok=True)
+        np.savez(d / f"{sid}.npz", coords0=np.zeros((12, 2), np.int64), tile_size0=224.0, mpp0=0.5, mask_mpp=16.0,
+                 contrib=np.arange(12.0), attn=np.arange(12.0), logit=0.0)
+    out = paths.runs / "explain"
+    with pytest.raises(ValueError, match="3 top tiles are too few for 8 clusters"):
+        explain.clusters(paths, out / "c.png", out / "c.csv")
+    assert not (out / "c.csv").exists()
+
+
+def test_explain_maps_takes_model_m_only():
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["explain-maps", "--arm", "A-raw"])
+    assert cli.build_parser().parse_args(["explain-maps"]).arm == "M"

@@ -190,8 +190,8 @@ def _top_count(n_tiles: int) -> int:
 
 def clusters(paths: Paths, out_png: Path, out_csv: Path) -> dict:
     """k-means (KMeans(CLUSTER_K, n_init=CLUSTER_N_INIT, random_state=MASTER_SEED)) on the phikon_raw vectors of the
-    top ceil(1 %) contributing tiles of every CAMELYON16 test slide. out_csv: cluster, slide_id, tile, distance (to
-    the cluster's centre), sorted by cluster then distance. out_png: CLUSTER_EXAMPLES tiles per cluster, the closest
+    top ceil(1 %) contributing tiles of every CAMELYON16 test slide. out_csv: cluster, slide_id, tile_index, distance
+    (to the cluster's centre), sorted by cluster then distance. out_png: CLUSTER_EXAMPLES tiles per cluster, the closest
     to its centre, one row per cluster. Returns {"n_tiles", "sizes", "rows"}."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -211,12 +211,12 @@ def clusters(paths: Paths, out_png: Path, out_csv: Path) -> dict:
         raise ValueError(f"{len(x)} top tiles are too few for {CLUSTER_K} clusters")
     km = KMeans(n_clusters=CLUSTER_K, n_init=CLUSTER_N_INIT, random_state=MASTER_SEED).fit(x)
     dist = np.linalg.norm(x - km.cluster_centers_[km.labels_], axis=1)
-    rows = [{"cluster": int(c), "slide_id": s, "tile": i, "distance": float(d)}
+    rows = [{"cluster": int(c), "slide_id": s, "tile_index": i, "distance": float(d)}
             for (s, i), c, d in zip(owner, km.labels_, dist, strict=True)]
-    rows.sort(key=lambda r: (r["cluster"], r["distance"], r["slide_id"], r["tile"]))
+    rows.sort(key=lambda r: (r["cluster"], r["distance"], r["slide_id"], r["tile_index"]))
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     with open(out_csv, "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=["cluster", "slide_id", "tile", "distance"])
+        w = csv.DictWriter(fh, fieldnames=["cluster", "slide_id", "tile_index", "distance"])
         w.writeheader()
         w.writerows(rows)
     fig = Figure(figsize=(CLUSTER_EXAMPLES * 1.8, CLUSTER_K * 1.9), dpi=100)
@@ -228,7 +228,7 @@ def clusters(paths: Paths, out_png: Path, out_csv: Path) -> dict:
         members = [r for r in rows if r["cluster"] == c][:CLUSTER_EXAMPLES]
         for j, r in enumerate(members):
             ax = axes[c][j]
-            ax.imshow(_decode(store.read_tile_jpeg(files[r["slide_id"]], r["tile"])), interpolation="nearest")
+            ax.imshow(_decode(store.read_tile_jpeg(files[r["slide_id"]], r["tile_index"])), interpolation="nearest")
             if j == 0:
                 ax.set_title(f"cluster {c} (n = {int((km.labels_ == c).sum())})", fontsize=8, loc="left")
     fig.tight_layout()
