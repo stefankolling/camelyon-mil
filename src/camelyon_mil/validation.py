@@ -18,7 +18,7 @@ from .features import FeatureSetError, feature_files
 from .gitinfo import git_head
 from .hospitals import FIELDS
 from .manifest import check_written
-from .overlap import MIN_SCORE
+from .overlap import FINE_UM_PER_PX, MIN_SCORE, REFINE_MIN
 from .store import read_attrs
 
 C16_TEST_POSITIVE = 49     # CAMELYON16 test: 49 slides with metastases, 80 without (Ehteshami Bejnordi et al. 2017)
@@ -105,12 +105,13 @@ def _overlap(paths: Paths) -> list[str]:
     if cands is None:
         return [_not_run("cm probe --set c17", "cm qc-overlap")]
     kinds = Counter(c["kind"] for c in cands)
-    out = [f"Candidate pairs (registration score ≥ {MIN_SCORE}): "
+    out = [f"Candidate pairs (coarse registration score ≥ {REFINE_MIN} or among a slide's best 3, then band-passed "
+           f"score at {FINE_UM_PER_PX:g} µm/px ≥ {MIN_SCORE}): "
            + ", ".join(f"{k} {kinds[k]}" for k in ("c16-c17", "c17-c17", "c16-c16")) + "."]
     if nearest := _rows(paths.qc / "overlap_nearest.csv"):
         sc = [float(r["score_c16"]) for r in nearest if r["score_c16"] != ""]
         if sc:
-            out.append(f"Each CAMELYON17 slide's best CAMELYON16 score: max {max(sc):.3f}, median "
+            out.append(f"Each CAMELYON17 slide's best CAMELYON16 fine score: max {max(sc):.3f}, median "
                        f"{statistics.median(sc):.3f}, over {len(sc)} slides.")
     dups = _rows(paths.docs_data / "c17_duplicates.csv")
     if dups is None:

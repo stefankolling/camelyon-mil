@@ -70,12 +70,14 @@ def test_a_full_report_shows_each_checks_numbers(tmp_path):
     _csv(paths.docs_data / "hospital-mapping.csv",
          [{"dataset": "c17", "center": 3, "hospital": "Rijnstate", "in_c16": "no", "basis": "scanner"}])
     _csv(paths.qc / "overlap_candidates.csv", [{"kind": "c16-c17", "a": "normal_001", "b": "patient_060_node_1",
-                                                "score": 0.93}])
+                                                "coarse": 0.95, "score": 0.93}])
     _csv(paths.qc / "overlap_nearest.csv",
          [{"c17_slide": "patient_060_node_1", "patient_id": "patient_060", "nearest_c16": "normal_001",
-           "score_c16": 0.93, "nearest_c17": "patient_061_node_0", "score_c17": 0.31},
+           "coarse_c16": 0.95, "score_c16": 0.93, "nearest_c17": "patient_061_node_0", "coarse_c17": 0.5,
+           "score_c17": 0.31},
           {"c17_slide": "patient_061_node_0", "patient_id": "patient_061", "nearest_c16": "normal_002",
-           "score_c16": 0.41, "nearest_c17": "patient_060_node_1", "score_c17": 0.31}])
+           "coarse_c16": 0.6, "score_c16": 0.41, "nearest_c17": "patient_060_node_1", "coarse_c17": 0.5,
+           "score_c17": 0.31}])
     _csv(paths.docs_data / "c17_duplicates.csv",
          [{"c17_slide": "patient_060_node_1", "patient_id": "patient_060", "other_slide": "normal_001",
            "score": 0.93, "decision": "duplicate", "note": ""}])
@@ -101,8 +103,8 @@ def test_a_full_report_shows_each_checks_numbers(tmp_path):
     text = validation.build_report(paths)
     assert "| range | no | 1 |" in text and "| whole | yes | 1 |" in text
     assert "Rijnstate" in text and "c16-c17 1" in text and "duplicates: 1" in text
-    assert f"registration score ≥ {MIN_SCORE}" in text
-    assert "best CAMELYON16 score: max 0.930, median 0.670, over 2 slides" in text
+    assert f"score at 64 µm/px ≥ {MIN_SCORE}" in text
+    assert "best CAMELYON16 fine score: max 0.930, median 0.670, over 2 slides" in text
     assert "excluded from the held-out set: patient_060" in text
     assert "7 lesions" in text and "0 missed" in text and "dice median 0.800" in text
     assert "c16: 1 of 1 slides flagged" in text

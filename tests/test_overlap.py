@@ -64,7 +64,7 @@ def test_signal_is_cropped_to_the_stain_and_an_empty_one_is_4_by_4():
     img = np.full((400, 600, 3), 255, np.uint8)
     img[100:200, 300:500] = synthetic_he(100, 200, seed=3)
     s = _signal(img, 16.0)
-    assert s.shape < (400 * 16 / overlap.UM_PER_PX, 600 * 16 / overlap.UM_PER_PX)     # smaller than the slide
+    assert s.shape[0] < 400 * 16 / overlap.UM_PER_PX and s.shape[1] < 600 * 16 / overlap.UM_PER_PX   # not the slide
     assert s[0].any() and s[-1].any() and s[:, 0].any() and s[:, -1].any()           # tight on the stain
     assert _signal(np.zeros((400, 600, 3), np.uint8), 16.0).shape == (4, 4)
 
@@ -87,16 +87,16 @@ def test_a_translated_copy_scores_high():
 
 def test_a_recoloured_and_recompressed_copy_scores_high():
     img = _layout(1)
-    od = 255 - img.astype(np.float32)
-    od[..., 1] *= 1.1                                            # absorbance x 1.1 on one channel
-    other = _jpeg(np.clip(255 - od, 0, 255).astype(np.uint8), 75)
+    f = img.astype(np.float32)
+    f[..., 1] = 255 * (f[..., 1] / 255) ** 1.1                   # absorbance x 1.1 on one channel: I' = 255 (I/255)^1.1
+    other = _jpeg(np.round(f).astype(np.uint8), 75)
     assert overlap.score(_signal(img), _signal(other)) >= 0.9
 
 
 def test_different_layouts_score_below_the_threshold():
     a = _signal(_layout(1))
     for s in (2, 3, 4):
-        assert overlap.score(a, _signal(_layout(s))) < overlap.MIN_SCORE
+        assert overlap.score(a, _signal(_layout(s))) < overlap.REFINE_MIN
 
 
 def test_score_is_symmetric_and_zero_against_nothing():
@@ -132,20 +132,23 @@ def test_run_finds_the_rotated_copy_and_only_it(tmp_path):
     recs += [SlideRecord(s, "c17", "labelled", 0, s[:11], f"k/{s}", 1, "", "") for s in c17]
     manifest.write_records(paths.manifest, recs)
 
-    s = overlap.run(paths)
+    s = overlap.run(paths, jobs=1)
     assert {k: s[k] for k in ("c16", "c17", "c17_missing", "candidates")} == {
         "c16": 2, "c17": 3, "c17_missing": [], "candidates": 1}
-    assert 0 < s["top_score_other"] < overlap.MIN_SCORE
+    assert s["refined"] >= 1 and s["top_score_other"] < overlap.MIN_SCORE
     with open(paths.qc / "overlap_candidates.csv") as f:
         rows = list(csv.DictReader(f))
     assert [(r["kind"], r["a"], r["b"]) for r in rows] == [("c16-c17", "tumor_001", "patient_000_node_0")]
-    assert float(rows[0]["score"]) >= 0.99
+    assert list(rows[0]) == ["kind", "a", "b", "coarse", "score"]
+    assert float(rows[0]["coarse"]) >= 0.99 and float(rows[0]["score"]) >= 0.7
     with open(paths.qc / "overlap_nearest.csv") as f:
         near = list(csv.DictReader(f))
     assert len(near) == 3
-    assert list(near[0]) == ["c17_slide", "patient_id", "nearest_c16", "score_c16", "nearest_c17", "score_c17"]
+    assert list(near[0]) == ["c17_slide", "patient_id", "nearest_c16", "coarse_c16", "score_c16", "nearest_c17",
+                             "coarse_c17", "score_c17"]
+    assert all(r["score_c16"] and r["score_c17"] for r in near)  # each slide's top 3 are re-scored, candidate or not
     n0 = next(r for r in near if r["c17_slide"] == "patient_000_node_0")
-    assert n0["nearest_c16"] == "tumor_001" and float(n0["score_c16"]) >= 0.99
+    assert n0["nearest_c16"] == "tumor_001" and float(n0["score_c16"]) >= 0.7
     assert n0["nearest_c17"] == "patient_001_node_0"             # not its own patient's node_1
     assert (paths.qc / "overlap_pairs.png").exists()
 
@@ -195,7 +198,7 @@ def test_run_ignores_a_c17_pair_within_one_patient(tmp_path):
     a = _layout(1)
     paths = _corpus(tmp_path, {"normal_001": _layout(2)},
                     {"patient_000_node_0": a, "patient_000_node_1": np.rot90(a).copy()})
-    assert overlap.run(paths)["candidates"] == 0
+    assert overlap.run(paths, jobs=1)["candidates"] == 0
     assert _candidates(paths) == []
 
 
@@ -203,7 +206,7 @@ def test_run_finds_a_c16_pair(tmp_path):
     a = _layout(1)
     paths = _corpus(tmp_path, {"tumor_001": a, "tumor_002": np.rot90(a).copy()},
                     {"patient_000_node_0": _layout(5)})
-    assert overlap.run(paths)["candidates"] == 1
+    assert overlap.run(paths, jobs=1)["candidates"] == 1
     assert _candidates(paths) == [("c16-c16", "tumor_001", "tumor_002")]
 
 
@@ -211,6 +214,101 @@ def test_run_lists_a_c17_slide_without_probe_image_as_missing_only(tmp_path):
     a = _layout(1)
     paths = _corpus(tmp_path, {"tumor_001": a},
                     {"patient_000_node_0": np.rot90(a).copy()}, missing=("patient_001_node_0",))
-    s = overlap.run(paths)
+    s = overlap.run(paths, jobs=1)
     assert (s["c16"], s["c17"], s["c17_missing"], s["candidates"]) == (1, 1, ["patient_001_node_0"], 1)
     assert _candidates(paths) == [("c16-c17", "tumor_001", "patient_000_node_0")]
+
+
+def test_serial_and_pool_runs_agree_and_leave_no_signals_behind(tmp_path):
+    a = _layout(1)
+    paths = _corpus(tmp_path, {"normal_001": _layout(2)},
+                    {"patient_000_node_0": a, "patient_001_node_0": np.rot90(a).copy()})
+    s1 = overlap.run(paths, jobs=1)
+    first = (paths.qc / "overlap_nearest.csv").read_text()
+    s2 = overlap.run(paths, jobs=2)
+    assert s1 == s2 and (paths.qc / "overlap_nearest.csv").read_text() == first
+    assert not overlap._SIGNALS                                  # the serial path leaves nothing behind
+
+
+# ---- the translation search, on arrays whose best shift is not zero ------------------------------------------------
+
+def _brute(a, b):
+    """The best cosine over the 8 orientations of b and every overlapping shift, and 0 (no overlap)."""
+    best = 0.0
+    for o in overlap.orientations(b):
+        for dy in range(-(o.shape[0] - 1), a.shape[0]):
+            for dx in range(-(o.shape[1] - 1), a.shape[1]):
+                y0, y1 = max(0, dy), min(a.shape[0], dy + o.shape[0])
+                x0, x1 = max(0, dx), min(a.shape[1], dx + o.shape[1])
+                best = max(best, float((a[y0:y1, x0:x1] * o[y0 - dy:y1 - dy, x0 - dx:x1 - dx]).sum()))
+    return best / (np.linalg.norm(a) * np.linalg.norm(b))
+
+
+def _pattern(seed=0, size=7):
+    return np.random.default_rng(seed).random((size, size)).astype(np.float32) + 0.1
+
+
+def _placed(pattern, shape, y, x):
+    out = np.zeros(shape, np.float32)
+    out[y:y + pattern.shape[0], x:x + pattern.shape[1]] = pattern
+    return out
+
+
+@pytest.mark.parametrize("ya,xa,yb,xb", [(2, 3, 7, 1), (9, 1, 2, 3), (12, 15, 0, 0), (0, 0, 5, 7)])
+def test_the_same_pattern_at_different_offsets_and_array_sizes_scores_one_in_both_directions(ya, xa, yb, xb):
+    p = _pattern()
+    a, b = _placed(p, (20, 25), ya, xa), _placed(p, (14, 30), yb, xb)
+    assert overlap.score(a, b) == pytest.approx(1.0, abs=1e-5)
+    assert overlap.score(b, a) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_a_signed_pattern_at_different_offsets_scores_one():
+    p = np.random.default_rng(3).standard_normal((6, 9)).astype(np.float32)
+    a, b = _placed(p, (22, 22), 10, 11), _placed(p, (12, 15), 0, 4)
+    assert overlap.score(a, b) == pytest.approx(1.0, abs=1e-5)
+    assert overlap.score(b, a) == pytest.approx(1.0, abs=1e-5)
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_score_agrees_with_a_brute_force_over_every_shift_and_orientation(signed):
+    rng = np.random.default_rng(11)
+    for _ in range(12):
+        sa = (int(rng.integers(3, 13)), int(rng.integers(3, 13)))
+        sb = (int(rng.integers(3, 13)), int(rng.integers(3, 13)))
+        a, b = rng.standard_normal(sa).astype(np.float32), rng.standard_normal(sb).astype(np.float32)
+        if not signed:
+            a, b = np.abs(a), np.abs(b)
+        assert overlap.score(a, b) == pytest.approx(_brute(a, b), abs=1e-5)
+
+
+def test_a_pair_that_anti_correlates_everywhere_scores_zero_not_negative():
+    a = np.ones((6, 6), np.float32)
+    assert overlap.score(a, -a) == 0.0 or overlap.score(a, -a) == pytest.approx(0.0, abs=1e-6)
+    assert _brute(a, -a) == 0.0                                  # the shifts with no overlap give 0: the floor
+
+
+# ---- the fine stage ------------------------------------------------------------------------------------------------
+
+def _disc_with_texture(seed: int) -> np.ndarray:
+    """The same outline for every seed (synthetic_he's ellipse), the tissue texture of the seed inside."""
+    return synthetic_he(500, 500, seed=seed)
+
+
+def test_two_different_textures_in_one_outline_pass_the_coarse_gate_and_fail_the_fine_score():
+    a, b = _disc_with_texture(1), _disc_with_texture(2)
+    assert overlap.score(overlap.signal(a, MPP), overlap.signal(b, MPP)) >= 0.85       # the blob trap
+    assert overlap.score(overlap.fine_signal(a, MPP), overlap.fine_signal(b, MPP)) < overlap.MIN_SCORE
+
+
+def test_a_slide_against_its_rotated_recompressed_copy_scores_high_at_the_fine_scale():
+    img = _layout(1)
+    other = _jpeg(np.rot90(img).copy(), 75)
+    assert overlap.score(overlap.fine_signal(img, MPP), overlap.fine_signal(other, MPP)) >= 0.7
+
+
+def test_the_fine_signal_is_signed_float32_and_padded_around_the_stain():
+    img = _layout(1)
+    f, c = overlap.fine_signal(img, MPP), overlap.signal(img, MPP, overlap.FINE_UM_PER_PX)
+    pad = 3 * int(overlap.BANDPASS_SIGMA_PX) + 2
+    assert f.dtype == np.float32 and f.min() < 0 < f.max()
+    assert f.shape == (c.shape[0] + 2 * pad, c.shape[1] + 2 * pad)
