@@ -37,6 +37,9 @@ def predict_arm(paths: Paths, arm: mil.Arm, device, log: Callable[[str], None] =
     ft_models = mil.load_fold_models(paths, arm.name, prefix="ft_fold")
     if not models or not ft_models:
         raise FileNotFoundError(f"{run}: fold*.pt and ft_fold*.pt are needed; run `cm train` and `cm adapt` first")
+    for name in ("recal.json", "ft_recal.json"):
+        if not (run / name).exists():
+            raise FileNotFoundError(f"{run / name} is missing; run `cm adapt` first")
     recal = json.loads((run / "recal.json").read_text())
     ft_recal = json.loads((run / "ft_recal.json").read_text())
     split = read_split(paths)

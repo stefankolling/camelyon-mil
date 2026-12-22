@@ -281,3 +281,48 @@ def test_fit_logistic_quasi_separation_boundary():
     x = np.array([-1.0, 0.0, 0.0, 1.0])
     y = np.array([0, 0, 1, 1])  # max(x|y=0) == min(x|y=1)
     assert stats.fit_logistic(x, y).separated
+
+
+def _firth_oracle(x, y):
+    from scipy.optimize import minimize
+    design = np.column_stack([np.ones_like(x), x])
+
+    def neg(beta):
+        eta = design @ beta
+        mu = 1 / (1 + np.exp(-eta))
+        ll = np.sum(y * eta - np.logaddexp(0, eta))
+        return -(ll + 0.5 * np.linalg.slogdet((design * (mu * (1 - mu))[:, None]).T @ design)[1])
+    return minimize(neg, np.zeros(2), method="BFGS", options={"gtol": 1e-10}).x
+
+
+def test_fit_firth_is_finite_under_separation():
+    x = np.array([-2.0, -1, -0.5, 1, 2, 3])
+    y = np.array([0, 0, 0, 1, 1, 1])
+    assert stats.fit_logistic(x, y).separated
+    fit = stats.fit_firth(x, y)
+    assert fit.converged and not fit.separated and math.isfinite(fit.intercept) and math.isfinite(fit.slope)
+
+
+def test_fit_firth_matches_an_independent_maximiser():
+    rng = np.random.default_rng(2)
+    sets = [(np.array([-2.0, -1, -0.5, 1, 2, 3]), np.array([0, 0, 0, 1, 1, 1]))]
+    x = rng.normal(0, 1.5, 40)
+    sets.append((x, (rng.random(40) < 1 / (1 + np.exp(-(0.3 + x)))).astype(int)))
+    for x, y in sets:
+        fit = stats.fit_firth(x, y)
+        oracle = _firth_oracle(x, y.astype(float))
+        assert fit.intercept == pytest.approx(oracle[0], abs=1e-5)
+        assert fit.slope == pytest.approx(oracle[1], abs=1e-5)
+
+
+def test_fit_firth_agrees_with_maximum_likelihood_on_large_samples():
+    rng = np.random.default_rng(3)
+    x = rng.normal(0, 1.5, 5000)
+    y = (rng.random(5000) < 1 / (1 + np.exp(-(-0.5 + 1.7 * x)))).astype(int)
+    f, ml = stats.fit_firth(x, y), stats.fit_logistic(x, y)
+    assert f.intercept == pytest.approx(ml.intercept, abs=0.02) and f.slope == pytest.approx(ml.slope, abs=0.02)
+
+
+def test_fit_firth_nan_with_one_class():
+    fit = stats.fit_firth(np.arange(4.0), np.ones(4))
+    assert not fit.converged and math.isnan(fit.intercept)

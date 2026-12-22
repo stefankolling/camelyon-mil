@@ -108,3 +108,17 @@ def test_predict_arm_has_no_label_column(tmp_path):
     predict.predict_arm(paths, ARM, torch.device("cpu"), log=lambda s: None)
     header = (paths.runs / "predictions" / "A-raw.csv").read_text().splitlines()[0]
     assert "label" not in header and "y" not in header.split(",")
+
+
+def test_predict_arm_asks_for_cm_adapt_when_a_recal_file_is_missing(tmp_path):
+    paths = _root(tmp_path)
+    (paths.runs / ARM.name / "ft_recal.json").unlink()
+    with pytest.raises(FileNotFoundError, match="cm adapt"):
+        predict.predict_arm(paths, ARM, torch.device("cpu"), log=lambda s: None)
+
+
+def test_adapt_and_predict_sources_never_use_the_census_word():
+    from pathlib import Path
+    for name in ("adapt.py", "predict.py"):
+        src = (Path(predict.__file__).parent / name).read_text()
+        assert "sealed" not in src.lower()

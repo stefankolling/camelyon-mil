@@ -59,14 +59,17 @@ def _probs(a: float, b: float, logits) -> np.ndarray:
 def recalibrate(logits, y) -> dict:
     """SAP §6.6 step 2: logistic recalibration of the ensemble logit on the adaptation slides, P(y=1) = sigmoid(a + b
     logit), and the triage and flagging thresholds re-derived on those recalibrated probabilities. A pooled fit that
-    is separated or does not converge raises ValueError: a fallback would be a deviation (SAP §4.4)."""
+    is separated or does not converge uses Firth's penalised fit instead (docs/data/deviations.csv, entry 1) and
+    records "method": "firth" ("ml" otherwise); ValueError only if Firth's fit fails too."""
     logits, y = np.asarray(logits, float), np.asarray(y, int)
-    fit = stats.fit_logistic(logits, y)
+    fit, method = stats.fit_logistic(logits, y), "ml"
     if fit.separated or not fit.converged:
-        raise ValueError("the pooled recalibration is " + ("separated" if fit.separated else "not converged")
-                         + "; stop and report a deviation (SAP §4.4)")
+        fit, method = stats.fit_firth(logits, y), "firth"
+        if not fit.converged:
+            raise ValueError("the pooled recalibration is separated or not converged, and Firth's fit failed too; "
+                             "stop and report (SAP §4.4)")
     p = _probs(fit.intercept, fit.slope, logits)
-    return {"a": fit.intercept, "b": fit.slope, "triage": stats.triage_threshold(y, p),
+    return {"a": fit.intercept, "b": fit.slope, "method": method, "triage": stats.triage_threshold(y, p),
             "flagging": stats.flagging_threshold(y, p), "n_pos": int((y == 1).sum()), "n_neg": int((y == 0).sum())}
 
 
@@ -119,7 +122,8 @@ def _write_json(path, obj) -> None:
     path.write_text(json.dumps(obj, indent=2))
 
 
-def adapt_arm(paths: Paths, arm: mil.Arm, bags: mil.Bags, device, log: Callable[[str], None] = print) -> dict:
+def adapt_arm(paths: Paths, arm: mil.Arm, bags: mil.Bags, device, log: Callable[[str], None] = print,
+              epochs: int = FT_EPOCHS, lr: float = FT_LR) -> dict:
     """Adapt one arm on the 125 adaptation slides (`bags` holds their inference feature): writes
     runs/<arm>/recal.json (pooled recalibration of the unadapted ensemble), ft_fold{k}.pt (fold{k}.pt's format plus
     "fine_tuned": true), ft_recal.json (pooled recalibration of the fine-tuned ensemble) and recal_per_hospital.json
@@ -135,15 +139,17 @@ def adapt_arm(paths: Paths, arm: mil.Arm, bags: mil.Bags, device, log: Callable[
         raise FileNotFoundError(f"{out}: no fold*.pt; run `cm train` first")
     z = _ensemble_logits(models, arm, bags, ids)
     recal = recalibrate(z, y)
-    tuned = fine_tune(models, arm, bags, ids, labels, device)
+    tuned = fine_tune(models, arm, bags, ids, labels, device, epochs, lr)
     z_ft = _ensemble_logits(tuned, arm, bags, ids)
     ft_recal = recalibrate(z_ft, y)
     per_hospital = {"recalibrated": recalibrate_per_hospital(z, y, centres, recal),
                     "fine_tuned": recalibrate_per_hospital(z_ft, y, centres, ft_recal)}
     commit = gitinfo.git_head(paths.root)
+    for stale in out.glob("ft_fold[0-9]*.pt"):      # a rerun with --force must not leave a fold of an older run
+        stale.unlink()
     for k, m in enumerate(tuned):
         torch.save({"state_dict": {n: v.detach().cpu().clone() for n, v in m.state_dict().items()}, "arm": arm.name,
-                    "fold": k, "best_epoch": None, "epochs_run": FT_EPOCHS, "code_commit": commit,
+                    "fold": k, "best_epoch": None, "epochs_run": epochs, "code_commit": commit,
                     "torch": torch.__version__, "seed": MASTER_SEED, "fine_tuned": True}, out / f"ft_fold{k}.pt")
     _write_json(out / "recal.json", recal)
     _write_json(out / "ft_recal.json", ft_recal)

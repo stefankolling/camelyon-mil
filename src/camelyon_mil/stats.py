@@ -208,6 +208,57 @@ def fit_logistic(x, y, offset=None, slope: bool = True) -> LogisticFit:
     return LogisticFit(float(beta[0]), float(beta[1]) if slope else 1.0, True, False)
 
 
+def fit_firth(x, y) -> LogisticFit:
+    """Logistic fit with an intercept and a slope by Firth's penalised likelihood, l(b) + 0.5 log|X'WX| (Firth 1993;
+    Heinze & Schemper 2002); finite also under separation. Used only as the pre-specified fallback for a separated
+    pooled recalibration (docs/data/deviations.csv, entry 1).
+
+    Newton-Raphson on the modified score U* = X'(y - p + h(0.5 - p)), h the hat-matrix diagonal; each step is
+    b += (X'WX)^-1 U*, halved (at most 10 times) while the penalised log-likelihood decreases; at most 100
+    iterations, stop when the step's max-abs < 1e-10. nan with converged=False if it does not converge or a class is
+    empty."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if (y == 1).sum() == 0 or (y == 0).sum() == 0:
+        return _NAN_FIT
+    design = np.column_stack([np.ones_like(x), x])
+
+    def penalised(beta) -> float:
+        eta = design @ beta
+        ll = float(np.sum(y * eta - np.logaddexp(0.0, eta)))
+        mu = 1 / (1 + np.exp(-eta))
+        sign, logdet = np.linalg.slogdet((design * (mu * (1 - mu))[:, None]).T @ design)
+        return ll + 0.5 * logdet if sign > 0 else -math.inf
+
+    beta = np.zeros(2)
+    converged = False
+    with np.errstate(all="ignore"):
+        for _ in range(100):
+            mu = 1 / (1 + np.exp(-(design @ beta)))
+            w = mu * (1 - mu)
+            info = (design * w[:, None]).T @ design
+            try:
+                inv = np.linalg.inv(info)
+            except np.linalg.LinAlgError:
+                break
+            h = w * np.einsum("ij,jk,ik->i", design, inv, design)
+            step = inv @ (design.T @ (y - mu + h * (0.5 - mu)))
+            if not np.all(np.isfinite(step)):
+                break
+            current = penalised(beta)
+            for _ in range(11):
+                if penalised(beta + step) >= current:
+                    break
+                step = step / 2
+            beta = beta + step
+            if np.max(np.abs(step)) < 1e-10:
+                converged = True
+                break
+    if not converged or not np.all(np.isfinite(beta)):
+        return _NAN_FIT
+    return LogisticFit(float(beta[0]), float(beta[1]), True, False)
+
+
 def calibration(y, p) -> dict:
     """Calibration-in-the-large (slope fixed at 1), calibration slope and Brier score."""
     y, p = _arrays(y, p)

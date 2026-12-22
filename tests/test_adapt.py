@@ -91,9 +91,25 @@ def test_recalibrate_recovers_a_miscalibrated_model():
     assert (p[y == 1] >= r["triage"]).mean() >= 0.95
 
 
-def test_recalibrate_refuses_a_separated_fit():
-    with pytest.raises(ValueError, match="separated"):
-        adapt.recalibrate(np.array([-2.0, -1, 1, 2]), np.array([0, 0, 1, 1]))
+def test_recalibrate_uses_firth_for_a_separated_fit():
+    z, y = np.array([-2.0, -1, 1, 2]), np.array([0, 0, 1, 1])
+    r = adapt.recalibrate(z, y)
+    assert r["method"] == "firth" and np.isfinite(r["a"]) and np.isfinite(r["b"]) and r["b"] > 0
+    assert 0 < r["triage"] < 1 and 0 < r["flagging"] <= 1
+    p = 1 / (1 + np.exp(-(r["a"] + r["b"] * z)))
+    assert r["triage"] == triage_threshold(y, p) and r["flagging"] == flagging_threshold(y, p)
+
+
+def test_recalibrate_uses_maximum_likelihood_when_it_can():
+    rng = np.random.default_rng(5)
+    z = rng.normal(0, 2, 300)
+    y = (rng.random(300) < 1 / (1 + np.exp(-z))).astype(int)
+    assert adapt.recalibrate(z, y)["method"] == "ml"
+
+
+def test_recalibrate_raises_when_firth_fails_too():
+    with pytest.raises(ValueError, match="Firth"):
+        adapt.recalibrate(np.array([1.0, 2, 3]), np.array([1, 1, 1]))
 
 
 def test_recalibrate_per_hospital_falls_back_where_separated():
@@ -152,8 +168,6 @@ def test_fine_tune_copies_counts_steps_and_is_deterministic(monkeypatch):
 def test_adapt_arm_writes_its_files_and_ft_checkpoints_load(tmp_path, monkeypatch):
     from camelyon_mil import gitinfo
     monkeypatch.setattr(gitinfo, "git_head", lambda root: "abc123")
-    real = adapt.fine_tune      # ten slides are memorised in ten epochs (a separated fit): one gentle epoch here
-    monkeypatch.setattr(adapt, "fine_tune", lambda *a, **k: real(*a, epochs=1, lr=1e-6, **k))
     paths = Paths(tmp_path)
     stages = ["negative", "micro", "negative", "macro", "itc"] * 2
     split = [["patient_001", 0, "adaptation", ""], ["patient_002", 1, "adaptation", ""]]
@@ -173,6 +187,27 @@ def test_adapt_arm_writes_its_files_and_ft_checkpoints_load(tmp_path, monkeypatc
         assert (d / name).exists()
     assert res["recalibrated"]["n_pos"] == 4 and res["recalibrated"]["n_neg"] == 6
     ck = torch.load(d / "ft_fold3.pt", weights_only=False)
-    assert ck["fine_tuned"] is True and ck["fold"] == 3 and "state_dict" in ck
+    assert ck["fine_tuned"] is True and ck["fold"] == 3 and "state_dict" in ck and ck["epochs_run"] == 10
+    assert res["recalibrated"]["method"] in ("ml", "firth") and res["fine_tuned"]["method"] in ("ml", "firth")
     assert len(mil.load_fold_models(paths, "A-raw", prefix="ft_fold")) == 5
     assert len(mil.load_fold_models(paths, "A-raw")) == 5
+
+
+def test_adapt_arm_removes_stale_ft_folds(tmp_path, monkeypatch):
+    from camelyon_mil import gitinfo
+    monkeypatch.setattr(gitinfo, "git_head", lambda root: "abc123")
+    paths = Paths(tmp_path)
+    _split_files(paths, [["patient_001", 0, "adaptation", ""]],
+                 [[f"p_{i}", "patient_001", 0, s, "pN1"]
+                  for i, s in enumerate(["negative", "micro", "negative", "macro", "itc"])])
+    d = paths.runs / "A-raw"
+    d.mkdir(parents=True)
+    arm = mil.ARMS["A-raw"]
+    torch.manual_seed(0)
+    torch.save({"state_dict": mil.ABMIL(arm.in_dim).state_dict()}, d / "fold0.pt")
+    (d / "ft_fold7.pt").write_text("stale")
+    rng = np.random.default_rng(0)
+    data = {f"p_{i}": torch.from_numpy(rng.normal(size=(5, arm.in_dim)).astype(np.float16)) for i in range(5)}
+    adapt.adapt_arm(paths, arm, mil.Bags({"phikon_raw": data}), torch.device("cpu"), log=lambda s: None, epochs=1)
+    assert not (d / "ft_fold7.pt").exists() and (d / "ft_fold0.pt").exists()
+    assert torch.load(d / "ft_fold0.pt", weights_only=False)["epochs_run"] == 1
