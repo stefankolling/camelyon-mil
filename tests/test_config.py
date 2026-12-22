@@ -32,3 +32,7 @@ def test_find_root_resolves_cm_root(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path / "sub")
     monkeypatch.setenv("CM_ROOT", "../sub/..")
     assert config.find_root() == tmp_path.resolve()
+
+
+def test_docs_data_is_under_docs(tmp_path):
+    assert config.project_paths(tmp_path).docs_data == tmp_path / "docs" / "data"

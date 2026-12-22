@@ -73,6 +73,11 @@ class Paths:
         return self.data / "logs"
 
     @property
+    def docs_data(self) -> Path:
+        """docs/data/: the owner's decisions on the data checks (committed, and stamped with the SAP)."""
+        return self.root / "docs" / "data"
+
+    @property
     def manifest(self) -> Path:
         return self.meta / "manifest.csv"
 
