@@ -272,7 +272,8 @@ def _extract(args, parser, paths) -> int:
 
 def _probe(args, parser, paths) -> int:
     """`cm probe`, run under the set's lock: 0 if every slide is probed, 1 if some failed (failures.csv), 3 if the
-    network went away (the same command resumes)."""
+    run stopped early, for a network outage or failures in a row (the summary says which); the same command
+    resumes once the cause is fixed."""
     from .manifest import read_records
     from .probe import probe_dir, run_probe
     records = [r for r in read_records(paths.manifest) if r.dataset == args.set]
@@ -284,7 +285,7 @@ def _probe(args, parser, paths) -> int:
     with _forward_package_logs(log):
         s = run_probe(records, probe_dir(paths, args.set), coarse=args.set == "c17", jobs=args.jobs, log=log)
     log(f"probe {args.set}: done {s.done}, skipped {s.skipped}, failed {s.failed}"
-        + (", stopped: no network" if s.stopped else ""))
+        + (f", stopped: {s.stop_reason}" if s.stopped else ""))
     return 3 if s.stopped else (1 if s.failed else 0)
 
 

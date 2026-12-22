@@ -522,8 +522,8 @@ def fetch_coarse(url: str, part: Path, *, expected_size: int | None = None, coar
 
     Unlike fetch_sparse it completes no partial tile and writes no sidecar: tiles of the finer pages are cut by the
     1 MiB metadata blocks, so the copy may be read only at the mask level and coarser, and the caller deletes it. It
-    is never handed to extraction. Raises SparseLayoutError if the object is not a TIFF tifffile parses, or OpenSlide
-    cannot open it; fetch errors come out as from fetch_sparse."""
+    is never handed to extraction. Raises SparseLayoutError if the object is not a TIFF tifffile parses; a slide
+    OpenSlide cannot open is not an error here: the reason is returned. Fetch errors come out as from fetch_sparse."""
     part = Path(part)
     policy = policy or NetPolicy()
     size, etag = fetch._head(url, policy, () if cancel is None else (cancel,))

@@ -102,7 +102,7 @@ def probe_slide(rec: SlideRecord, out_dir: Path, *, coarse: bool, url: str | Non
                     n_requests=remote.n_requests, bigtiff=layout.bigtiff, pages=_pages(part))
         try:
             reader = slide.open_slide(part)
-        except (ValueError, openslide.OpenSlideError) as e:                   # no µm/px: `pages` still has the TIFF's
+        except (ValueError, openslide.OpenSlideError) as e:   # the open failed: no µm/px, or OpenSlide refused it
             info["open_error"] = str(e)
             reader = None
         if reader is not None:
@@ -133,91 +133,105 @@ class ProbeSummary:
     done: int
     skipped: int
     failed: int
-    stopped: bool          # the network was gone for longer than the outage budget: the same command resumes
+    stopped: bool          # the run stopped early: the same command resumes once the cause is fixed
+    stop_reason: str = ""  # "network" (outage over budget) or "failures in a row" (the bucket or the disk)
+
+
+# Errors from talking to the bucket or writing the local disk, which the breaker counts (as runner.py does). A
+# slide's own content (not a TIFF, OpenSlide refuses it, a size mismatch) repeats on every attempt: listed, not counted.
+_BREAKER_ERRORS = (fetch.LocalFileError, fetch.BadResponse, OSError)
 
 
 def run_probe(records: list[SlideRecord], out_dir: Path, *, coarse: bool, jobs: int = 4,
               url_for: Callable[[SlideRecord], str] | None = None, policy: fetch.NetPolicy | None = None,
               log: Callable[[str], None] = print) -> ProbeSummary:
-    """Probe every record not probed yet, `jobs` slides at a time. The caller holds the set's lock (as `cm probe`
-    does): leftover sparse copies in out_dir/.parts are removed first.
+    """Probe every record not probed yet, `jobs` slides at a time, those that failed in the last run last. The
+    caller holds the set's lock (as `cm probe` does): leftover sparse copies in out_dir/.parts are removed first.
 
     out_dir/failures.csv lists the slides whose most recent attempt failed and that are still not probed: rows of
     the previous file are kept, except those of slides now probed or attempted in this run, and this run's failures
     are added. It is written however the run ends. A slide cancelled by a stop was not attempted. A network outage
-    over budget, or MAX_CONSECUTIVE_DOWNLOAD_FAILURES other failures in a row, stops the run. Slides done are
-    skipped, so the same command resumes."""
+    over budget, or MAX_CONSECUTIVE_DOWNLOAD_FAILURES bucket or disk errors in a row (_BREAKER_ERRORS; a success
+    resets the count), stops the run. Slides done are skipped, so the same command resumes."""
     shutil.rmtree(out_dir / ".parts", ignore_errors=True)
-    todo = [r for r in records if not is_probed(out_dir, r.slide_id, coarse)]
-    previous = _read_failures(out_dir / "failures.csv")
+    previous = _read_failures(out_dir / "failures.csv", log)
+    todo = sorted((r for r in records if not is_probed(out_dir, r.slide_id, coarse)),
+                  key=lambda r: r.slide_id in previous)           # stable: the slides never tried come first
     cancel = threading.Event()
-    done, run_failures, attempted, in_a_row, stopped = 0, {}, set(), 0, False
+    done, run_failures, attempted = 0, {}, set()
     url_for = url_for or (lambda r: object_url(r.key))
-    ex = ThreadPoolExecutor(max_workers=max(1, jobs))
     lock = threading.Lock()
-    streak = [0]                                  # failures in a row, as the workers see them: cancels at once
+    streak = 0                                    # bucket or disk errors in a row; under the lock
+    stop: tuple[str, str] | None = None           # (reason, last error), set once, under the lock
+
+    def trip(reason: str, detail: str) -> None:
+        nonlocal stop
+        with lock:
+            if stop is None:
+                stop = (reason, detail)
+        cancel.set()
 
     def attempt(r: SlideRecord) -> dict:
+        nonlocal streak
         if cancel.is_set():
             raise fetch.DownloadCancelled(r.slide_id)    # not started: no request is made
         try:
             info = probe_slide(r, out_dir, coarse=coarse, url=url_for(r), policy=policy, cancel=cancel)
-        except fetch.NetworkUnavailable:
-            cancel.set()                          # before this worker takes the next slide
+        except fetch.NetworkUnavailable as e:
+            trip("network", str(e))               # before this worker takes the next slide
             raise
         except fetch.DownloadCancelled:
             raise
-        except Exception:
+        except _BREAKER_ERRORS as e:
             with lock:
-                streak[0] += 1
-                if streak[0] >= MAX_CONSECUTIVE_DOWNLOAD_FAILURES:
-                    cancel.set()
-            raise
+                streak += 1
+                tripped = streak >= MAX_CONSECUTIVE_DOWNLOAD_FAILURES
+            if tripped:
+                trip("failures in a row", f"{streak} failures in a row: {e!r}")
+            raise                                 # a slide's own error: neither counted nor resetting
         with lock:
-            streak[0] = 0
+            streak = 0
         return info
 
+    def record_failure(r: SlideRecord, e: Exception) -> None:
+        attempted.add(r.slide_id)
+        run_failures[r.slide_id] = repr(e)
+        log(f"{r.slide_id}: failed: {e!r}")
+
+    ex = ThreadPoolExecutor(max_workers=max(1, jobs))
+    futs: dict = {}
     try:
         futs = {ex.submit(attempt, r): r for r in todo}
-
-        def stop() -> None:
-            cancel.set()
-            for f in futs:
-                f.cancel()                        # the ones not started: never attempted
-
         for fut in as_completed(futs):
             if fut.cancelled():
                 continue
             r = futs[fut]
             try:
                 info = fut.result()
-            except fetch.NetworkUnavailable as e:
-                if not stopped:
-                    log(f"stopping: {e}. The same command resumes; done slides are skipped.")
-                stopped = True
-                stop()
-            except fetch.DownloadCancelled:
-                pass                              # stopped by the outage or the failures above
+            except (fetch.NetworkUnavailable, fetch.DownloadCancelled):
+                continue                          # stopped: not attempted
             except Exception as e:                # one slide's problem: listed, and the run goes on
-                attempted.add(r.slide_id)
-                run_failures[r.slide_id] = repr(e)
-                in_a_row += 1
-                log(f"{r.slide_id}: failed: {e!r}")
-                if in_a_row >= MAX_CONSECUTIVE_DOWNLOAD_FAILURES and not stopped:
-                    log(f"stopping after {in_a_row} failures in a row: {e!r}; the same command resumes")
-                    stopped = True
-                    stop()
-            else:
-                attempted.add(r.slide_id)
-                in_a_row = 0
-                done += 1
-                log(f"{r.slide_id}: {info['bytes_fetched'] / 1e6:.1f} MB of {info['size'] / 1e9:.2f} GB"
-                    + (f", mask fraction {info['mask_fraction']:.2f}" if "mask_fraction" in info else "")
-                    + (f", no image: {info['coarse_reason']}" if info.get("coarse_reason") else "")
-                    + f"  [{done + len(run_failures)}/{len(todo)}]")
+                record_failure(r, e)
+                continue
+            attempted.add(r.slide_id)
+            done += 1
+            log(f"{r.slide_id}: {info['bytes_fetched'] / 1e6:.1f} MB of {info['size'] / 1e9:.2f} GB"
+                + (f", mask fraction {info['mask_fraction']:.2f}" if "mask_fraction" in info else "")
+                + (f", no image: {info['coarse_reason']}" if info.get("coarse_reason") else "")
+                + f"  [{done + len(run_failures)}/{len(todo)}]")
+            if stop is not None:                  # a worker tripped: cancel pending futures
+                for f in futs:
+                    f.cancel()
+        for f in futs:
+            f.cancel()                            # no-op once done; pending ones after a stop
     except BaseException:
         cancel.set()                              # e.g. Ctrl-C: the threads stop at their next block
         ex.shutdown(wait=True, cancel_futures=True)
+        for fut, r in futs.items():               # what finished meanwhile was attempted
+            if fut.done() and not fut.cancelled() and (e := fut.exception()) is not None \
+                    and not isinstance(e, (fetch.NetworkUnavailable, fetch.DownloadCancelled)) \
+                    and r.slide_id not in attempted:
+                record_failure(r, e)
         raise
     else:
         ex.shutdown(wait=True)
@@ -226,14 +240,22 @@ def run_probe(records: list[SlideRecord], out_dir: Path, *, coarse: bool, jobs: 
                 if sid not in attempted and not is_probed(out_dir, sid, coarse)}
         out_dir.mkdir(parents=True, exist_ok=True)
         _atomic(out_dir / "failures.csv", lambda f: _write_failures(f, {**keep, **run_failures}), "w")
-    return ProbeSummary(done, len(records) - len(todo), len(run_failures), stopped)
+    reason = ""
+    if stop is not None:
+        reason, detail = stop
+        log(f"stopping after {detail}; the same command resumes" if reason == "failures in a row"
+            else f"stopping: {detail}. The same command resumes; done slides are skipped.")
+    return ProbeSummary(done, len(records) - len(todo), len(run_failures), stop is not None, reason)
 
 
-def _read_failures(path: Path) -> dict[str, str]:
+def _read_failures(path: Path, log: Callable[[str], None] = print) -> dict[str, str]:
     try:
         with open(path, newline="") as f:
             return {r["slide_id"]: r["error"] for r in csv.DictReader(f)}
-    except (OSError, KeyError):
+    except FileNotFoundError:
+        return {}
+    except (OSError, KeyError, csv.Error, UnicodeDecodeError) as e:
+        log(f"{path.name}: unreadable ({e!r}); starting it afresh")
         return {}
 
 

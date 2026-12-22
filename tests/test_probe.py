@@ -68,7 +68,7 @@ def test_a_level_not_in_jpeg_is_recorded_and_gets_no_image(tmp_path):
     assert not (tmp_path / "p" / "z.npz").exists()
 
 
-def test_run_probe_resumes_and_rewrites_failures_csv(src, tmp_path):
+def test_run_probe_skips_done_slides_and_keeps_the_failed_ones_row(src, tmp_path):
     out = tmp_path / "p"
     good, bad = _rec("good", src.stat().st_size), _rec("bad", 64)
     with serve_file(src) as (url, st), serve(b"not a tiff" * 6 + b"xxxx", name="bad.tif") as (bad_url, _):
@@ -104,6 +104,8 @@ def test_a_network_outage_stops_the_run(src, tmp_path):
                             log=lambda m: None)
     assert s.stopped and s.done == 0 and s.failed == 0
     assert _failed(tmp_path / "p") == [] and st.heads == 1
+    assert (tmp_path / "p" / "failures.csv").read_text().splitlines() == ["slide_id,error"]
+    assert s.stop_reason == "network"
 
 
 def test_failures_csv_keeps_the_rows_of_slides_not_attempted_and_drops_those_probed(src, tmp_path):
@@ -116,18 +118,60 @@ def test_failures_csv_keeps_the_rows_of_slides_not_attempted_and_drops_those_pro
     assert _failed(out) == ["other", "stale"]                     # "good" is probed now
 
 
-def test_three_failures_in_a_row_stop_the_run(tmp_path):
-    out = tmp_path / "p"
-    blob = b"not a tiff" * 7
-    recs = [_rec(f"bad{i}", 70) for i in range(4)]
+def test_three_bucket_failures_in_a_row_stop_the_run(src, tmp_path):
+    out, logged = tmp_path / "p", []
+    recs = [_rec(f"bad{i}", src.stat().st_size) for i in range(4)]
     with contextlib.ExitStack() as stack:
-        served = {r.slide_id: stack.enter_context(serve(blob, name="bad.tif")) for r in recs}
+        served = {r.slide_id: stack.enter_context(serve_file(src, not_found=lambda a, b: True)) for r in recs}
+        s = probe.run_probe(recs, out, coarse=True, jobs=1, url_for=lambda r: served[r.slide_id][0],
+                            log=logged.append)
+        heads = [served[r.slide_id][1].heads for r in recs]
+    assert (s.failed, s.done, s.stopped, s.stop_reason) == (3, 0, True, "failures in a row")
+    assert heads == [1, 1, 1, 0]                                  # the fourth was never asked for
+    assert any(m.startswith("stopping after 3 failures in a row") for m in logged)
+    assert _failed(out) == ["bad0", "bad1", "bad2"]
+
+
+def test_slides_that_are_not_tiffs_are_listed_but_never_stop_the_run(src, tmp_path):
+    out = tmp_path / "p"
+    recs = [_rec(f"bad{i}", 70) for i in range(4)] + [_rec("good", src.stat().st_size)]
+    with contextlib.ExitStack() as stack:
+        served = {r.slide_id: stack.enter_context(serve(b"not a tiff" * 7, name="b.tif")) for r in recs[:4]}
+        served["good"] = stack.enter_context(serve_file(src))
         s = probe.run_probe(recs, out, coarse=True, jobs=1, url_for=lambda r: served[r.slide_id][0],
                             log=lambda m: None)
-        heads = [served[r.slide_id][1].heads for r in recs]
-    assert s.failed == 3 and s.stopped and s.done == 0
-    assert heads == [1, 1, 1, 0]                                  # the fourth was never asked for
-    assert _failed(out) == ["bad0", "bad1", "bad2"]
+    assert (s.failed, s.done, s.stopped) == (4, 1, False)
+
+
+def test_a_rerun_tries_the_slides_that_failed_before_after_the_others(src, tmp_path):
+    out = tmp_path / "p"
+    out.mkdir()
+    (out / "failures.csv").write_text("slide_id,error\nfirst,old\n")
+    size, order = src.stat().st_size, []
+    recs = [_rec("first", size), _rec("second", size), _rec("third", size)]
+    with serve_file(src) as (url, _):
+        probe.run_probe(recs, out, coarse=False, jobs=1, url_for=lambda r: (order.append(r.slide_id), url)[1],
+                        log=lambda m: None)
+    assert order == ["second", "third", "first"]
+
+
+def test_a_slide_cancelled_by_a_stop_keeps_its_old_failures_row(src, tmp_path):
+    out = tmp_path / "p"
+    out.mkdir()
+    (out / "failures.csv").write_text("slide_id,error\nb,old\n")
+    policy = fetch.NetPolicy(max_outage_s=0.0)
+    with serve_file(src, fail_heads=10**6) as (url, _):
+        s = probe.run_probe([_rec("a", src.stat().st_size), _rec("b", src.stat().st_size)], out, coarse=True,
+                            jobs=1, url_for=lambda r: url, policy=policy, log=lambda m: None)
+    assert (s.stopped, s.stop_reason) == (True, "network") and _failed(out) == ["b"]
+
+
+def test_an_unreadable_failures_csv_is_started_afresh(tmp_path):
+    out, logged = tmp_path / "p", []
+    out.mkdir()
+    (out / "failures.csv").write_bytes(b"\xff\xfe\x00garbage")
+    probe.run_probe([], out, coarse=True, log=logged.append)
+    assert _failed(out) == [] and any("unreadable" in m for m in logged)
 
 
 def test_ctrl_c_propagates_cleans_up_and_writes_failures_csv(src, tmp_path):
