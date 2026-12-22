@@ -228,3 +228,156 @@ def test_the_data_validation_counts_and_scanner_table_come_from_the_validation_d
     md = (root.root / "docs" / "results.md").read_text()
     assert "- CAMELYON16, " in md and "feature files" in md and "**Scanners per centre**" in md
     assert "| c16 | 0 | 245 |" in md and "Data validation: not run" not in md
+
+
+def _patch_res(root, fn):
+    path = root.runs / "results" / "results.json"
+    res = json.loads(path.read_text())
+    fn(res)
+    path.write_text(json.dumps(res))
+    return res
+
+
+def _run(root, monkeypatch):
+    monkeypatch.setattr(evaluate, "check_stamp2", lambda p: {"stamp_commit": "abc"})
+    report.run(root)
+    return (root.root / "docs" / "results.md").read_text()
+
+
+def test_the_firth_block_belongs_to_deviation_one_even_when_another_row_mentions_firth(root, monkeypatch):
+    def add(res):
+        res["deviations"][0]["sap_section"] = "§6.6 (2) and (3)"
+        res["deviations"].append({"date": "2026-12-23", "sap_section": "§7.3", "change": "Firth also used elsewhere",
+                                  "reason": "r", "decided_before": "", "consequence": "c"})
+    _patch_res(root, add)
+    dev = _run(root, monkeypatch).split("## 13. Deviations")[1].split("## 14.")[0]
+    assert dev.count("penalised likelihood), per arm") == 1 and "**Deviation 1 (Firth's" in dev
+
+
+def test_the_firth_block_falls_back_to_the_first_row(root, monkeypatch):
+    _patch_res(root, lambda res: res["deviations"][0].update(sap_section="§9"))
+    assert "**Deviation 1 (Firth's" in _run(root, monkeypatch)
+
+
+def test_a_malformed_section_is_reported_unreadable_and_the_rest_of_the_report_is_written(root, monkeypatch):
+    def break_it(res):
+        del res["h1"]["met"]
+        del res["counts"]["c16-test"]["scored"]
+        del res["arms"]
+        res["deviations"][0].pop("change")
+        res["worst_case"] = 7                       # a shape no section expects
+    _patch_res(root, break_it)
+    ex = root.runs / "explain" / "explain.json"
+    j = json.loads(ex.read_text())
+    del j["deletion"]
+    ex.write_text(json.dumps(j))
+    (root.runs / "explain" / "clusters.csv").write_text("cluster,slide\n0,test_001\n")
+    md = _run(root, monkeypatch)
+    assert "Unreadable: runs/results/results.json lacks h1.met" in md
+    assert "Unreadable: runs/results/results.json (counts) lacks scored" in md
+    assert "Unreadable: runs/results/results.json lacks arms" in md
+    assert "Unreadable: runs/explain/explain.json lacks deletion" in md
+    assert "Unreadable: runs/explain/clusters.csv lacks slide_id" in md
+    for title in ("Operating points", "Patient level", "Software"):
+        sec = md.split(f". {title}\n")[1].split("\n## ")[0]
+        assert "Unreadable" not in sec and "Not run" not in sec
+    assert "## 12. Explainability" in md and "Error review" in md           # the other parts of the section stay
+
+
+def test_a_results_file_that_is_not_json_is_unreadable_not_not_run(root, monkeypatch):
+    (root.runs / "results" / "results.json").write_text("{ nope")
+    md = _run(root, monkeypatch)
+    assert md.count("Unreadable: runs/results/results.json is not valid JSON") >= 10
+    assert "Not run: runs/results" not in md
+
+
+def test_h2_follows_h1s_decision_and_prints_the_files_own_status(root, monkeypatch):
+    _patch_res(root, lambda res: res["h1"].update(met=True) or res["h2"].update(status="tested", met=False))
+    md = _run(root, monkeypatch)
+    assert "**H1: met.**" in md and "**H2: not met.**" in md and "Status in results.json: tested." in md
+    _patch_res(root, lambda res: res["h2"].update(status="not tested"))
+    assert "Status in results.json: not tested." in _run(root, monkeypatch)
+    _patch_res(root, lambda res: res["h1"].update(met=None))
+    assert "Unreadable: runs/results/results.json lacks h1.met" in _run(root, monkeypatch)
+
+
+def test_the_flag_fraction_comes_from_results_json_and_every_flag_mark_is_explained(root, monkeypatch):
+    def flag(res):
+        res["constants"]["UNDEFINED_FLAG_FRACTION"] = 0.05
+        for e in res["slide_level"]["M"]["unadapted"].values():
+            e["auc"]["flagged"] = True
+    _patch_res(root, flag)
+    md = _run(root, monkeypatch)
+    assert "† More than 5 % of the bootstrap resamples" in md and "More than 1 %" not in md
+    for fig in ("roc_c16_test", "roc_c17_h2", "calibration_c17", "forest_hospitals", "forest_adaptation",
+                "forest_arms"):
+        line = next(ln for ln in md.splitlines() if f"figures/{fig}.png" in ln)
+        assert "Flagged estimates are marked: † flagged: more than 5 % of resamples undefined" in line, fig
+
+
+def test_figure_text_is_at_least_8_pt_and_a_flagged_forest_names_its_mark(root, monkeypatch):
+    from matplotlib.text import Text
+
+    sizes, legends = [], []
+    real_save = report._save
+
+    def spy(fig, path):
+        sizes.extend((path.name, t.get_fontsize()) for t in fig.findobj(Text) if t.get_text() and t.get_visible())
+        legends.extend((path.name, t.get_text()) for t in fig.findobj(Text) if t.get_text().startswith("† flagged"))
+        real_save(fig, path)
+    monkeypatch.setattr(report, "_save", spy)
+    _patch_res(root, lambda res: res["arms"]["M minus A-raw"]["unadapted"]["c16-test"]["auc"].update(flagged=True))
+    _run(root, monkeypatch)
+    assert sizes and min(s for _, s in sizes) >= 8, sorted(set(sizes), key=lambda t: t[1])[:3]
+    assert ("forest_arms.png", report.Ctx.flag_short.fget(report.Ctx(root, {}, json.loads(
+        (root.runs / "results" / "results.json").read_text()), root.root / "docs"))) in legends
+
+
+def test_the_adaptation_figure_is_sized_to_read_at_full_size(root, monkeypatch):
+    _run(root, monkeypatch)
+    with Image.open(root.root / "docs" / "figures" / "forest_adaptation.png") as im:
+        assert im.size[0] >= 1700 and im.size[1] >= 1400
+
+
+def test_the_clusters_figure_is_copied_and_linked(root, monkeypatch):
+    Image.new("RGB", (30, 30), (1, 2, 3)).save(root.runs / "explain" / "clusters.png")
+    md = _run(root, monkeypatch)
+    assert (root.root / "docs" / "figures" / "clusters.png").stat().st_size > 0 and "](figures/clusters.png)" in md
+    (root.runs / "explain" / "clusters.png").unlink()
+    assert "Cluster example tiles: not run" in _run(root, monkeypatch)
+
+
+def test_the_software_section_names_its_machine_and_reads_the_sap_resample_count(root, monkeypatch):
+    md = _run(root, monkeypatch)
+    sec = md.split(". Software\n")[1]
+    assert "software on the machine that ran `cm report`" in sec
+    _patch_res(root, lambda res: res.update(software={"python": "3.12.16", "numpy": "2.5.5"}, n_boot=5))
+    sec = _run(root, monkeypatch).split(". Software\n")[1]
+    assert "- python: 3.12.16" in sec and "not the SAP's 10,000" in sec and "machine that ran" not in sec
+
+
+def test_the_report_reads_what_the_real_explain_writers_produce(tmp_path, monkeypatch):
+    """explain.run_eval and explain.run on the synthetic roots of test_explain_eval, then the report: a change of a
+    column or key in deletion.csv, localisation.csv, error_review.csv, clusters.csv or explain.json fails here."""
+    import numpy as np
+    import test_explain_eval as tee
+
+    rng = np.random.default_rng(0)
+    write = tee._write_h5
+    monkeypatch.setattr(tee, "_write_h5", lambda p, f: write(p, (f + rng.normal(0, 0.1, f.shape)).astype(np.float16)))
+    for s in tee.SIZES:
+        monkeypatch.setitem(tee.SIZES, s, 300)             # enough top-1 % tiles for the 8 clusters
+    paths = tee._eval_root(tmp_path, monkeypatch)
+    from camelyon_mil import explain
+    explain.run_eval(paths, urlopen=tee._opener())
+    explain.run(paths)
+    res = report.run(paths)
+    md = (paths.root / "docs" / "results.md").read_text()
+    sec = md.split("## 12. Explainability")[1].split("## 13.")[0]
+    assert "Unreadable" not in sec and "Not run" not in sec.replace("Not run: runs/results", "")
+    assert "Localisation." in sec and "Deletion test." in sec and "Error review." in sec
+    assert {"deletion.png", "clusters.png", "example_tp1_map.png", "example_fp_gallery.png",
+            "example_fn_map.png"} <= set(res["figures"])
+    for sid in ("test_001", "test_005"):
+        assert sid in sec                                   # the true positives, as examples
+    assert re.search(r"\| top1 \| 2 \|", sec)
