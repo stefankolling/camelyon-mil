@@ -177,7 +177,8 @@ def test_the_overlap_text_states_the_constants_it_runs_with(tmp_path, monkeypatc
     monkeypatch.setattr(validation, "MIN_SCORE", 0.3)
     text = validation.build_report(paths)
     assert "coarse registration score is ≥ 0.60" in text and "among the 5 best in each group" in text
-    assert "a CAMELYON16 test slide's pairs to CAMELYON16 training slides" in text and "score at 64 µm/px ≥ 0.30" in text
+    assert "a CAMELYON16 test slide's pairs to CAMELYON16 training slides" in text
+    assert "score at 64 µm/px ≥ 0.30" in text
     assert "perceptual" not in text and "best 3" not in text
 
 

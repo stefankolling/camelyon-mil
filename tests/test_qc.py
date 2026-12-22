@@ -369,6 +369,25 @@ def test_the_c17_contact_sheets_page_by_slide_id_with_a_grey_cell_for_a_slide_wi
         assert (np.asarray(im.convert("RGB")) == qc._OUTLINE).all(-1).any()      # the mask outline is drawn
 
 
+def test_a_mismatched_mask_in_the_last_slide_leaves_the_earlier_pages_untouched(tmp_path):
+    import json
+
+    from camelyon_mil import probe
+
+    ids = [f"patient_{p:03d}_node_{n}" for p in range(2) for n in range(5)]
+    paths = _c17_corpus(tmp_path, ids)
+    earlier = [paths.qc / "contact_sheet_c17_1.png", paths.qc / "contact_sheet_c17_2.png"]
+    for f in earlier:
+        f.write_bytes(b"old")
+    last = paths.qc / "probe" / "c17" / f"{ids[-1]}.json"
+    last.write_text(json.dumps({"probe_version": probe.PROBE_VERSION, "coarse": True, "thumb": True,
+                                "mask_method": "another"}))
+    with pytest.raises(probe.ProbeMaskError):
+        qc.c17_contact_sheets(paths, per_page=4, cols=2, cell=100)
+    assert [f.read_bytes() for f in earlier] == [b"old", b"old"]
+    assert sorted(p.name for p in paths.qc.glob("contact_sheet_c17_*.png")) == [f.name for f in earlier]
+
+
 def test_cm_qc_contact_writes_the_pages(tmp_path, monkeypatch, capsys):
     from camelyon_mil import cli
     paths = _c17_corpus(tmp_path, [f"patient_{p:03d}_node_0" for p in range(3)])

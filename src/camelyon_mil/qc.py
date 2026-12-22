@@ -305,10 +305,11 @@ C17_SHEET_SLIDES = 100       # slides per CAMELYON17 contact sheet page
 def c17_contact_sheets(paths: Paths, per_page: int = C17_SHEET_SLIDES, cols: int = 10, cell: int = 256) -> list[Path]:
     """Contact sheets of every CAMELYON17 slide's probe image (spec §4.5, check 5): data/qc/contact_sheet_c17_<n>.png,
     per_page slides each in slide-id order, cells drawn as contact_sheet draws CAMELYON16's. A slide whose probe has no
-    image (not probed, or its JSON records none) is a grey cell labelled "no image". Pages of an earlier run are
-    removed first. A probe image made with another tissue mask raises probe.ProbeMaskError."""
+    image (not probed, or its JSON records none) is a grey cell labelled "no image". Every probed slide's mask
+    method is checked, then the pages of an earlier run are removed and the new ones drawn: a mismatch leaves the
+    earlier pages untouched. A probe image made with another tissue mask raises probe.ProbeMaskError."""
     from .manifest import read_records
-    from .probe import is_probed, load_image, probe_dir
+    from .probe import check_mask_method, is_probed, load_image, probe_dir
 
     out17 = probe_dir(paths, "c17")
     ids = sorted(r.slide_id for r in read_records(paths.manifest) if r.dataset == "c17")
@@ -322,6 +323,9 @@ def c17_contact_sheets(paths: Paths, per_page: int = C17_SHEET_SLIDES, cols: int
             else:
                 yield sid, None, None
 
+    for sid in ids:                                  # refuse before deleting anything: no partial set
+        if is_probed(out17, sid, coarse=True) and (out17 / f"{sid}.npz").exists():
+            check_mask_method(out17, sid)
     for old in paths.qc.glob("contact_sheet_c17_*.png"):
         old.unlink()
     return [contact_sheet_cells(items(ids[i:i + per_page]), paths.qc / f"contact_sheet_c17_{n}.png", cols, cell)
