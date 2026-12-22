@@ -371,6 +371,28 @@ def test_the_nearest_table_sorts_on_the_scores_not_on_their_text(tmp_path):
     assert scores == sorted(scores, reverse=True) and rows[0]["c17_slide"] == "patient_001_node_0"
 
 
+def test_the_nearest_table_orders_scores_equal_to_three_decimals_by_their_value(tmp_path, monkeypatch):
+    import csv
+
+    _no_coarse_gate(monkeypatch)
+    paths = _corpus(tmp_path, {"normal_001": _layout(1)}, {"patient_000_node_0": _layout(5),
+                                                           "patient_001_node_0": _layout(6)})
+    fine = {(0, 1): 0.1241, (0, 2): 0.1244, (1, 2): 0.2}          # slide indexes: normal_001, patient_000, patient_001
+    real, calls = overlap._score_pairs, []
+
+    def fake(signals, rows, jobs):
+        calls.append(rows)
+        out = real(signals, rows, jobs)
+        return out if len(calls) == 1 else [[fine[i, j] for j in js] for i, js in rows]    # the second call: fine stage
+
+    monkeypatch.setattr(overlap, "_score_pairs", fake)
+    overlap.run(paths, jobs=1)
+    with open(paths.qc / "overlap_nearest.csv") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["score_c16"] for r in rows] == ["0.124", "0.124"]            # equal at 3 decimals; 0.1244 comes first
+    assert [r["c17_slide"] for r in rows] == ["patient_001_node_0", "patient_000_node_0"]
+
+
 def test_a_run_with_no_refined_pair_removes_the_sheet_of_an_earlier_run(tmp_path):
     paths = _corpus(tmp_path, {"normal_001": _layout(1)}, {})
     sheet = paths.qc / "overlap_pairs.png"
