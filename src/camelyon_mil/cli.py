@@ -87,6 +87,9 @@ def build_parser() -> argparse.ArgumentParser:
                                         "centres match a CAMELYON16 one (needs `cm probe` of both sets)")
     sub.add_parser("qc-overlap", help="check 4: near-duplicate slides across CAMELYON16 and CAMELYON17 "
                                       "(perceptual hashes; needs `cm probe --set c17`)")
+    sub.add_parser("qc-cases", help="check 4b: CAMELYON16 test slides that share a pathology case number with another "
+                                    "slide (from the probes' scanner metadata; writes no case number and no "
+                                    "training slide id)")
     sub.add_parser("split", help="draw the CAMELYON17 patient split once (docs/data/c17_split.csv; needs "
                                  "docs/data/c17_duplicates.csv)")
     qg = sub.add_parser("qc-glass", help="check 5: tinted glass the tissue mask takes for tissue, on every "
@@ -432,6 +435,18 @@ def main(argv: list[str] | None = None) -> int:
                   + ", ".join(s["c17_missing"][:20]) + (" …" if len(s["c17_missing"]) > 20 else ""))
         print(f"tables: {paths.qc / 'overlap_candidates.csv'}, {paths.qc / 'overlap_nearest.csv'}; "
               f"sheet: {paths.qc / 'overlap_pairs.png'}")
+        return 0
+
+    if args.cmd == "qc-cases":
+        from .cases import run
+        s = run(paths)
+        print("slides with a case number: " + ", ".join(
+            f"{g} {s['with_case'][g]} of {s['slides'][g]}" for g in s["slides"]))
+        r = s["repeated"]
+        print(f"cases repeated within CAMELYON16 train: {r['c16-train']}, within CAMELYON16 test: {r['c16-test']}, "
+              f"across train and test: {r['train-test']}, across CAMELYON16 and CAMELYON17: {r['c16-c17']}")
+        print(f"{s['shared_test']} CAMELYON16 test slides share a case with another slide; "
+              f"table: {paths.qc / 'case_numbers.csv'}")
         return 0
 
     if args.cmd == "qc-glass":
