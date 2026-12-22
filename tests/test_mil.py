@@ -165,3 +165,53 @@ def test_dropout():
     torch.manual_seed(2)
     b = m(h)[0]
     assert a.item() != b.item()
+
+
+# --- the inference features and the CPU inference path (deviations entries 6 and 9) --------------------------------
+
+def _mac_file(paths, sid, macenko):
+    from helpers import write_feature_file
+    write_feature_file(paths, "c17", sid, np.random.default_rng(len(sid)), macenko=macenko)
+    return paths.features / "c17" / f"{sid}.h5"
+
+
+@pytest.mark.parametrize("macenko, fallback", [("ok", False), ("failed", True), ("failed-no-dataset", True)])
+def test_a_mac_scores_a_failed_macenko_estimate_on_the_raw_features(tmp_path, macenko, fallback):
+    f = _mac_file(Paths(tmp_path), "s", macenko)
+    x, fb = mil.infer_features(mil.ARMS["A-mac"], f)
+    assert fb is fallback
+    want = "phikon_raw" if fallback else "phikon_macenko"
+    assert np.array_equal(x, store.read_features(f, want))
+    for name in ("M", "A-raw", "B-mean"):                       # every other arm is unaffected
+        assert mil.infer_features(mil.ARMS[name], f)[1] is False
+        assert np.array_equal(mil.infer_features(mil.ARMS[name], f)[0], store.read_features(f, "phikon_raw"))
+    assert np.array_equal(mil.infer_features(mil.ARMS["B-r50"], f)[0], store.read_features(f, "resnet50_raw"))
+
+
+def test_a_file_without_macenko_features_or_a_recorded_failure_is_refused(tmp_path):
+    f = _mac_file(Paths(tmp_path), "s", "absent")
+    with pytest.raises(features.FeatureSetError, match="no phikon_macenko features and no recorded Macenko failure"):
+        mil.infer_features(mil.ARMS["A-mac"], f)
+    assert mil.infer_features(mil.ARMS["A-raw"], f)[1] is False
+
+
+def test_bags_load_infer_names_the_fallback_slides(tmp_path):
+    paths = Paths(tmp_path)
+    files = {sid: _mac_file(paths, sid, m) for sid, m in (("a", "ok"), ("b", "failed-no-dataset"), ("c", "failed"))}
+    bags, fallback = mil.Bags.load_infer(mil.ARMS["A-mac"], files)
+    assert fallback == ["b", "c"]
+    assert np.array_equal(bags.infer(mil.ARMS["A-mac"], "b").numpy(), store.read_features(files["b"], "phikon_raw"))
+    assert np.array_equal(bags.infer(mil.ARMS["A-mac"], "a").numpy(),
+                          store.read_features(files["a"], "phikon_macenko"))
+
+
+def test_slide_logits_is_the_ensemble_logit_and_its_folds_on_the_cpu():
+    models = [mil.ABMIL(16) for _ in range(3)]
+    h = torch.randn(7, 16).half()
+    logit, folds = mil.slide_logits(models, h)
+    assert logit == float(mil.ensemble_logit(models, h))
+    with torch.no_grad():
+        assert folds == [float(m.eval()(h.float())[0]) for m in models]
+    meta = [mil.ABMIL(16).to("meta")]
+    with pytest.raises(ValueError, match="CPU"):
+        mil.slide_logits(meta, h)

@@ -65,7 +65,8 @@ BOOT_SEED = 1              # §4.1: one set of resample indices per analysis set
 UNDEFINED_FLAG_FRACTION = 0.01   # §4.1: an interval is flagged if more resamples than this are left out
 H2_CENTRES = (1, 3, 4)     # §3.2, §7.2: the CAMELYON17 hospitals that contributed nothing to CAMELYON16
 H2_ALT_CENTRES = ((0, 3, 4), (0, 1, 4))   # §7.4 (5): the new hospitals if Radboud is centre 1, or centre 3
-LOWESS_FRAC = 0.75         # §7.3 (2): R's loess span default, as in Van Calster's val.prob.ci.2
+LOWESS_FRAC = 0.75         # §7.3 (2): locally linear lowess (statsmodels), span 0.75, no robustness iterations;
+#                            R's loess, used by Van Calster et al., is locally quadratic (deviations entry 8)
 TEST_116 = "test_116"      # §7.4 (6): H1 also without the test slide that shares a case with a training slide
 
 PHIKON_REPO = "owkin/phikon-v2"

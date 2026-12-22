@@ -234,10 +234,48 @@ def test_calibration_of_calibrated_draws():
     rng = np.random.default_rng(13)
     p = rng.uniform(0.02, 0.98, 20000)
     y = (rng.random(20000) < p).astype(int)
-    c = stats.calibration(y, p)
+    c = stats.calibration(y, np.log(p / (1 - p)))
     assert abs(c["intercept"]) < 0.05
     assert abs(c["slope"] - 1) < 0.05
     assert c["brier"] == pytest.approx(np.mean(p * (1 - p)), abs=0.005)
+    assert stats.calibration(y, np.log(p / (1 - p)), p)["brier"] == float(np.mean((p - y) ** 2))
+
+
+def _statsmodels_calibration(y, lp):
+    """An independent fit (statsmodels' GLM, binomial): the intercept with lp as the offset, and the slope of lp."""
+    import statsmodels.api as sm
+    binomial = sm.families.Binomial()
+    intercept = sm.GLM(y, np.ones((len(y), 1)), family=binomial, offset=lp).fit(tol=1e-12).params[0]
+    slope = sm.GLM(y, sm.add_constant(lp), family=binomial).fit(tol=1e-12).params[1]
+    return float(intercept), float(slope)
+
+
+def test_calibration_is_fitted_on_the_linear_predictor_as_statsmodels_fits_it():
+    rng = np.random.default_rng(31)
+    lp = rng.normal(0.4, 2.5, 400)
+    y = (rng.random(400) < 1 / (1 + np.exp(-(-0.3 + 0.7 * lp)))).astype(int)
+    c = stats.calibration(y, lp)
+    intercept, slope = _statsmodels_calibration(y, lp)
+    assert c["intercept"] == pytest.approx(intercept, abs=1e-8) and c["slope"] == pytest.approx(slope, abs=1e-8)
+    assert c["brier"] == pytest.approx(float(np.mean((1 / (1 + np.exp(-lp)) - y) ** 2)), abs=1e-15)
+    sk = LogisticRegression(alpha=0.0, tol=1e-12, max_iter=10_000).fit(lp[:, None], y)
+    assert c["slope"] == pytest.approx(float(sk.coef_[0, 0]), abs=1e-6)
+
+
+def test_calibration_of_very_confident_predictions_is_not_biased_by_clipping():
+    # an overconfident model, |lp| often above 20 (true slope 0.1): the old fit on logit(clip(p, 1e-7, 1 - 1e-7))
+    # moved every |lp| above 16.1 to 16.1 and so overstated the slope by half
+    rng = np.random.default_rng(32)
+    lp = rng.normal(0.0, 30.0, 600)
+    y = (rng.random(600) < 1 / (1 + np.exp(-(0.2 + 0.1 * lp)))).astype(int)
+    assert (np.abs(lp) > 20).sum() > 250
+    c = stats.calibration(y, lp)
+    intercept, slope = _statsmodels_calibration(y, lp)
+    assert c["intercept"] == pytest.approx(intercept, abs=1e-8) and c["slope"] == pytest.approx(slope, abs=1e-8)
+    assert c["slope"] == pytest.approx(0.1, abs=0.02)
+    p = np.clip(1 / (1 + np.exp(-lp)), 1e-7, 1 - 1e-7)
+    clipped = stats.fit_logistic(np.log(p / (1 - p)), y)
+    assert clipped.slope - c["slope"] > 0.03                 # what the clipping did
 
 
 def test_lowess_curve_on_diagonal_and_nan_outside():
@@ -249,11 +287,6 @@ def test_lowess_curve_on_diagonal_and_nan_outside():
     assert np.all(np.abs(curve - grid) < 0.06)
     out = stats.lowess_curve(y, p, np.array([0.0, 0.5, 1.0]))
     assert math.isnan(out[0]) and math.isnan(out[2]) and not math.isnan(out[1])
-
-
-def test_logit_clips():
-    out = stats.logit(np.array([0.0, 0.5, 1.0]))
-    assert np.all(np.isfinite(out)) and out[1] == 0.0
 
 
 def test_percentile_ci_is_exact():

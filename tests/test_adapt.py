@@ -1,10 +1,12 @@
 import csv
+import json
 
 import numpy as np
 import pytest
 import torch
+from helpers import record_failure, write_feature_file
 
-from camelyon_mil import adapt, mil
+from camelyon_mil import adapt, features, mil, store
 from camelyon_mil.config import Paths
 from camelyon_mil.stats import flagging_threshold, triage_threshold
 
@@ -165,49 +167,139 @@ def test_fine_tune_copies_counts_steps_and_is_deterministic(monkeypatch):
     assert not any(t.training for t in tuned)
 
 
-def test_adapt_arm_writes_its_files_and_ft_checkpoints_load(tmp_path, monkeypatch):
-    from camelyon_mil import gitinfo
-    monkeypatch.setattr(gitinfo, "git_head", lambda root: "abc123")
+def _adapt_root(tmp_path, arm_name="A-raw", failures=None, unrecorded=(), macenko=None, n_patients=2):
+    """n_patients adaptation patients (one per centre, 5 nodes each), their labels, feature files and arm_name's 5
+    fold models. failures: {slide_id: stage} recorded in failures-c17.csv without a file; unrecorded: no file, no
+    record; macenko: {slide_id: write_feature_file's macenko}."""
     paths = Paths(tmp_path)
-    stages = ["negative", "micro", "negative", "macro", "itc"] * 2
-    split = [["patient_001", 0, "adaptation", ""], ["patient_002", 1, "adaptation", ""]]
-    labels = [[f"patient_00{1 + i // 5}_node_{i % 5}", f"patient_00{1 + i // 5}", i // 5, s, "pN1"]
-              for i, s in enumerate(stages)]
+    failures, macenko = dict(failures or {}), dict(macenko or {})
+    stages = ["negative", "micro", "negative", "macro", "itc"]
+    split = [[f"patient_00{1 + p}", p, "adaptation", ""] for p in range(n_patients)]
+    labels = [[f"patient_00{1 + p}_node_{i}", f"patient_00{1 + p}", p, s, "pN1"]
+              for p in range(n_patients) for i, s in enumerate(stages)]
     _split_files(paths, split, labels)
-    d = paths.runs / "A-raw"
+    rng = np.random.default_rng(0)
+    for sid, *_, stage, _ in labels:
+        if sid in failures:
+            record_failure(paths, "c17", sid, failures[sid])
+        elif sid not in unrecorded:
+            write_feature_file(paths, "c17", sid, rng, y=int(stage in ("micro", "macro")), n_tiles=5,
+                               macenko=macenko.get(sid, "ok"))
+    d = paths.runs / arm_name
     d.mkdir(parents=True)
-    arm = mil.ARMS["A-raw"]
+    arm = mil.ARMS[arm_name]
     for k in range(5):
         torch.manual_seed(k)
-        torch.save({"state_dict": mil.ABMIL(arm.in_dim).state_dict(), "arm": "A-raw", "fold": k}, d / f"fold{k}.pt")
-    rng = np.random.default_rng(0)
-    data = {r[0]: torch.from_numpy(rng.normal(size=(5, arm.in_dim)).astype(np.float16)) for r in labels}
-    res = adapt.adapt_arm(paths, arm, mil.Bags({"phikon_raw": data}), torch.device("cpu"), log=lambda s: None)
+        torch.save({"state_dict": mil.ABMIL(arm.in_dim, arm.pooling).state_dict(), "arm": arm_name, "fold": k},
+                   d / f"fold{k}.pt")
+    return paths, arm, labels
+
+
+@pytest.fixture
+def no_git(monkeypatch):
+    from camelyon_mil import gitinfo
+    monkeypatch.setattr(gitinfo, "git_head", lambda root: "abc123")
+
+
+def _cpu_logits(paths, arm, ids, prefix="fold", feature=None):
+    models = mil.load_fold_models(paths, arm.name, prefix=prefix)
+    out = []
+    for sid in ids:
+        f = paths.features / "c17" / f"{sid}.h5"
+        x = store.read_features(f, feature) if feature else mil.infer_features(arm, f)[0]
+        out.append(mil.slide_logits(models, torch.from_numpy(x))[0])
+    return np.array(out)
+
+
+def test_adapt_arm_writes_its_files_and_ft_checkpoints_load(tmp_path, no_git):
+    paths, arm, labels = _adapt_root(tmp_path)
+    d = paths.runs / "A-raw"
+    res = adapt.adapt_arm(paths, arm, torch.device("cpu"), log=lambda s: None)
     for name in ("recal.json", "ft_recal.json", "recal_per_hospital.json"):
         assert (d / name).exists()
     assert res["recalibrated"]["n_pos"] == 4 and res["recalibrated"]["n_neg"] == 6
+    for r in res.values():
+        assert (r["n_used"], r["n_failed"], r["failed_by_stage"], r["macenko_fallback"]) == (
+            10, 0, {"download": 0, "extract": 0}, 0)
     ck = torch.load(d / "ft_fold3.pt", weights_only=False)
     assert ck["fine_tuned"] is True and ck["fold"] == 3 and "state_dict" in ck and ck["epochs_run"] == 10
     assert res["recalibrated"]["method"] in ("ml", "firth") and res["fine_tuned"]["method"] in ("ml", "firth")
     assert len(mil.load_fold_models(paths, "A-raw", prefix="ft_fold")) == 5
     assert len(mil.load_fold_models(paths, "A-raw")) == 5
+    # the fits are on the CPU inference path of `cm predict`: the saved models, scored by mil.slide_logits
+    ids = [r[0] for r in labels]
+    y = np.array([int(r[3] in ("micro", "macro")) for r in labels])
+    assert adapt.recalibrate(_cpu_logits(paths, arm, ids), y) == {k: v for k, v in res["recalibrated"].items()
+                                                                  if k in ("a", "b", "method", "triage", "flagging",
+                                                                           "n_pos", "n_neg")}
+    refit = adapt.recalibrate(_cpu_logits(paths, arm, ids, "ft_fold"), y)
+    assert all(refit[k] == res["fine_tuned"][k] for k in refit)
+    assert json.loads((d / "ft_recal.json").read_text()) == res["fine_tuned"]
 
 
-def test_adapt_arm_removes_stale_ft_folds(tmp_path, monkeypatch):
-    from camelyon_mil import gitinfo
-    monkeypatch.setattr(gitinfo, "git_head", lambda root: "abc123")
-    paths = Paths(tmp_path)
-    _split_files(paths, [["patient_001", 0, "adaptation", ""]],
-                 [[f"p_{i}", "patient_001", 0, s, "pN1"]
-                  for i, s in enumerate(["negative", "micro", "negative", "macro", "itc"])])
+def test_adapt_arm_fits_on_the_remaining_slides_when_one_is_a_recorded_failure(tmp_path, no_git):
+    failures = {"patient_001_node_1": "extract", "patient_002_node_4": "download"}
+    paths, arm, labels = _adapt_root(tmp_path, failures=failures)
+    logs = []
+    res = adapt.adapt_arm(paths, arm, torch.device("cpu"), log=logs.append, epochs=1)
+    for r in res.values():
+        assert (r["n_used"], r["n_failed"], r["failed_by_stage"]) == (8, 2, {"download": 1, "extract": 1})
+        assert r["n_pos"] == 3 and r["n_neg"] == 5
+    kept = [r for r in labels if r[0] not in failures]
+    ids, y = [r[0] for r in kept], np.array([int(r[3] in ("micro", "macro")) for r in kept])
+    z, z_ft = _cpu_logits(paths, arm, ids), _cpu_logits(paths, arm, ids, "ft_fold")
+    assert adapt.recalibrate(z, y)["a"] == res["recalibrated"]["a"]
+    assert adapt.recalibrate(z_ft, y)["b"] == res["fine_tuned"]["b"]
+    per_h = json.loads((paths.runs / "A-raw" / "recal_per_hospital.json").read_text())
+    centres = np.array([r[2] for r in kept])
+    assert per_h["recalibrated"] == {str(c): v for c, v in adapt.recalibrate_per_hospital(
+        z, y, centres, res["recalibrated"]).items()}
+    assert any("adapted on 8 of 10 slides" in line and "download 1, extract 1" in line for line in logs)
+    assert not any("patient_" in line for line in logs)
+
+
+def test_adapt_arm_refuses_a_missing_slide_the_extraction_did_not_record(tmp_path, no_git):
+    paths, arm, _ = _adapt_root(tmp_path, failures={"patient_001_node_1": "extract"}, unrecorded={"patient_002_node_0"})
+    with pytest.raises(features.FeatureSetError) as e:
+        adapt.adapt_arm(paths, arm, torch.device("cpu"), log=lambda s: None, epochs=1)
+    msg = str(e.value)
+    assert msg.startswith("c17-adapt: 1 of 10 slides have no feature file")
+    assert "1 recorded failures: download 0, extract 1" in msg and "patient_002" not in msg
+    assert not (paths.runs / "A-raw" / "recal.json").exists() and not (paths.runs / "A-raw" / "ft_fold0.pt").exists()
+
+
+def test_a_per_hospital_fit_without_a_slide_keeps_the_pooled_fit():
+    out = adapt.recalibrate_per_hospital(np.array([0.1, 2.0]), np.array([0, 1]), np.array([0, 0]),
+                                         {"a": 0.3, "b": 0.9}, every={0, 1})
+    assert out[1] == {"a": 0.3, "b": 0.9, "fallback": True}
+
+
+def test_adapt_arm_a_mac_uses_the_macenko_fallback_for_the_fits_and_the_fine_tuning(tmp_path, no_git, monkeypatch):
+    macenko = {"patient_001_node_3": "failed-no-dataset", "patient_002_node_1": "failed"}
+    paths, arm, labels = _adapt_root(tmp_path, "A-mac", macenko=macenko)
+    seen = []
+    real = mil.Bags.load_infer
+
+    def spy(arm_, files):
+        bags, fallback = real(arm_, files)
+        seen.append((bags, fallback))
+        return bags, fallback
+
+    monkeypatch.setattr(mil.Bags, "load_infer", spy)
+    res = adapt.adapt_arm(paths, arm, torch.device("cpu"), log=lambda s: None, epochs=1)
+    bags, fallback = seen[0]
+    assert sorted(fallback) == sorted(macenko)
+    f = paths.features / "c17" / "patient_001_node_3.h5"
+    assert np.array_equal(bags.infer(arm, "patient_001_node_3").numpy(), store.read_features(f, "phikon_raw"))
+    assert res["recalibrated"]["macenko_fallback"] == res["fine_tuned"]["macenko_fallback"] == 2
+    ids, y = [r[0] for r in labels], np.array([int(r[3] in ("micro", "macro")) for r in labels])
+    assert adapt.recalibrate(_cpu_logits(paths, arm, ids), y)["a"] == res["recalibrated"]["a"]
+
+
+def test_adapt_arm_removes_stale_ft_folds(tmp_path, no_git):
+    paths, arm, _ = _adapt_root(tmp_path, n_patients=1)
     d = paths.runs / "A-raw"
-    d.mkdir(parents=True)
-    arm = mil.ARMS["A-raw"]
-    torch.manual_seed(0)
-    torch.save({"state_dict": mil.ABMIL(arm.in_dim).state_dict()}, d / "fold0.pt")
     (d / "ft_fold7.pt").write_text("stale")
-    rng = np.random.default_rng(0)
-    data = {f"p_{i}": torch.from_numpy(rng.normal(size=(5, arm.in_dim)).astype(np.float16)) for i in range(5)}
-    adapt.adapt_arm(paths, arm, mil.Bags({"phikon_raw": data}), torch.device("cpu"), log=lambda s: None, epochs=1)
+    adapt.adapt_arm(paths, arm, torch.device("cpu"), log=lambda s: None, epochs=1)
     assert not (d / "ft_fold7.pt").exists() and (d / "ft_fold0.pt").exists()
     assert torch.load(d / "ft_fold0.pt", weights_only=False)["epochs_run"] == 1

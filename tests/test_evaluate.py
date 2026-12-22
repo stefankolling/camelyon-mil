@@ -7,10 +7,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import ARMS, c16_labels, evaluation_root, git, make_stamp2
+from helpers import ARMS, c16_labels, copy_root, evaluation_root, git, make_stamp2
 from scipy.special import expit
 
-from camelyon_mil import evaluate, stats
+from camelyon_mil import evaluate, features, stats
 from camelyon_mil.config import BOOT_SEED, H1_ANCHOR, H2_ANCHOR, H2_CENTRES, TEST_116, project_paths
 from camelyon_mil.split import patient_positive
 
@@ -58,7 +58,7 @@ def test_frozen_files_lists_exactly_the_models_thresholds_adaptation_files_and_p
         want += [f"runs/{arm}/{n}" for n in [*(f"fold{k}.pt" for k in range(5)), *(f"ft_fold{k}.pt" for k in range(5)),
                                              "thresholds.json", "recal.json", "ft_recal.json",
                                              "recal_per_hospital.json", "oof.csv"]]
-        want.append(f"runs/predictions/{arm}.csv")
+        want += [f"runs/predictions/{arm}.csv", f"runs/predictions/{arm}.json"]
     assert evaluate.frozen_files(paths) == sorted(want)
     assert "uv.lock" not in evaluate.frozen_files(paths)
 
@@ -254,20 +254,28 @@ def test_auc_and_rates_from_counts_equal_stats_on_the_resampled_arrays():
 def test_calibration_from_counts_equals_stats_calibration_on_the_resampled_arrays():
     rng = np.random.default_rng(5)
     n = 40
-    p = np.clip(rng.beta(2, 3, size=n), 1e-9, 1 - 1e-9)
-    y = (rng.random(n) < p).astype(int)
-    order = np.argsort(p)
+    lp = rng.normal(0.0, 20.0, size=n)                       # |lp| > 20 for some: no clipping (deviations entry 8)
+    p = expit(lp)
+    y = (rng.random(n) < expit(0.3 * lp)).astype(int)
+    order = np.argsort(lp)
     y[order[:12]], y[order[-12:]] = 0, 1
+    assert (np.abs(lp) > 20).sum() >= 3
     draws = [rng.integers(0, n, size=n) for _ in range(60)]
     draws += [np.r_[order[:12], order[-12:]], order[-12:], np.flatnonzero(y == 1), order[[0, 1, -1]]]
     counts = evaluate._counts(draws, n)
-    got = evaluate._calibration_from_counts(counts, y, p, block=7)
+    got = evaluate._calibration_from_counts(counts, y, lp, p, block=7)
     for k in ("intercept", "slope", "brier"):
-        want = np.array([stats.calibration(y[i], p[i])[k] for i in draws])
+        want = np.array([stats.calibration(y[i], lp[i], p[i])[k] for i in draws])
         assert np.array_equal(np.isnan(got[k]), np.isnan(want)), k
         np.testing.assert_allclose(got[k][~np.isnan(want)], want[~np.isnan(want)], rtol=0, atol=1e-8)
     assert np.isnan(got["slope"][60]) and not np.isnan(got["intercept"][60])    # separated: only the slope is nan
     assert np.isnan(got["intercept"][61]) and np.isnan(got["intercept"][62])    # one class
+    from test_stats import _statsmodels_calibration
+    defined = [k for k in range(60) if not np.isnan(got["slope"][k])][:5]
+    assert len(defined) >= 3
+    for k in defined:                                    # and an independent fit (statsmodels) on the linear predictor
+        np.testing.assert_allclose((got["intercept"][k], got["slope"][k]),
+                                   _statsmodels_calibration(y[draws[k]], lp[draws[k]]), rtol=0, atol=1e-6)
 
 
 # --- the end-to-end run -------------------------------------------------------------------------------------------
@@ -388,8 +396,12 @@ def test_every_descriptive_analysis_is_there(e2e):
     t = c17_truth(paths)
     pred = predictions(paths, "M", "c17-held", "recalibrated")
     p = np.array([pred[s][1] for s in t["ids"]])
+    eta = 0.2 + 0.8 * np.array([pred[s][0] for s in t["ids"]])          # M's recal.json: a 0.2, b 0.8
     assert sl["M"]["recalibrated"]["c17-held"]["sens_triage"]["point"] == stats.sens_spec(t["y"], p, 0.35)[0]
-    assert sl["M"]["recalibrated"]["c17-held"]["intercept"]["point"] == stats.calibration(t["y"], p)["intercept"]
+    cal = stats.calibration(t["y"], eta, p)
+    assert sl["M"]["recalibrated"]["c17-held"]["intercept"]["point"] == cal["intercept"]
+    assert sl["M"]["recalibrated"]["c17-held"]["slope"]["point"] == cal["slope"]
+    assert sl["M"]["recalibrated"]["c17-held"]["brier"]["point"] == float(np.mean((p - t["y"]) ** 2))
     # recalibration cannot change the AUC
     diff = res["adaptation"]["M"]["recalibrated minus unadapted"]["c17-held"]["auc"]
     assert (diff["point"], diff["lo"], diff["hi"]) == (0.0, 0.0, 0.0)
@@ -623,3 +635,177 @@ def test_a_positive_patient_with_every_node_failed_leaves_the_main_analysis_and_
         assert w["sens_triage"]["point"] <= main[set_name]["sens_triage"]["point"]
     assert res["worst_case"]["h2"]["n"] == res["h2"]["n"] + 5
     assert res["worst_case"]["h2"]["auc"]["point"] <= res["h2"]["auc"]["point"]
+
+
+# --- the frozen chain (check_frozen; deviations entries 6, 7, 9) ---------------------------------------------------
+
+def _predictions_rows(paths, arm):
+    with open(paths.runs / "predictions" / f"{arm}.csv", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _write_predictions(paths, arm, rows):
+    with open(paths.runs / "predictions" / f"{arm}.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+
+def test_check_frozen_passes_on_the_consistent_chain(frozen_chain):
+    assert evaluate.check_frozen(frozen_chain) == []
+
+
+def test_check_frozen_opens_no_sealed_label(frozen_chain, tmp_path):
+    paths = copy_root(frozen_chain.root, tmp_path / "repo")
+    for name in ("c16_test_labels.csv", "c17_labels.csv"):
+        (paths.sealed / name).unlink()
+        (paths.sealed / name).mkdir()                       # opening it would raise IsADirectoryError
+    assert evaluate.check_frozen(paths) == []
+    assert not paths.manifest.resolve().is_relative_to(paths.sealed.resolve())
+
+
+def test_check_frozen_refuses_a_tampered_thresholds_json(frozen_chain, tmp_path):
+    paths = copy_root(frozen_chain.root, tmp_path / "repo")
+    f = paths.runs / "M" / "thresholds.json"
+    th = json.loads(f.read_text())
+    th["triage"] = float(np.nextafter(th["triage"], 0))     # one float below: still refused
+    f.write_text(json.dumps(th))
+    problems = evaluate.check_frozen(paths)
+    assert problems == ["runs/M/thresholds.json: triage is not what runs/M/oof.csv and the CAMELYON16 training labels "
+                        "give (SAP §6.5)"]
+    assert repr(th["triage"]) not in problems[0]
+
+
+def test_check_frozen_refuses_a_recal_json_from_another_fit(frozen_chain, tmp_path):
+    from camelyon_mil import adapt
+    paths = copy_root(frozen_chain.root, tmp_path / "repo")
+    rows = [r for r in _predictions_rows(paths, "A-raw") if (r["set"], r["stage"]) == ("c17-adapt", "unadapted")]
+    labels = {r["slide_id"]: r["y"] for r in adapt.read_adaptation_labels(paths)}
+    other = adapt.recalibrate([float(r["logit"]) for r in rows[1:]], [labels[r["slide_id"]] for r in rows[1:]])
+    f = paths.runs / "A-raw" / "recal.json"
+    rec = json.loads(f.read_text())
+    f.write_text(json.dumps(rec | {k: other[k] for k in ("a", "b", "triage", "flagging")}))
+    # the predictions follow the new a, b, so the files agree with one another but not with the refit
+    pred = _predictions_rows(paths, "A-raw")
+    for r in pred:
+        if r["stage"] == "recalibrated":
+            r["prob"] = repr(float(expit(other["a"] + other["b"] * float(r["logit"]))))
+    _write_predictions(paths, "A-raw", pred)
+    assert evaluate.check_frozen(paths) == [
+        "runs/A-raw/recal.json: a or b is not the fit to the c17-adapt logits of runs/predictions/A-raw.csv and the "
+        "adaptation labels (SAP §6.6)"]
+    f.write_text(json.dumps(rec | {"n_used": rec["n_used"] - 1}))
+    _write_predictions(paths, "A-raw", _predictions_rows(frozen_chain, "A-raw"))
+    assert evaluate.check_frozen(paths) == [
+        "runs/A-raw/recal.json: n_used, n_failed, failed_by_stage or macenko_fallback is not what "
+        "runs/predictions/A-raw.csv and .json record for c17-adapt (deviations 6, 7)"]
+
+
+def test_check_frozen_refuses_an_ft_recal_json_with_another_method(frozen_chain, tmp_path):
+    paths = copy_root(frozen_chain.root, tmp_path / "repo")
+    f = paths.runs / "B-mean" / "ft_recal.json"
+    rec = json.loads(f.read_text())
+    f.write_text(json.dumps(rec | {"method": "ml" if rec["method"] == "firth" else "firth"}))
+    assert evaluate.check_frozen(paths) == [
+        "runs/B-mean/ft_recal.json: its method, thresholds or class counts are not those of the refit on the "
+        "c17-adapt logits of runs/predictions/B-mean.csv (SAP §6.6)"]
+
+
+@pytest.mark.parametrize("arm, s, stage, models", [("B-r50", "c16-test", "unadapted", "fold"),
+                                                   ("A-mac", "c17-held", "fine-tuned", "ft_fold"),
+                                                   ("A-mac", "c16-test", "unadapted", "fold")])
+def test_the_spot_rescore_refuses_an_edited_predictions_row(frozen_chain, tmp_path, arm, s, stage, models):
+    paths = copy_root(frozen_chain.root, tmp_path / "repo")
+    rows = _predictions_rows(paths, arm)
+    first = min(r["slide_id"] for r in rows if r["set"] == s)
+    recal = {"fine-tuned": json.loads((paths.runs / arm / "ft_recal.json").read_text())}
+    for r in rows:
+        if (r["set"], r["stage"], r["slide_id"]) == (s, stage, first):
+            z = float(r["logit"]) + 1e-6
+            r["logit"] = repr(z)
+            eta = z if stage == "unadapted" else recal[stage]["a"] + recal[stage]["b"] * z
+            r["prob"] = repr(float(expit(eta)))             # the row stays self-consistent: only the re-score sees it
+    _write_predictions(paths, arm, rows)
+    assert evaluate.check_frozen(paths) == [
+        f"runs/{arm}/{models}*.pt: re-scoring the first {s} slide on the CPU does not give its {stage} row of "
+        f"runs/predictions/{arm}.csv"]
+
+
+def test_the_spot_rescore_respects_the_macenko_fallback(frozen_chain):
+    from conftest import CHAIN_MACENKO
+    rows = _predictions_rows(frozen_chain, "A-mac")
+    firsts = {s: min(r["slide_id"] for r in rows if r["set"] == s) for s in ("c16-test", "c17-held", "c17-adapt")}
+    assert set(firsts.values()) <= set(CHAIN_MACENKO)             # every set's spot slide took the fallback
+    assert CHAIN_MACENKO[firsts["c17-held"]] == "failed-no-dataset"   # without the fallback: no features to read
+    arms = evaluate.load_frozen(frozen_chain)
+    files = {ds: features.feature_files(frozen_chain, ds) for ds in ("c16", "c17")}
+    evaluate._check_rescore(frozen_chain, arms["A-mac"], files)
+
+
+def test_load_frozen_refuses_a_companion_that_is_not_the_predictions(tmp_path):
+    paths = build(tmp_path, make_stamp=False)
+    f = paths.runs / "predictions" / "B-mean.json"
+    c = json.loads(f.read_text())
+    c["sets"]["c17-held"]["scored"] -= 1
+    f.write_text(json.dumps(c))
+    with pytest.raises(evaluate.EvaluationError, match="runs/predictions/B-mean.json: the c17-held counts are not"):
+        evaluate.load_frozen(paths)
+    c["sets"]["c17-held"]["scored"] += 1
+    c["sets"]["c17-held"]["macenko_fallback"] = 1                    # B-mean is not scored on Macenko features
+    f.write_text(json.dumps(c))
+    with pytest.raises(evaluate.EvaluationError, match="Macenko fallback count that is impossible for arm B-mean"):
+        evaluate.load_frozen(paths)
+    f.unlink()
+    assert "runs/predictions/B-mean.json: missing" in evaluate.check_frozen(paths)
+
+
+def test_load_frozen_refuses_a_recalibrated_logit_that_is_not_the_unadapted_one(tmp_path):
+    paths = build(tmp_path, make_stamp=False)
+    rows = _predictions_rows(paths, "M")
+    r = next(r for r in rows if (r["set"], r["stage"]) == ("c17-held", "recalibrated"))
+    z = float(r["logit"]) + 1e-9
+    r["logit"], r["prob"] = repr(z), repr(float(expit(0.2 + 0.8 * z)))
+    _write_predictions(paths, "M", rows)
+    with pytest.raises(evaluate.EvaluationError, match="recalibrated row's logit is not its unadapted logit"):
+        evaluate.load_frozen(paths)
+
+
+def test_the_chain_runs_through_the_evaluation_with_its_failures_and_fallbacks(frozen_chain, tmp_path):
+    from conftest import CHAIN_FAILURES
+    paths = copy_root(frozen_chain.root, tmp_path / "repo")
+    res = evaluate.run(paths, n_boot=20)
+    assert res["macenko_fallback"]["A-mac"] == {"c16-test": 1, "c17-held": 2, "c17-adapt": 1}
+    assert {s for a in ARMS if a != "A-mac" for s, n in res["macenko_fallback"][a].items() if n} == set()
+    tf = res["technical_failures"]
+    assert tf["c16-test"]["failed_by_stage"] == {"download": 1, "extract": 0} and tf["c16-test"]["failed"] == 1
+    assert tf["c17-held"]["failed_by_stage"] == {"download": 0, "extract": 1}
+    assert tf["c17-adapt"]["failed_by_stage"] == {"download": 0, "extract": 1}
+    assert res["counts"]["c16-test"]["failed"] == 1 and res["counts"]["c17-held"]["failed"] == 1
+    for a in ARMS:
+        for stage in ("recalibrated", "fine-tuned"):
+            r = res["recalibration"][a][stage]
+            assert (r["n_used"], r["n_failed"], r["macenko_fallback"]) == (24, 1, 1 if a == "A-mac" else 0)
+    assert res["worst_case"] != "no technical failures" and len(CHAIN_FAILURES) == 3
+
+
+def test_the_evaluation_refuses_failures_the_predictions_did_not_record(tmp_path):
+    paths = build(tmp_path, drop={"test_005": "download"}, make_stamp=False)
+    f = paths.runs / "predictions" / "M.json"
+    c = json.loads(f.read_text())
+    c["sets"]["c16-test"] |= {"slides": 130, "failed": 2, "failed_by_stage": {"download": 2, "extract": 0}}
+    f.write_text(json.dumps(c))
+    for a in ARMS:                                                   # every arm records the same, as predict would
+        (paths.runs / "predictions" / f"{a}.json").write_text(json.dumps(c | {"arm": a}))
+    make_stamp2(paths)
+    with pytest.raises(evaluate.EvaluationError, match="c16-test slides without a prediction are not the technical"):
+        evaluate.run(paths, n_boot=5)
+
+
+def test_the_evaluation_records_the_fallbacks_and_failures_of_synthetic_predictions(tmp_path):
+    paths = build(tmp_path, drop={"test_005": "download", "patient_041_node_1": "extract"},
+                  macenko_fallback={"c17-held": 2, "c16-test": 1})
+    res = evaluate.run(paths, n_boot=5)
+    assert res["macenko_fallback"]["A-mac"] == {"c16-test": 1, "c17-held": 2, "c17-adapt": 0}
+    assert res["macenko_fallback"]["M"] == {"c16-test": 0, "c17-held": 0, "c17-adapt": 0}
+    assert res["technical_failures"]["c16-test"]["failed_by_stage"] == {"download": 1, "extract": 0}
+    assert res["technical_failures"]["c17-held"]["failed_by_stage"] == {"download": 0, "extract": 1}

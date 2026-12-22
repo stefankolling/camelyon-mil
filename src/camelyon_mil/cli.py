@@ -111,15 +111,22 @@ def build_parser() -> argparse.ArgumentParser:
     arms = ["M", "A-raw", "A-mac", "B-mean", "B-r50", "all"]
     ad = sub.add_parser("adapt", help="recalibrate and fine-tune the trained arms on the 125 CAMELYON17 adaptation "
                                       "slides (writes runs/<arm>/recal*.json and ft_fold*.pt)")
-    pd = sub.add_parser("predict", help="write the frozen predictions runs/predictions/<arm>.csv (no labels; "
-                                        "prints counts only)")
+    pd = sub.add_parser("predict", help="write the frozen predictions runs/predictions/<arm>.csv and .json, on the "
+                                        "CPU (no labels; prints counts only)")
     for q in (ad, pd):
         q.add_argument("--arm", choices=arms, required=True)
-        q.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto")
         q.add_argument("--force", action="store_true", help="overwrite the existing outputs")
+    ad.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto",
+                    help="the fine-tuning device; the logits the recalibrations are fitted on are computed on the CPU, "
+                         "as `cm predict` computes them (deviations entry 9)")
+    pd.add_argument("--device", choices=["auto", "cpu", "mps"], default=None,
+                    help="ignored: the frozen predictions are always computed on the CPU (deterministic; deviations "
+                         "entry 9)")
     sub.add_parser("frozen-files", help="list the files stamp 2 freezes, one path per line: every arm's models, "
                                         "thresholds and adaptation files, and the predictions (refuses an incomplete "
-                                        "arm); for `cm stamp stamp2 $(cm frozen-files)`")
+                                        "arm, and files that are not one chain: thresholds from oof.csv, "
+                                        "recalibrations from the c17-adapt predictions, a spot re-score); for "
+                                        "`cm stamp stamp2 $(cm frozen-files)`")
     ev = sub.add_parser("evaluate", help="the SAP's evaluation, once, after stamp 2: the gate, then H1, H2 and every "
                                          "analysis (writes runs/results/)")
     ev.add_argument("--allow-code-change", metavar="REASON", default=None,
@@ -314,6 +321,7 @@ def _qc_tumour(paths, any_mask: bool = False) -> int:
 
 def _extract(args, parser, paths) -> int:
     """`cm extract`, run under the set's lock (_single_instance)."""
+    from .features import failures_csv
     from .manifest import read_records
     from .runner import RunStopped, extract_job, pilot_ids, plan_jobs, run_jobs
     records = read_records(paths.manifest)
@@ -330,7 +338,7 @@ def _extract(args, parser, paths) -> int:
             + ("only the bytes extraction reads, MD5 not checked, kept slides whole; docs/notes/range-reads.md)"
                if args.fetch == "range" else "whole slides, MD5 checked)"))
         try:
-            summary = run_jobs(jobs, run_one, paths.logs / f"failures-{args.set}.csv", log=log, keep_ids=KEEP,
+            summary = run_jobs(jobs, run_one, failures_csv(paths, args.set), log=log, keep_ids=KEEP,
                                fetch_mode=args.fetch)
         except RunStopped:
             return 3                          # already logged: why, and that the same command resumes
@@ -364,30 +372,28 @@ def _adapt_predict(args, paths) -> int:
     outputs = {"adapt": lambda n: [paths.runs / n / "recal.json", paths.runs / n / "ft_recal.json",
                                    paths.runs / n / "recal_per_hospital.json",
                                    *sorted((paths.runs / n).glob("ft_fold*.pt"))],
-               "predict": lambda n: [paths.runs / "predictions" / f"{n}.csv"]}[args.cmd]
+               "predict": lambda n: [paths.runs / "predictions" / f"{n}.csv",
+                                     predict.companion_path(paths, n)]}[args.cmd]
     existing = [p for n in names for p in outputs(n) if p.exists()]
     if existing and not args.force:
         print(f"cm {args.cmd}: {existing[0]} already exists; use --force to overwrite", file=sys.stderr)
         return 1
+    if args.cmd == "predict":
+        ignored = f" (--device {args.device} ignored)" if args.device not in (None, "cpu") else ""
+        print(f"cm predict: device cpu{ignored}")
+        for n in names:
+            predict.predict_arm(paths, mil.ARMS[n])
+        return 0
     import torch
     device = args.device
     if device == "mps" and not torch.backends.mps.is_available():
-        print(f"cm {args.cmd}: --device mps, but MPS is not available on this machine", file=sys.stderr)
+        print("cm adapt: --device mps, but MPS is not available on this machine", file=sys.stderr)
         return 1
     if device == "auto":
         device = "mps" if torch.backends.mps.is_available() else "cpu"
-    print(f"cm {args.cmd}: device {device}")
-    device = torch.device(device)
-    if args.cmd == "adapt":
-        ids = [r["slide_id"] for r in adapt.read_adaptation_labels(paths)]
-        for n in names:
-            arm = mil.ARMS[n]
-            bags = mil.Bags.load(paths, "c17", ids, [arm.infer_feature])
-            adapt.adapt_arm(paths, arm, bags, device)
-            del bags
-    else:
-        for n in names:
-            predict.predict_arm(paths, mil.ARMS[n], device)
+    print(f"cm adapt: device {device} for the fine-tuning; device cpu for the logits the recalibrations are fitted on")
+    for n in names:
+        adapt.adapt_arm(paths, mil.ARMS[n], torch.device(device))
     return 0
 
 

@@ -158,6 +158,19 @@ def test_train_arm_end_to_end(tmp_path, monkeypatch):
     assert len(models) == 5 and all(not m.training for m in models)
 
 
+def test_train_arm_writes_the_thresholds_the_frozen_chain_check_recomputes(tmp_path, monkeypatch):
+    from camelyon_mil import evaluate
+    monkeypatch.setattr(gitinfo, "git_head", lambda root: "abc123")
+    paths = _root(tmp_path)
+    labels, centres = mil.c16_train_labels(paths), mil.c16_train_centres(paths)
+    bags = mil.Bags.load(paths, "c16", sorted(labels), ["phikon_raw"])
+    mil.train_arm(paths, ARM, bags, labels, centres, torch.device("cpu"), max_epochs=2, log=lambda s: None)
+    evaluate._check_thresholds(paths, "T", labels)                  # exactly what train_arm wrote
+    flipped = labels | {"s01": 1 - labels["s01"]}
+    with pytest.raises(evaluate.EvaluationError, match="runs/T/thresholds.json: .* is not what runs/T/oof.csv"):
+        evaluate._check_thresholds(paths, "T", flipped)
+
+
 def test_train_version_pins_the_hed_convention():
     arm = mil.ARMS["M"]
     bags = mil.Bags({"phikon_raw": {"s": torch.zeros(3, 4, dtype=torch.float16)},

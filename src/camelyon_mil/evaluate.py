@@ -5,12 +5,15 @@ checks that stamps/stamp2/ holds a manifest and its OpenTimestamps proof, that e
 hash, that it lists exactly the frozen files (frozen_files), that every arm has all of them, and that the evaluation
 code (EVAL_CODE: every package module the evaluation runs) is the code of the stamp's commit: in the working tree, in
 the modules actually running, byte for byte, and with no untracked module beside them. The analyses read the frozen
-predictions and thresholds of runs/, never a model.
+predictions and thresholds of runs/, never a model. Before stamp 2, check_frozen (`cm frozen-files`) proves that the
+frozen files come from one chain: the thresholds from oof.csv, the recalibrations from the c17-adapt predictions,
+and a spot re-score from the models (check_chain); it reads no test label.
 
 Scores: the AUC ranks each stage's linear predictor, whose sigmoid is the probability in the predictions file (the
 logit unadapted; a + b·logit recalibrated, with recal.json or ft_recal.json). That is the probability's ranking,
-without float64's ties at 1.0. A threshold applies to the probability (p >= t is positive, §6.5), and so does
-calibration. A patient's score is the highest of their scored nodes (§7.1).
+without float64's ties at 1.0. A threshold applies to the probability (p >= t is positive, §6.5), and so do the Brier
+score and the calibration curve; the calibration intercept and slope are fitted on the linear predictor itself
+(deviations entry 8). A patient's score is the highest of their scored nodes (§7.1).
 
 Resampling (§4.1): one set of draws per analysis set, reused by every arm, stage and statistic, so every difference
 is paired. C16-test: stratified by class, slides in slide_id order. C17-held: whole patients within each hospital,
@@ -37,9 +40,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
+import torch
 from scipy.special import expit
 
-from . import gitinfo, mil, stamp, stats
+from . import adapt, features, gitinfo, mil, predict, stamp, stats
 from .adapt import read_split
 from .config import (
     BOOT_SEED,
@@ -58,7 +62,7 @@ from .config import (
 )
 from .manifest import C17_LABELS
 from .predict import HEADER as PREDICTION_HEADER
-from .split import C17_SLIDE, NEGATIVE_STAGES, POSITIVE_STAGES, SLIDE_STAGES, patient_positive
+from .split import ADAPT_LABELS, C17_SLIDE, NEGATIVE_STAGES, POSITIVE_STAGES, SLIDE_STAGES, patient_positive
 
 STAMP2 = "stamp2"
 SRC = "src/camelyon_mil"
@@ -94,19 +98,20 @@ class EvaluationError(RuntimeError):
 
 def frozen_files(paths: Paths) -> list[str]:
     """What stamp 2 freezes, repo-relative and sorted: runs/<arm>/{fold*.pt, ft_fold*.pt, thresholds.json, recal.json,
-    ft_recal.json, recal_per_hospital.json, oof.csv} of every arm, as far as they exist, and runs/predictions/*.csv.
-    uv.lock is not listed: the manifest's git commit fixes every tracked file."""
+    ft_recal.json, recal_per_hospital.json, oof.csv} of every arm, as far as they exist, and runs/predictions/*.csv
+    with their companions runs/predictions/*.json. uv.lock is not listed: the manifest's git commit fixes every
+    tracked file."""
     files: list[Path] = []
     for arm in mil.ARMS:
         d = paths.runs / arm
         files += [*d.glob("fold*.pt"), *d.glob("ft_fold*.pt"), *(d / n for n in ARM_FILES if (d / n).is_file())]
-    files += (paths.runs / "predictions").glob("*.csv")
+    files += [*(paths.runs / "predictions").glob("*.csv"), *(paths.runs / "predictions").glob("*.json")]
     return sorted(p.relative_to(paths.root).as_posix() for p in files)
 
 
 def missing_frozen(paths: Paths) -> list[str]:
-    """What an arm lacks: fold0..4.pt, ft_fold0..4.pt, ARM_FILES and runs/predictions/<arm>.csv; a fold file outside
-    those N_FOLDS is reported too."""
+    """What an arm lacks: fold0..4.pt, ft_fold0..4.pt, ARM_FILES and runs/predictions/<arm>.csv and .json; a fold
+    file outside those N_FOLDS is reported too."""
     problems = []
     for arm in mil.ARMS:
         d = paths.runs / arm
@@ -114,21 +119,22 @@ def missing_frozen(paths: Paths) -> list[str]:
         problems += [f"runs/{arm}/{n}: missing" for n in [*folds, *ARM_FILES] if not (d / n).is_file()]
         problems += [f"runs/{arm}/{p.name}: not one of the {N_FOLDS} folds"
                      for p in sorted([*d.glob("fold*.pt"), *d.glob("ft_fold*.pt")]) if p.name not in folds]
-        if not (paths.runs / "predictions" / f"{arm}.csv").is_file():
-            problems.append(f"runs/predictions/{arm}.csv: missing")
+        problems += [f"runs/predictions/{arm}.{ext}: missing" for ext in ("csv", "json")
+                     if not (paths.runs / "predictions" / f"{arm}.{ext}").is_file()]
     return problems
 
 
 def check_frozen(paths: Paths) -> list[str]:
     """Before stamp 2 (`cm frozen-files`): missing_frozen, then the predictions and thresholds as the evaluation
-    reads them. The messages name files and rules, never a score."""
+    reads them (load_frozen), then that the frozen files come from one chain (check_chain). Opens no test label. The
+    messages name arms, files and rules, never a score."""
     if problems := missing_frozen(paths):
         return problems
     try:
-        load_frozen(paths)
+        arms = load_frozen(paths)
     except EvaluationError as e:
         return [str(e)]
-    return []
+    return check_chain(paths, arms)
 
 
 _GATED: set[str] = set()       # roots whose gate passed in this process: the label readers require it
@@ -286,6 +292,8 @@ class ArmFiles:
     recal: dict[str, dict]                               # recalibrated / fine-tuned → recal.json / ft_recal.json
     per_hospital: dict[str, dict[int, dict]]             # recalibrated / fine-tuned → centre → {a, b, fallback}
     pred: dict[tuple[str, str], dict[str, tuple[float, float, float]]]   # (set, stage) → slide → (logit, eta, prob)
+    fold_logits: dict[tuple[str, str], dict[str, str]]   # (set, stage) → slide → the fold_logits cell
+    sets: dict[str, dict]                                # runs/predictions/<arm>.json: set → counts
 
 
 def _read_json(path: Path, keys: Sequence[str], root: Path) -> dict:
@@ -329,6 +337,7 @@ def _load_arm(paths: Paths, arm: str) -> ArmFiles:
                 from None
     rel = f"runs/predictions/{arm}.csv"
     pred: dict[tuple[str, str], dict[str, tuple[float, float, float]]] = {}
+    fold_logits: dict[tuple[str, str], dict[str, str]] = {}
     with open(paths.runs / "predictions" / f"{arm}.csv", newline="") as f:
         reader = csv.DictReader(f)
         if reader.fieldnames != PREDICTION_HEADER:
@@ -351,21 +360,207 @@ def _load_arm(paths: Paths, arm: str) -> ArmFiles:
             if r["slide_id"] in slot:
                 raise EvaluationError(f"{rel}: a slide is listed twice in one set and stage")
             slot[r["slide_id"]] = (logit, eta, prob)
+            fold_logits.setdefault((s, stage), {})[r["slide_id"]] = r["fold_logits"]
     for s in ("c17-held", "c17-adapt"):
         if len({frozenset(pred.get((s, st), {})) for st in STAGES}) > 1:
             raise EvaluationError(f"{rel}: the {s} stages do not cover the same slides")
+        un, rc_ = pred.get((s, "unadapted"), {}), pred.get((s, "recalibrated"), {})
+        if any(rc_[sid][0] != un[sid][0] or fold_logits[(s, "recalibrated")][sid] != fold_logits[(s, "unadapted")][sid]
+               for sid in un):
+            raise EvaluationError(f"{rel}: a {s} recalibrated row's logit is not its unadapted logit")
+    sets = _read_companion(paths, arm, pred)
     methods = {stage: str(r["method"]) for stage, r in rc.items()}
-    return ArmFiles(arm, thresholds, methods, rc, per_hospital, pred)
+    return ArmFiles(arm, thresholds, methods, rc, per_hospital, pred, fold_logits, sets)
+
+
+def _read_companion(paths: Paths, arm: str, pred) -> dict[str, dict]:
+    """runs/predictions/<arm>.json's per-set counts, checked against the predictions: per set, the slides scored are
+    the rows, the slides expected are those plus the recorded technical failures (by stage), and only an arm scored
+    on Macenko features has a Macenko fallback."""
+    rel = f"runs/predictions/{arm}.json"
+    d = _read_json(paths.runs / "predictions" / f"{arm}.json", ("arm", "sets"), paths.root)
+    if d["arm"] != arm or not isinstance(d["sets"], dict):
+        raise EvaluationError(f"{rel}: not the companion of runs/predictions/{arm}.csv")
+    sets = d["sets"]
+    if unknown := set(sets) - set(SETS):
+        raise EvaluationError(f"{rel}: unknown set(s) {sorted(unknown)}")
+    for s in SETS:
+        n_rows = len(pred.get((s, "unadapted"), {}))
+        if s not in sets:
+            if n_rows:
+                raise EvaluationError(f"{rel}: no counts for {s}")
+            continue
+        c = sets[s]
+        try:
+            slides, scored, failed, fallback = (int(c[k]) for k in ("slides", "scored", "failed", "macenko_fallback"))
+            by_stage = {st: int(c["failed_by_stage"][st]) for st in features.FAILURE_STAGES}
+        except (KeyError, TypeError, ValueError):
+            raise EvaluationError(f"{rel}: {s} lacks slides, scored, failed, failed_by_stage or macenko_fallback") \
+                from None
+        if scored != n_rows or slides != scored + failed or failed != sum(by_stage.values()) or set(
+                c["failed_by_stage"]) != set(features.FAILURE_STAGES):
+            raise EvaluationError(f"{rel}: the {s} counts are not the rows of runs/predictions/{arm}.csv and the "
+                                  "recorded failures")
+        if fallback < 0 or fallback > scored or (fallback and mil.ARMS[arm].infer_feature != mil.MACENKO_FEATURE):
+            raise EvaluationError(f"{rel}: a Macenko fallback count that is impossible for arm {arm}")
+    return sets
 
 
 def load_frozen(paths: Paths) -> dict[str, ArmFiles]:
     """Every arm's frozen files (ArmFiles), checked: each probability is the sigmoid of its stage's linear
     predictor, and all arms scored the same slides in each set (one set of draws serves them all)."""
     arms = {a: _load_arm(paths, a) for a in mil.ARMS}
-    for s in ("c16-test", "c17-held"):
+    for s in SETS:
         if len({frozenset(f.pred.get((s, "unadapted"), {})) for f in arms.values()}) > 1:
             raise EvaluationError(f"the arms' predictions do not cover the same {s} slides")
+        if len({json.dumps({k: f.sets.get(s, {}).get(k) for k in ("slides", "failed_by_stage")}, sort_keys=True)
+                for f in arms.values()}) > 1:
+            raise EvaluationError(f"the arms' runs/predictions/*.json do not record the same {s} failures")
     return arms
+
+
+# --- the frozen chain (check_frozen, before stamp 2) ---------------------------------------------------------------
+
+def _rel(paths: Paths, path: Path) -> str:
+    return path.relative_to(paths.root).as_posix()
+
+
+def _check_thresholds(paths: Paths, arm: str, labels: dict[str, int]) -> None:
+    """(a) thresholds.json is what train_arm derives from oof.csv and the CAMELYON16 training labels (§6.5): triage,
+    flagging, the class counts and each fold's sensitivity and specificity, exactly."""
+    d = paths.runs / arm
+    rel_oof, rel_th = _rel(paths, d / "oof.csv"), _rel(paths, d / "thresholds.json")
+    try:
+        with open(d / "oof.csv", newline="") as f:
+            oof = [(r["slide_id"], int(r["fold"]), float(r["logit"]), float(r["prob"])) for r in csv.DictReader(f)]
+    except (OSError, KeyError, ValueError):
+        raise EvaluationError(f"{rel_oof}: unreadable") from None
+    ids = [r[0] for r in oof]
+    if len(set(ids)) != len(ids) or set(ids) != set(labels):
+        raise EvaluationError(f"{rel_oof}: not every CAMELYON16 training slide exactly once")
+    if any(prob != mil.prob_from_logit(logit) for _, _, logit, prob in oof):
+        raise EvaluationError(f"{rel_oof}: a probability is not the sigmoid of its logit")
+    y = np.array([labels[r[0]] for r in oof])
+    fold_of = np.array([r[1] for r in oof])
+    p = np.array([r[3] for r in oof])
+    triage = stats.triage_threshold(y, p)
+    want = {"triage": triage, "flagging": stats.flagging_threshold(y, p), "n_pos": int((y == 1).sum()),
+            "n_neg": int((y == 0).sum()),
+            "per_fold": [{"fold": k, **dict(zip(("sensitivity", "specificity"),
+                                                stats.sens_spec(y[fold_of == k], p[fold_of == k], triage),
+                                                strict=True))} for k in range(N_FOLDS)]}
+    th = _read_json(d / "thresholds.json", tuple(want), paths.root)
+    if th.get("arm", arm) != arm:
+        raise EvaluationError(f"{rel_th}: the thresholds of another arm")
+    for key, value in want.items():
+        if json.dumps(th[key], sort_keys=True) != json.dumps(value, sort_keys=True):
+            raise EvaluationError(f"{rel_th}: {key} is not what {rel_oof} and the CAMELYON16 training labels give "
+                                  "(SAP §6.5)")
+
+
+def _check_recalibration(paths: Paths, f: ArmFiles, rows: list[dict]) -> None:
+    """(b) recal.json, ft_recal.json and recal_per_hospital.json are adapt's fits on the c17-adapt logits of the
+    predictions (unadapted; fine-tuned) and the adaptation labels, on the same slides in the same order: a and b
+    within 1e-9, the method, thresholds and counts exactly, the per-hospital fits within 1e-9."""
+    d, arm = paths.runs / f.name, f.name
+    scored = f.pred.get(("c17-adapt", "unadapted"), {})
+    if stray := set(scored) - {r["slide_id"] for r in rows}:
+        raise EvaluationError(f"runs/predictions/{arm}.csv: {len(stray)} c17-adapt row(s) of a slide that is not an "
+                              "adaptation slide")
+    used = [r for r in rows if r["slide_id"] in scored]
+    y = np.array([r["y"] for r in used])
+    centres = np.array([r["center"] for r in used])
+    every = {r["center"] for r in rows}
+    companion = f.sets.get("c17-adapt", {})
+    for stage, name, ph_key in (("recalibrated", "recal.json", "recalibrated"),
+                                ("fine-tuned", "ft_recal.json", "fine_tuned")):
+        rel = _rel(paths, d / name)
+        source = "unadapted" if stage == "recalibrated" else "fine-tuned"
+        z = np.array([f.pred[("c17-adapt", source)][r["slide_id"]][0] for r in used])
+        try:
+            fit = adapt.recalibrate(z, y)
+        except ValueError:
+            raise EvaluationError(f"{rel}: refitting it on the predictions' c17-adapt logits fails") from None
+        rec = f.recal[stage]
+        if any(abs(fit[k] - rec[k]) > 1e-9 for k in ("a", "b")):
+            raise EvaluationError(f"{rel}: a or b is not the fit to the c17-adapt logits of "
+                                  f"runs/predictions/{arm}.csv and the adaptation labels (SAP §6.6)")
+        if any(fit[k] != rec.get(k) for k in ("method", "triage", "flagging", "n_pos", "n_neg")):
+            raise EvaluationError(f"{rel}: its method, thresholds or class counts are not those of the refit on the "
+                                  f"c17-adapt logits of runs/predictions/{arm}.csv (SAP §6.6)")
+        counts = {"n_used": len(used), "n_failed": len(rows) - len(used),
+                  "failed_by_stage": companion.get("failed_by_stage"),
+                  "macenko_fallback": companion.get("macenko_fallback")}
+        if any(rec.get(k) != v for k, v in counts.items()) or companion.get("failed") != counts["n_failed"]:
+            raise EvaluationError(f"{rel}: n_used, n_failed, failed_by_stage or macenko_fallback is not what "
+                                  f"runs/predictions/{arm}.csv and .json record for c17-adapt (deviations 6, 7)")
+        want = adapt.recalibrate_per_hospital(z, y, centres, fit, every)
+        got = f.per_hospital[stage]
+        if set(got) != set(want) or any(got[c]["fallback"] != want[c]["fallback"]
+                                        or abs(got[c][k] - want[c][k]) > 1e-9 for c in want for k in ("a", "b")):
+            raise EvaluationError(f"runs/{arm}/recal_per_hospital.json: {ph_key} is not the per-hospital refit on the "
+                                  f"c17-adapt logits of runs/predictions/{arm}.csv (SAP §7.4, 2)")
+
+
+def _check_rescore(paths: Paths, f: ArmFiles, files: dict[str, dict[str, Path]]) -> None:
+    """(c) The first slide (by slide id) of each set, re-scored from the frozen models on the CPU (mil.slide_logits,
+    the Macenko fallback respected), gives its rows of the predictions within 1e-9: fold*.pt the unadapted and
+    recalibrated rows, ft_fold*.pt the fine-tuned ones."""
+    arm, rel = f.name, f"runs/predictions/{f.name}.csv"
+    try:
+        ens = {"unadapted": mil.load_fold_models(paths, arm), "fine-tuned": mil.load_fold_models(paths, arm, "ft_fold")}
+    except Exception as e:                          # any unreadable checkpoint breaks the chain
+        raise EvaluationError(f"runs/{arm}/fold*.pt or ft_fold*.pt: unreadable ({type(e).__name__})") from None
+    for s in SETS:
+        ids = sorted(f.pred.get((s, "unadapted"), {}))
+        if not ids:
+            continue
+        sid = ids[0]
+        path = files[predict.SET_DATASET[s]].get(sid)
+        if path is None:
+            raise EvaluationError(f"{rel}: the first {s} slide has no feature file to re-score")
+        x, _ = mil.infer_features(mil.ARMS[arm], path)
+        for stage, models in ens.items():
+            if stage == "fine-tuned" and s == "c16-test":
+                continue
+            logit, folds = mil.slide_logits(models, torch.from_numpy(x))
+            row_logit = f.pred[(s, stage)][sid][0]
+            try:
+                row_folds = [float(v) for v in f.fold_logits[(s, stage)][sid].split(";")]
+            except ValueError:
+                row_folds = []
+            if len(row_folds) != len(folds) or abs(logit - row_logit) > 1e-9 or any(
+                    abs(a - b) > 1e-9 for a, b in zip(folds, row_folds, strict=True)):
+                prefix = "fold" if stage == "unadapted" else "ft_fold"
+                raise EvaluationError(f"runs/{arm}/{prefix}*.pt: re-scoring the first {s} slide on the CPU does not "
+                                      f"give its {stage} row of {rel}")
+
+
+def check_chain(paths: Paths, arms: dict[str, ArmFiles]) -> list[str]:
+    """That the frozen files come from one chain (`cm frozen-files`, before stamp 2): per arm, (a) the thresholds
+    from oof.csv, (b) the recalibrations from the c17-adapt predictions, (c) a spot re-score of each set's first slide
+    from the frozen models (_check_thresholds, _check_recalibration, _check_rescore). The only labels read are the
+    CAMELYON16 training labels (data/meta/manifest.csv) and the adaptation labels (data/meta), which train and adapt
+    read; never a file of data/sealed/. Returns the problems, one per arm and check, naming the arm and the file,
+    never a score."""
+    for f in (paths.manifest, paths.meta / ADAPT_LABELS):
+        if f.resolve().is_relative_to(paths.sealed.resolve()):
+            return [f"{_rel(paths, f)} resolves into data/sealed/: the chain check reads no sealed file"]
+    try:
+        labels = mil.c16_train_labels(paths)
+        rows = adapt.read_adaptation_labels(paths)
+        files = {ds: features.feature_files(paths, ds) for ds in sorted(set(predict.SET_DATASET.values()))}
+    except (OSError, ValueError, features.FeatureSetError) as e:
+        return ["the frozen chain cannot be checked: " + " ".join(str(e).split())]
+    problems = []
+    for f in arms.values():
+        for check, args in ((_check_thresholds, (paths, f.name, labels)), (_check_recalibration, (paths, f, rows)),
+                            (_check_rescore, (paths, f, files))):
+            try:
+                check(*args)
+            except (EvaluationError, features.FeatureSetError) as e:
+                problems.append(str(e))
+    return problems
 
 
 # --- the statistics over draws ------------------------------------------------------------------------------------
@@ -472,15 +667,17 @@ def _logistic_draws(counts: np.ndarray, x: np.ndarray, y: np.ndarray, slope: boo
     return a, b
 
 
-def _calibration_from_counts(counts: np.ndarray, y: np.ndarray, p: np.ndarray, block: int = 2000) -> dict:
-    """stats.calibration (intercept with the slope fixed at 1, slope, Brier) of every draw, from its counts; in blocks
-    of draws to bound the memory."""
-    z = stats.logit(p)
+def _calibration_from_counts(counts: np.ndarray, y: np.ndarray, lp: np.ndarray, p: np.ndarray,
+                             block: int = 2000) -> dict:
+    """stats.calibration(y, lp, p) of every draw, from its counts: the intercept with the slope fixed at 1 and the
+    slope fitted on the linear predictor lp (deviations entry 8), the Brier score of p; in blocks of draws to bound
+    the memory."""
+    lp = np.asarray(lp, dtype=float)
     out = {k: np.full(len(counts), math.nan) for k in ("intercept", "slope", "brier")}
     for i in range(0, len(counts), block):
         w = counts[i:i + block]
-        out["intercept"][i:i + block] = _logistic_draws(w, z, y, slope=False)[0]
-        out["slope"][i:i + block] = _logistic_draws(w, z, y, slope=True)[1]
+        out["intercept"][i:i + block] = _logistic_draws(w, lp, y, slope=False)[0]
+        out["slope"][i:i + block] = _logistic_draws(w, lp, y, slope=True)[1]
         tot = w.sum(1)
         brier = np.full(len(w), math.nan)
         np.divide(w @ (p - y) ** 2, tot, out=brier, where=tot > 0)
@@ -628,8 +825,8 @@ def _slide_stats(out: _Out, analysis: str, arm: str, stage: str, set_name: str, 
         for c in ("micro", "macro"):
             k = size_cls[m] == c
             put(f"sens_triage_{c}", stats.sens_spec(yc[k], pc[k], thr[0])[0], _rate_draws(w[:, k], pc[k] >= thr[0]))
-    cal = _calibration_from_counts(w, yc, pc)
-    point = stats.calibration(yc, pc)
+    cal = _calibration_from_counts(w, yc, ec, pc)
+    point = stats.calibration(yc, ec, pc)
     for k in ("intercept", "slope", "brier"):
         put(k, point[k], cal[k])
     if curve_rows is not None:
@@ -749,6 +946,12 @@ def run(paths: Paths, allow_code_change: str | None = None, n_boot: int = N_BOOT
         raise EvaluationError(f"{len(stray)} c17-held prediction(s) of a slide without a label")
     if missing := sorted(held - set(c17_patient)):
         raise EvaluationError(f"{len(missing)} held-out patient(s) without a patient-level stage")
+    recorded = arms[MAIN].sets
+    for s, n_expected, n_scored in (("c16-test", len(c16_lab), len(ids16)),
+                                    ("c17-held", len(expected17), len(c17.ids))):
+        if recorded.get(s, {}).get("slides") != n_expected or recorded[s].get("scored") != n_scored:
+            raise EvaluationError(f"the {s} slides without a prediction are not the technical failures "
+                                  f"runs/predictions/{MAIN}.json records (§5.6)")
     y16 = np.array([c16_lab[s][0] for s in ids16], dtype=int)
     cls16 = np.array([c16_lab[s][1] for s in ids16])
     centre16 = np.array([c16_lab[s][2] for s in ids16], dtype=int)
@@ -837,11 +1040,12 @@ def run(paths: Paths, allow_code_change: str | None = None, n_boot: int = N_BOOT
         logit = d.scores17[(MAIN, stage)][0]
         a_c = np.array([fits[c]["a"] for c in centre17])
         b_c = np.array([fits[c]["b"] for c in centre17])
-        p = expit(a_c + b_c * logit)
+        eta = a_c + b_c * logit
+        p = expit(eta)
         thr = arms[MAIN].thresholds[stage]
         for set_name in ["c17-held", *(s for s in c17.subsets if s.startswith("c17-held-centre"))]:
             m = c17.subsets[set_name]
-            w, yc, pc = c17.counts[:, m], d.y17[m], p[m]
+            w, yc, ec, pc = c17.counts[:, m], d.y17[m], eta[m], p[m]
             out.entry("per_hospital_recalibration", MAIN, stage, set_name, n=int(m.sum()), n_pos=int(yc.sum()),
                       n_neg=int((yc == 0).sum()))
             for name, t in zip(("triage", "flagging"), thr, strict=True):
@@ -850,8 +1054,8 @@ def run(paths: Paths, allow_code_change: str | None = None, n_boot: int = N_BOOT
                               _rate_draws(w[:, yc == 1], pc[yc == 1] >= t))
                 out.put_draws("per_hospital_recalibration", MAIN, stage, set_name, "slide", f"spec_{name}", spec,
                               _rate_draws(w[:, yc == 0], pc[yc == 0] < t))
-            cal = _calibration_from_counts(w, yc, pc)
-            point = stats.calibration(yc, pc)
+            cal = _calibration_from_counts(w, yc, ec, pc)
+            point = stats.calibration(yc, ec, pc)
             for k in ("intercept", "slope", "brier"):
                 out.put_draws("per_hospital_recalibration", MAIN, stage, set_name, "slide", k, point[k], cal[k])
 
@@ -937,8 +1141,12 @@ def run(paths: Paths, allow_code_change: str | None = None, n_boot: int = N_BOOT
         "deviations": _read_deviations(paths),
         "recalibration_method": {a: dict(f.methods) for a, f in arms.items()},
         "recalibration": {a: {st: {k: f.recal[st][k] for k in ("a", "b", "method", "triage", "flagging", "n_pos",
-                                                                "n_neg") if k in f.recal[st]}
+                                                                "n_neg", "n_used", "n_failed", "failed_by_stage",
+                                                                "macenko_fallback") if k in f.recal[st]}
                               for st in f.recal} for a, f in arms.items()},
+        "technical_failures": {s: {k: c[k] for k in ("slides", "scored", "failed", "failed_by_stage")}
+                               for s, c in arms[MAIN].sets.items()},
+        "macenko_fallback": {a: {s: c["macenko_fallback"] for s, c in f.sets.items()} for a, f in arms.items()},
         "thresholds": {a: {st: {"triage": t[0], "flagging": t[1]} for st, t in f.thresholds.items()}
                        for a, f in arms.items()},
         "probability_ties": ties,
