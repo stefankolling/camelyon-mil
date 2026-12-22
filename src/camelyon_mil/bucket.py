@@ -1,6 +1,10 @@
 """Read the public CAMELYON bucket: the object listing and the small metadata files.
 
-The labels are sealed on disk. data/meta/ holds only what the pipeline may see before the evaluation: the `*/images/*` part of the listing, the checksums of the images and the READMEs. The full listing (whose annotation keys show which test slides and which CAMELYON17 slides hold tumour), the full checksum files, CAMELYON16's evaluation/reference.csv and CAMELYON17's stages.csv go to data/sealed/ only. CAMELYON17's labels are sealed since Plan 2: the patient split (split.py) reads them and passes on only the adaptation patients' labels."""
+The labels are sealed on disk. data/meta/ holds only what the pipeline may see before the evaluation: the `*/images/*`
+part of the listing, the checksums of the images and the READMEs. The full listing (whose annotation keys show which
+test slides and which CAMELYON17 slides hold tumour), the full checksum files, CAMELYON16's evaluation/reference.csv
+and CAMELYON17's stages.csv go to data/sealed/ only. CAMELYON17's labels are sealed since Plan 2: the patient split
+(split.py) reads them and passes on only the adaptation patients' labels."""
 from __future__ import annotations
 
 import csv
