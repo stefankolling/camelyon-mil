@@ -104,6 +104,22 @@ def test_the_order_rule_refuses_a_page_a_whole_tile_off_or_a_tiled_page_too_many
         tifflayout.map_levels(_P80_LEVELS, more, "philips")
 
 
+def test_an_ambiguous_size_match_on_a_philips_slide_is_resolved_by_file_order():
+    twins = (_layout_page(1000, 1000), _layout_page(1000, 1000))
+    layout = TiffLayout(0, True, twins, ())
+    assert tifflayout.map_levels([(1000, 1000), (500, 500)], layout, "philips") == list(twins)
+    with pytest.raises(SparseLayoutError, match="2 tiled TIFF pages"):
+        tifflayout.map_levels([(1000, 1000), (500, 500)], layout, "generic-tiff")
+
+
+def test_a_philips_size_match_that_disagrees_with_the_order_rule_is_refused_naming_both_mappings():
+    # pages in file order 600, 1000; levels 1000, 600: by size [1, 0], by order [0, 1], both within a tile
+    layout = TiffLayout(0, True, (_layout_page(600, 600), _layout_page(1000, 1000)), ())
+    with pytest.raises(SparseLayoutError, match=r"disagree.*\[1, 0\].*\[0, 1\]"):
+        tifflayout.map_levels([(1000, 1000), (600, 600)], layout, "philips")
+    assert len(tifflayout.map_levels([(1000, 1000), (600, 600)], layout, "generic-tiff")) == 2   # no cross-check there
+
+
 def test_box_tiles_on_a_page_shorter_than_its_level_stays_inside_the_pages_grid():
     page = _layout_page(19456, 9728)                     # 38 × 19 tiles; the level is 9792 px high: 20 rows
     got = tifflayout.box_tiles([(0, 9792 - 64, 19392, 64)], page)
