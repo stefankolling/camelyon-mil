@@ -66,9 +66,9 @@ def _write_weights(paths: Paths, out: Path) -> tuple[list[str], str]:
         save_file({k: v.detach().cpu().contiguous().clone() for k, v in ck["state_dict"].items()}, out / name,
                   metadata={"arm": ARM, "fold": str(ck.get("fold", "")), "format": "pt"})
         names.append(name)
-        commits.add(ck.get("code_commit", ""))
-    if len(commits) != 1:
-        raise ValueError(f"the fold models come from different code commits: {sorted(commits)}")
+        commits.add(ck.get("code_commit") or "")
+    if len(commits) != 1 or "" in commits:
+        raise ValueError(f"the fold models name no code commit, or different ones: {sorted(commits)}")
     return names, commits.pop()
 
 
@@ -91,7 +91,10 @@ def build_config(paths: Paths, weights: list[str], code_commit: str, stamp2_comm
                      "contributions": "mean over the folds of the per-tile contributions; they sum to the mean logit"},
         "thresholds": {"triage": float(th["triage"]), "flagging": float(th["flagging"]), "rule": TRIAGE_RULE},
         "recalibration": {"a": rc["a"], "b": rc["b"], "method": rc["method"], "optional": True,
-                          "fitted_on": RECAL_FITTED_ON},
+                          "fitted_on": RECAL_FITTED_ON,
+                          "thresholds": {"triage": float(rc["triage"]), "flagging": float(rc["flagging"]),
+                                         "rule": "the same two rules, re-derived on the recalibrated "
+                                                 "probabilities (SAP §6.6)"}},
         "stamp2_commit": stamp2_commit,
         "code_commit": code_commit,
         "license": "cc-by-nc-4.0",
@@ -108,6 +111,21 @@ def _g(d, *keys):
     return d
 
 
+def _anchor(h) -> str:
+    a = _g(h, "anchor")
+    return f"{a:.3f}" if isinstance(a, int | float) and not isinstance(a, bool) else "n/a"
+
+
+def _itc_text(res: dict | None) -> str:
+    base = ("ITC counted negative in the main analysis; a sensitivity analysis with ITC counted positive (SAP §7.4) "
+            "is in the repository's results.")
+    cell = _g(res, "itc_positive_slide", ARM, "unadapted", "c17-held")
+    if isinstance(cell, dict) and isinstance(cell.get("auc"), dict):
+        return (f"{base} AUC of model M on CAMELYON17 held-out with ITC positive: {est(cell['auc'])}, "
+                f"n = {n_text(cell)}.")
+    return base
+
+
 def _evaluation(res: dict | None) -> list[str]:
     if res is None:
         return ["Not yet evaluated. This folder was built before the evaluation results existed, so the card states "
@@ -118,17 +136,20 @@ def _evaluation(res: dict | None) -> list[str]:
     if isinstance(met1, bool):
         lines += [f"**H1: {'met' if met1 else 'not met'}.** AUC of model M on the 129 CAMELYON16 test slides: "
                   f"{est(_g(h1, 'auc'))}, n = {n_text(h1)}. The rule: the lower 95 % bound is above "
-                  f"{_g(h1, 'anchor')}, the best pathologist under time pressure (SAP §4.2).", ""]
+                  f"{_anchor(h1)}, the best pathologist under time pressure (SAP §4.2).", ""]
     else:
         lines += ["**H1:** Not yet evaluated (no decision in the results).", ""]
     status = _g(h2, "status")
     if status == "tested" and isinstance(_g(h2, "met"), bool):
         lines += [f"**H2: {'met' if h2['met'] else 'not met'}.** AUC of model M, unadapted, on the CAMELYON17 "
-                  f"hospitals new to the model (centres 1, 3, 4): {est(_g(h2, 'auc'))}, n = {n_text(h2)}. The "
-                  f"rule: the lower 95 % bound is above {_g(h2, 'anchor')} (SAP §4.2).", ""]
+                  f"hospitals new to the model (centres 1, 3, 4; centre-to-hospital mapping: see Limitations): "
+                  f"{est(_g(h2, 'auc'))}, n = {n_text(h2)}. The rule: the lower 95 % bound is above "
+                  f"{_anchor(h2)}, the mean AUC of the 11 pathologists (SAP §2.2, §4.2).", ""]
     elif status == "not tested":
         lines += [f"**H2: not tested** (H1 was not met, so the SAP draws no decision). Descriptive AUC on the "
-                  f"CAMELYON17 hospitals 1, 3, 4: {est(_g(h2, 'auc'))}, n = {n_text(h2)}.", ""]
+                  f"CAMELYON17 hospitals 1, 3, 4 (centre-to-hospital mapping: see Limitations): {est(_g(h2, 'auc'))}, "
+                  f"n = {n_text(h2)}. The anchor, {_anchor(h2)}, is the mean AUC of the 11 pathologists "
+                  "(SAP §2.2); no decision is drawn against it.", ""]
     else:
         lines += ["**H2:** Not yet evaluated.", ""]
     rows = []
@@ -153,16 +174,19 @@ def build_card(config: dict, res: dict | None) -> str:
         "# Model M: lymph-node metastasis detection in whole-slide images", "",
         "A gated attention multiple-instance-learning model (ABMIL) that scores a whole-slide image of a sentinel "
         "lymph-node section for metastatic breast cancer. It runs on Phikon-v2 tile features, which you compute "
-        "yourself (below). It is the main model, \"M\", of a pre-registered study on CAMELYON16 and CAMELYON17. This "
+        "yourself (below). It is the main model, \"M\", of a study on CAMELYON16 and CAMELYON17 whose "
+        "statistical analysis plan was time-stamped before any test result "
+        "(OpenTimestamps; not registered in a trial registry). This "
         f"folder holds the {config['architecture']['n_folds']} fold models of the cross-validated ensemble.",
         "",
         f"Author: {AUTHOR}, a physician, not a pathologist.", "",
         "## Intended use", "",
-        "Research only. The intended use is research triage: ranking and flagging slides at 95 % sensitivity on the "
-        "training data. **This model is not a medical device**, has not been cleared or approved for any clinical "
-        "use and must not inform a diagnosis or treatment. The author is a physician, not a pathologist, so no "
-        "pathological judgement is offered with it; a clinical use would need a pathologist's review and a "
-        "regulatory process.", "",
+        "Research only. The intended use is research triage: ranking and flagging slides at 95 % sensitivity. The "
+        "95 % sensitivity is set on the training data; the sensitivity on the test sets is in the table below and "
+        "may be lower.", "",
+        "**This model is not a medical device**, has not been cleared or approved for any clinical use and must not "
+        "inform a diagnosis or treatment. The author is a physician, not a pathologist, so no pathological judgement "
+        "is offered with it; a clinical use would need a pathologist's review and a regulatory process.", "",
         "## How to use", "",
         "1. Cut the slide into 224 px tiles at 0.5 µm/px (112 µm), keeping tiles with at least "
         f"{MIN_TISSUE_FRACTION:.0%} tissue (mask: `{MASK_METHOD}`).",
@@ -181,12 +205,16 @@ def build_card(config: dict, res: dict | None) -> str:
         "",
         "`config.json` also holds an optional recalibration, `sigmoid(a + b * logit)` with "
         f"a = {rc['a']:.4g}, b = {rc['b']:.4g} ({rc['method']}), fitted on {rc['fitted_on']}. The released weights "
-        "are the unadapted ones; the recalibration is not part of `inference.py` and the thresholds above do not "
-        "apply to recalibrated scores.", "",
+        "are the unadapted ones; the recalibration is optional and the thresholds above do not "
+        "apply to recalibrated scores. The recalibrated probabilities have their own thresholds, re-derived on them: "
+        f"triage {rc['thresholds']['triage']:.4g}, flagging {rc['thresholds']['flagging']:.4g} "
+        "(`config.json`, `recalibration.thresholds`). `inference.py` offers `recalibrate(logit, config)`; get the "
+        "logit with `score(..., return_logit=True)`.", "",
         "## Training data", "",
         "- **Weights:** 270 CAMELYON16 training slides (159 normal, 111 tumour), 5-fold cross-validation, one model "
-        "per fold. Only slide-level labels were used (weak supervision). Training used HED stain augmentation of the "
-        "tile features.",
+        "per fold. Only slide-level labels were used (weak supervision). In each epoch, one of 5 versions of every "
+        "slide was drawn: the raw tiles, or one of 4 precomputed versions in which the tile images were perturbed in "
+        "HED colour space before feature extraction (SAP §6.3, §6.4).",
         "- **Not trained on:** the CAMELYON16 test slides and the CAMELYON17 held-out slides, which stayed unopened "
         "until the models were frozen and time-stamped (OpenTimestamps).",
         "- **Recalibration only:** 125 CAMELYON17 adaptation slides of 25 patients.",
@@ -195,8 +223,7 @@ def build_card(config: dict, res: dict | None) -> str:
         *_evaluation(res),
         "## Limitations", "",
         "- **One seed:** the results are for a single training seed; seed-to-seed variation is not measured.",
-        "- **ITC counted negative:** isolated tumour cells count as negative on CAMELYON17; the model is not "
-        "evaluated for them as positives.",
+        f"- **ITC (isolated tumour cells):** {_itc_text(res)}",
         "- **The hospital mapping is an assumption:** CAMELYON17's centre indices were assigned to hospitals by the "
         "dataset README's order, which no source states outright (it is checked by scanner metadata for two "
         "centres). Per-hospital statements rest on it.",
@@ -227,23 +254,41 @@ def build_card(config: dict, res: dict | None) -> str:
 
 
 def run(paths: Paths, out: Path | None = None) -> Path:
-    """The gate, then the folder. Returns the folder; an existing one is replaced."""
+    """The gate, then the folder, built beside `out` and moved into place only when everything validated, so a
+    failure leaves an existing release intact. Returns the folder."""
     gate = evaluate.check_stamp2(paths)
     out = out or release_dir(paths)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.name}.building")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir()
+    try:
+        weights, code_commit = _write_weights(paths, tmp)
+        config = build_config(paths, weights, code_commit, gate["stamp_commit"])
+        (tmp / "config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+        res = _load_results(paths)
+        (tmp / "README.md").write_text(build_card(config, res))
+        shutil.copyfile(INFERENCE_SRC, tmp / "inference.py")
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    old = out.with_name(f".{out.name}.old")
+    if old.exists():
+        shutil.rmtree(old)
     if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
-    weights, code_commit = _write_weights(paths, out)
-    config = build_config(paths, weights, code_commit, gate["stamp_commit"])
-    (out / "config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
-    rp = paths.runs / "results" / "results.json"
-    res = None
-    if rp.is_file():
-        try:
-            loaded = json.loads(rp.read_text())
-            res = loaded if isinstance(loaded, dict) else None
-        except ValueError:
-            res = None
-    (out / "README.md").write_text(build_card(config, res))
-    shutil.copyfile(INFERENCE_SRC, out / "inference.py")
+        out.rename(old)
+    tmp.rename(out)
+    shutil.rmtree(old, ignore_errors=True)
     return out
+
+
+def _load_results(paths: Paths) -> dict | None:
+    rp = paths.runs / "results" / "results.json"
+    if not rp.is_file():
+        return None
+    try:
+        loaded = json.loads(rp.read_text())
+    except ValueError:
+        return None
+    return loaded if isinstance(loaded, dict) else None

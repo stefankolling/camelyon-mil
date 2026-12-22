@@ -9,6 +9,8 @@ and never imports the camelyon_mil package.
     models = load_model_m("path/to/model-m")                  # five fold models, eval mode
     features = np.load("slide_features.npy")                  # (n_tiles, 1024), Phikon-v2 CLS features
     prob, contributions = score(models, features)             # prob: float; contributions: (n_tiles,)
+    prob, contributions, logit = score(models, features, return_logit=True)   # also the mean fold logit
+    prob_recal = recalibrate(logit, config)                   # optional: sigmoid(a + b * logit), its own thresholds
     flagged = triage(prob, json.load(open("path/to/model-m/config.json")))
 
 Computing the features is your job: one 1,024-d Phikon-v2 CLS vector (owkin/phikon-v2, the revision in config.json,
@@ -72,9 +74,10 @@ def load_model_m(folder: str | Path) -> list[nn.Module]:
 
 
 @torch.no_grad()
-def score(models: list[nn.Module], features: np.ndarray) -> tuple[float, np.ndarray]:
+def score(models: list[nn.Module], features: np.ndarray, return_logit: bool = False):
     """features (n, 1024) -> (probability, contributions (n,)): the sigmoid of the mean fold logit (float64) and the
-    mean over the folds of the per-tile contributions, which sum to that mean logit."""
+    mean over the folds of the per-tile contributions, which sum to that mean logit. With return_logit=True the mean
+    logit is returned as a third value."""
     h = torch.as_tensor(np.asarray(features)).float()
     if h.ndim != 2 or h.shape[0] == 0:
         raise ValueError(f"features must be (n, in_dim) with n >= 1, not {tuple(h.shape)}")
@@ -82,8 +85,19 @@ def score(models: list[nn.Module], features: np.ndarray) -> tuple[float, np.ndar
         m.eval()
     logit = float(torch.stack([m(h)[0] for m in models]).double().mean())
     contrib = torch.stack([m.contributions(h) for m in models]).mean(0).numpy().astype(np.float64)
-    prob = 1.0 / (1.0 + math.exp(-logit)) if logit >= 0 else math.exp(logit) / (1.0 + math.exp(logit))
-    return prob, contrib
+    out = (_sigmoid(logit), contrib)
+    return (*out, logit) if return_logit else out
+
+
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-x)) if x >= 0 else math.exp(x) / (1.0 + math.exp(x))
+
+
+def recalibrate(logit: float, config: dict) -> float:
+    """Optional: sigmoid(a + b * logit) in float64, with a and b of config["recalibration"] (fitted on 125
+    CAMELYON17 adaptation slides). Judge it against config["recalibration"]["thresholds"], not the main ones."""
+    r = config["recalibration"]
+    return _sigmoid(float(r["a"]) + float(r["b"]) * float(logit))
 
 
 def triage(prob: float, config: dict) -> bool:

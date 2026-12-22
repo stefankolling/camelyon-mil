@@ -17,6 +17,8 @@ from camelyon_mil.config import PHIKON_REVISION, Paths
 N_FOLDS = 3          # the real run has 5; three keep the test fast and prove the general case
 THRESH = {"triage": 0.31, "flagging": 0.77}
 RECAL = {"a": -0.42, "b": 1.37, "method": "logistic", "triage": 0.5, "flagging": 0.9}
+ITC = {"n": 375, "n_pos": 172, "n_neg": 203, "auc": {"point": 0.8123, "lo": 0.7711, "hi": 0.8555, "n_undefined": 0,
+                                                         "flagged": False}}
 GATE = {"stamp_commit": "c0ffee1234567890c0ffee1234567890c0ffee12", "stamp_created": "x", "code_changed": False,
         "reason": None, "changes": [], "diffstat": ""}
 
@@ -32,12 +34,13 @@ def results_json(h1_met=True, h2_status="tested", h2_met=True):
                 "sens_triage": _est(0.951, 0.9, 0.99, n, pos), "spec_triage": _est(0.5, 0.4, 0.6, n, pos)}
     return {
         "stamp": dict(GATE),
-        "h1": {"hypothesis": "H1", "anchor": 0.885, "n": 129, "n_pos": 49, "n_neg": 80,
+        "h1": {"hypothesis": "H1", "anchor": 0.884, "n": 129, "n_pos": 49, "n_neg": 80,
                "auc": _est(0.9512, 0.9123, 0.9811), "met": h1_met},
         "h2": {"hypothesis": "H2", "anchor": 0.810, "status": h2_status,
                "met": h2_met if h2_status == "tested" else None,
                "centres": [1, 3, 4], "n": 225, "n_pos": 72, "n_neg": 153, "n_patients": 45,
                "auc": _est(0.8333, 0.7611, 0.8999, 225, 72)},
+        "itc_positive_slide": {"M": {"unadapted": {"c17-held": ITC}}},
         "slide_level": {"M": {"unadapted": {
             "c16-test": cell((0.9512, 0.9123, 0.9811, 129, 49), 129, 49),
             "c17-held": cell((0.8444, 0.8011, 0.8822, 375, 142), 375, 142),
@@ -155,10 +158,12 @@ def test_triage_is_prob_at_or_above_the_threshold(built):
 def test_config_holds_the_architecture_encoder_tiles_thresholds_recalibration_and_commits(built):
     _, out = built
     cfg = json.loads((out / "config.json").read_text())
+    rc = cfg["recalibration"]
     assert cfg["thresholds"]["triage"] == THRESH["triage"] and cfg["thresholds"]["flagging"] == THRESH["flagging"]
     assert "95 %" in cfg["thresholds"]["rule"]
     assert cfg["recalibration"] == {"a": RECAL["a"], "b": RECAL["b"], "method": "logistic", "optional": True,
-                                    "fitted_on": "125 CAMELYON17 adaptation slides (25 patients, centres 0–4)"}
+                                    "fitted_on": "125 CAMELYON17 adaptation slides (25 patients, centres 0–4)",
+                                    "thresholds": {"triage": 0.5, "flagging": 0.9, "rule": rc["thresholds"]["rule"]}}
     assert cfg["stamp2_commit"] == GATE["stamp_commit"] and cfg["code_commit"] == "f01dc0de" * 5
     a = cfg["architecture"]
     assert (a["in_dim"], a["hidden_dim"], a["attention_dim"], a["dropout"]) == (1024, 512, 256, 0.25)
@@ -228,3 +233,55 @@ def test_cm_package_builds_under_the_root_and_reports_a_refusal(tmp_path, monkey
     monkeypatch.setattr(evaluate, "check_stamp2", lambda paths, allow_code_change=None: dict(GATE))
     assert cli.main(["package"]) == 0
     assert (paths.root / "release" / "model-m" / "fold0.safetensors").is_file()
+
+
+def test_recalibrate_is_the_sigmoid_of_a_plus_b_logit_in_float64_and_score_can_return_the_logit(built):
+    paths, out = built
+    inf = load_inference(out)
+    cfg = json.loads((out / "config.json").read_text())
+    for logit in (-40.0, -1.3, 0.0, 2.2, 35.0):
+        want = 1 / (1 + np.exp(-(np.float64(RECAL["a"]) + np.float64(RECAL["b"]) * np.float64(logit))))
+        got = inf.recalibrate(logit, cfg)
+        assert isinstance(got, float) and abs(got - float(want)) < 1e-12
+    models = inf.load_model_m(out)
+    h = torch.randn(6, 1024).numpy()
+    prob, contrib, logit = inf.score(models, h, return_logit=True)
+    assert len(inf.score(models, h)) == 2
+    assert abs(float(contrib.sum()) - logit) < 1e-5 and abs(prob - 1 / (1 + np.exp(-logit))) < 1e-12
+
+
+def test_the_card_states_time_stamped_not_registered_itc_recal_thresholds_anchors_and_augmentation(built):
+    _, out = built
+    md = (out / "README.md").read_text()
+    assert "pre-registered" not in md and "time-stamped before any test result" in md
+    assert "not registered in a trial registry" in md
+    assert "sensitivity analysis with ITC counted positive (SAP §7.4)" in md and "0.812 (0.771–0.856)" in md
+    assert "triage 0.5, flagging 0.9" in md and "recalibrate(logit, config)" in md
+    assert "above 0.884" in md and "above 0.810" in md and "mean AUC of the 11 pathologists" in md
+    assert "centre-to-hospital mapping: see Limitations" in md
+    assert "may be lower" in md
+    assert "perturbed in HED colour space before feature extraction" in md and "HED stain augmentation of the" not in md
+
+
+def test_a_bad_checkpoint_leaves_the_old_release_intact(tmp_path, gate_ok):
+    paths = make_root(tmp_path, results_json())
+    out = package.run(paths, tmp_path / "o")
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    ck = torch.load(paths.runs / "M" / "fold1.pt", weights_only=False)
+    ck["state_dict"].pop("classifier.bias")
+    torch.save(ck, paths.runs / "M" / "fold1.pt")
+    with pytest.raises(RuntimeError):
+        package.run(paths, tmp_path / "o")
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".")) == []
+
+
+@pytest.mark.parametrize("commit", [None, ""])
+def test_a_checkpoint_without_a_code_commit_is_rejected(tmp_path, gate_ok, commit):
+    paths = make_root(tmp_path, results_json())
+    ck = torch.load(paths.runs / "M" / "fold0.pt", weights_only=False)
+    ck["code_commit"] = commit
+    torch.save(ck, paths.runs / "M" / "fold0.pt")
+    with pytest.raises(ValueError, match="code commit"):
+        package.run(paths, tmp_path / "o")
+    assert not (tmp_path / "o").exists()
