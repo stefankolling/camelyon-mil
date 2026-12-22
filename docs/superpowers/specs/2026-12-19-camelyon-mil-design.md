@@ -129,15 +129,17 @@ All data come from the AWS open-data bucket `s3://camelyon-dataset` (public, CC0
 1. The MD5 of every slide matches `checksums.md5`. *2026-12-19: this holds for whole downloads only (`fetch = "whole"`, `md5_verified = true`). For range-fetched slides (`fetch = "range"`, `md5_verified = false`) the integrity checks of `docs/notes/range-reads.md` replace it; their `md5` attr names the published file and is not a checksum of what was read, so the check reads `md5_verified`, never `md5`. The report counts both kinds (CAMELYON16: 1 whole and verified, 398 range-fetched; `docs/notes/fetch_provenance.py`).*
 2. The manifest reproduces the documented counts (§2).
 3. **Hospital mapping:** scanner and µm/px from each slide's metadata settle which `center` index is which hospital, in both datasets.
-4. **CAMELYON16/17 overlap:** perceptual hashes of thumbnails. CAMELYON17 patients with a near-duplicate CAMELYON16 slide move from held-out to excluded, and this is reported. The rule is fixed in the SAP.
+4. **CAMELYON16/17 overlap:** perceptual hashes of thumbnails. CAMELYON17 patients with a near-duplicate CAMELYON16 slide move from held-out to excluded, and this is reported. The rule is fixed in the SAP. *2026-12-22: the perceptual hash scored different slides alike on the real data and was replaced by a two-stage registration score; no candidate was found, so no patient is excluded (`docs/SAP.md` §5.5, `docs/data-validation.md` §4).*
 5. **Tissue detection:** Dice against the official masks on all 399 CAMELYON16 slides, plus a contact sheet of all ~900 thumbnails with their masks, skimmed once. *2026-12-20: the gate is now tumour coverage (every annotated lesion of the CAMELYON16 train tumour slides touched by a kept tile, `cm qc-tumour`); Dice, precision and recall are reported descriptively. See `docs/notes/tissue-mask.md`.*
 6. **Exclusions:** only for technical failure (unreadable file, no tissue found), never because of appearance after predictions have been seen.
 
-All of these go into a generated data-validation report.
+All of these go into a generated data-validation report: `docs/data-validation.md` (`cm data-report`).
 
 **Reading the features.** Every consumer of the feature files (the data-validation report, `mil`, `adapt`, `explain`) reads `data/features/<set>/*.h5`, not recursively, and requires `mask_method == config.MASK_METHOD` of every file. Files made with an earlier tissue mask lie in `data/features/superseded/<set>/` and are never features (`docs/notes/tissue-mask.md`, *No mixing of masks*).
 
 ## 5. Analysis plan (content fixed here; the SAP document itself is written in step 2)
+
+*2026-12-22: the SAP is `docs/SAP.md` (version 1.0). It fixes this section and §6 in detail and holds where the two differ.*
 
 Structure: the JAMA SAP guideline (Gamble et al. 2017), plus the TRIPOD+AI reporting items.
 

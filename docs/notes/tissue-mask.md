@@ -185,9 +185,11 @@ tested on features from the same tiling rule, and no CAMELYON16 file is re-extra
 
 **The evidence (`cm qc-glass`, `data/qc/glass.csv`, all 899 slides):**
 
-- **CAMELYON17 has no tinted slide.** The glass level is the saturation of the brightest 95th percentile over slide
-  pixels, leaving out the black of absent tiles (the probe images of centres 0, 1 and 3 are 59–80 % black at
-  the median, and a glass level measured over the black was the black). Its maximum over the 500 slides is 0.0294,
+- **CAMELYON17 has no tinted slide.** The glass level (`glass.glass_level`) is the most common value of the
+  median-filtered saturation, the quantity the mask thresholds, in a histogram of 255 bins of width 1/255. It is
+  taken over the slide pixels only, leaving out the black of absent tiles (the probe images of centres 0, 1 and 3
+  are 59–80 % black at the median, and a glass level measured over the black was the black). Its maximum over the
+  500 slides is 0.0294, the centre of the bin [7/255, 8/255): on every slide the glass's most common saturation lies
   below the mask threshold of 8/255 = 0.0314.
   - The 27 slides closest to the threshold (glass 0.0255–0.0294) do not have more tissue mask than the others: a
     median mask fraction of 0.38 against 0.36. A glass that crossed into the mask would push that up.
