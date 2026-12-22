@@ -137,7 +137,12 @@ def _match_levels(level_dims, tiled: list[PageLayout], vendor: str) -> list[Page
 
 
 def _order_rule_failure(level_dims, tiled: list[PageLayout]) -> str:
-    """Why the tiled pages in file order are not the levels in order; "" when they are."""
+    """Why the tiled pages in file order are not the levels in order; "" when they are.
+
+    The rule compares sizes only (within one tile on each axis), not tile counts with the level's grid: it maps by file
+    order, and a page's tile count follows from its own size and tile size. That is acceptable because the size check
+    here bounds the page to the level's size within less than one tile, and map_levels' own check (tile offsets equal
+    the page's tiles_across × tiles_down) and the size/order agreement check cover the rest."""
     if len(tiled) != len(level_dims):
         return f"{len(tiled)} tiled pages for {len(level_dims)} levels"
     for k, ((w, h), p) in enumerate(zip(level_dims, tiled, strict=True)):
