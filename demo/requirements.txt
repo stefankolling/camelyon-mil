@@ -1,6 +1,6 @@
 gradio==6.34.0
-torch
-transformers
-safetensors
-pillow
-numpy
+torch==2.16.0
+transformers==5.27.1
+safetensors==0.8.0
+pillow==13.0.0
+numpy==2.5.5

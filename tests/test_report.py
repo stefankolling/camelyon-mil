@@ -37,23 +37,30 @@ def _explain_files(paths):
     fn = sorted(s for s in prob if y[s] and prob[s] < t)
     fp = sorted(s for s in prob if not y[s] and prob[s] >= t)
     base = paths.runs / "explain"
-    _write(base / "deletion.csv", ["slide_id", "condition", "n_tiles", "k", "top_drop", "random_drop", "note"],
-           [[s, "top1", 50, 1, 1.5, 0.2, ""] for s in tp])
+    _write(base / "deletion.csv", ["slide_id", "condition", "n_tiles", "k", "top_drop", "random_drop", "difference",
+                                   "note"],
+           [[s, "top1", 50, 1, 1.5, 0.2, 1.3, ""] for s in tp])
     _write(base / "error_review" / "error_review.csv", ["slide_id", "error", "category", "note"],
            [[s, "FN", "artefact" if i == 0 else "", ""] for i, s in enumerate(fn)]
            + [[s, "FP", "other", ""] for s in fp])
     _write(base / "localisation.csv", ["slide_id", "class", "n_tiles", "n_tumour", "n_excluded", "auc", "note"], [])
     _write(base / "clusters.csv", ["cluster", "slide_id", "tile_index", "distance"],
            [[i % 3, tp[i % len(tp)], i, 0.1] for i in range(9)])
-    cond = {n: {"n_slides": len(tp), "n_skipped": 0, "median_top_drop": 2.0 - 0.3 * i, "median_random_drop": 0.2,
-                "ratio": 10.0 - i} for i, n in enumerate(["top1", "top5", "top20", "top1pct", "top5pct"])}
+    # the shape explain.run_eval writes: top1 with a random median near 0 (no ratio), the rest with one
+    rand = [0.004, 0.2, 0.2, 0.2, 0.2]
+    cond = {n: {"n_slides": len(tp), "n_skipped": 0, "median_top_drop": 2.0 - 0.3 * i, "median_random_drop": rand[i],
+                "difference": round(2.0 - 0.3 * i - rand[i], 6),
+                "ratio": None if rand[i] <= 0.01 else round((2.0 - 0.3 * i) / rand[i], 6),
+                "ratio_note": "not defined (random drop ≈ 0)" if rand[i] <= 0.01 else ""}
+            for i, n in enumerate(["top1", "top5", "top20", "top1pct", "top5pct"])}
     (base / "explain.json").write_text(json.dumps({
-        "localisation": {"n_positive": 49, "n_scored": 47, "median": 0.8, "q1": 0.7, "q3": 0.9,
-                         "no_tumour_tile": ["test_002"], "annotation_missing": ["test_003"]},
-        "deletion": {"n_slides": len(tp), "conditions": cond},
+        "localisation": {"n_positive": 49, "n_scored": 46, "median": 0.8, "q1": 0.7, "q3": 0.9,
+                         "separate": {"test_114": 0.61}, "no_tumour_tile": ["test_002"],
+                         "annotation_missing": ["test_003"], "annotation_unreadable": {}, "technical_failure": []},
+        "deletion": {"n_slides": len(tp), "min_random_for_ratio": 0.01, "conditions": cond},
         "error_review": {"false_negatives": len(fn), "false_positives": len(fp)},
-        "not_exhaustively_annotated": [], "annotation_missing": ["test_003"],
-        "annotation_http_status": {"test_003": 404}, "no_tumour_tile": ["test_002"]}))
+        "technical_failures": [], "not_exhaustively_annotated": ["test_114"], "annotation_missing": ["test_003"],
+        "annotation_unreadable": {}, "annotation_http_status": {"test_003": 404}, "no_tumour_tile": ["test_002"]}))
     for s in {*tp, *fn, *fp}:
         for d in ("maps", "galleries"):
             (base / d).mkdir(exist_ok=True)
@@ -98,9 +105,9 @@ def test_cm_report_writes_every_figure_and_the_document_from_the_real_results_sh
     assert re.search(r"\*\*H1: (met|not met)\.\*\*", md) and "## 13. Deviations" in md
     for title in ("Flow of slides and patients", "Set characteristics", "H1 and H2", "Operating points", "Calibration",
                   "Patient level", "Per hospital", "Adaptation", "Arms", "Tumour size", "Sensitivity analyses",
-                  "Explainability", "Deviations", "Software"):
+                  "Explainability", "Deviations", "Software", "Resamples left out"):
         assert re.search(rf"^## \d+\. {title}$", md, re.M), title
-    assert "Not run" not in md
+    assert "Not run" not in md and "Unreadable" not in md
 
 
 def test_the_examples_are_the_highest_scoring_slides_of_each_kind(e2e, tmp_path):
@@ -381,3 +388,174 @@ def test_the_report_reads_what_the_real_explain_writers_produce(tmp_path, monkey
     for sid in ("test_001", "test_005"):
         assert sid in sec                                   # the true positives, as examples
     assert re.search(r"\| top1 \| 2 \|", sec)
+
+
+def _section(md: str, n: int) -> str:
+    return md.split(f"\n## {n}. ")[1].split("\n## ")[0]
+
+
+def test_the_deletion_table_gives_the_difference_and_the_ratio_only_above_the_cutoff(root, monkeypatch):
+    sec = _section(_run(root, monkeypatch), 12)
+    assert "difference (top − random)" in sec and "deviations entry 10" in sec and "exceeds 0.01 in the logit" in sec
+    row = next(ln for ln in sec.splitlines() if ln.startswith("| top1 |"))
+    assert row.endswith("| 2.000 | 0.004 | 1.996 | not defined (random drop ≈ 0) |")      # random median ≤ 0.01
+    assert next(ln for ln in sec.splitlines() if ln.startswith("| top5 |")).endswith("| 0.200 | 1.500 | 8.50 |")
+    # a stale ratio under the cutoff is still not shown: the rule is the report's, not the file's
+    ex = root.runs / "explain" / "explain.json"
+    j = json.loads(ex.read_text())
+    j["deletion"]["conditions"]["top1"]["ratio"] = 500.0
+    ex.write_text(json.dumps(j))
+    sec = _section(_run(root, monkeypatch), 12)
+    assert next(ln for ln in sec.splitlines() if ln.startswith("| top1 |")).endswith(report.RATIO_NOT_DEFINED + " |")
+
+
+def test_the_ratio_cell_follows_the_cutoff():
+    cut = 0.01
+    assert report.ratio_cell({"median_random_drop": 0.01, "ratio": 3.0}, cut) == "not defined (random drop ≈ 0)"
+    assert report.ratio_cell({"median_random_drop": -0.4, "ratio": -3.0}, cut) == "not defined (random drop ≈ 0)"
+    assert report.ratio_cell({"median_random_drop": 0.0101, "ratio": 99.0}, cut) == "99.00"
+    assert report.ratio_cell({"median_random_drop": None, "ratio": None}, cut) == "n/a"
+
+
+def test_the_contribution_definition_and_test_114_are_stated_with_their_entries(root, monkeypatch):
+    sec = _section(_run(root, monkeypatch), 12)
+    assert "the output bias" in sec and "deviations entry 11" in sec and "sum to the slide logit" in sec
+    assert "46 of 49 positive slides in the median" in sec
+    assert ("test_114: tile AUC 0.610, reported here and left out of the median and the interquartile range" in sec
+            and "deviations entry 12" in sec)
+    ex = root.runs / "explain" / "explain.json"
+    j = json.loads(ex.read_text())
+    j["localisation"]["separate"] = {}
+    j["technical_failures"] = ["test_050"]
+    j["localisation"]["annotation_unreadable"] = {"test_060": "unknown annotation group 'Exclusion'"}
+    ex.write_text(json.dumps(j))
+    sec = _section(_run(root, monkeypatch), 12)
+    assert "test_114: no localisation AUC (not a scored positive slide)" in sec
+    assert "left out as technical failures (no features, no prediction; SAP §5.6): 1 (test_050)" in sec
+    assert "could not be read (skipped): 1 (test_060: unknown annotation group 'Exclusion')" in sec
+    j["not_exhaustively_annotated"] = []                     # a stale explain.json, from before entry 12
+    ex.write_text(json.dumps(j))
+    sec = _section(_run(root, monkeypatch), 12)
+    assert "Unreadable: runs/explain/explain.json lists [] as not exhaustively annotated" in sec
+    assert "Deletion test." in sec                           # the other parts stay
+
+
+def test_the_operating_points_give_each_fold_model_and_the_other_arms_in_an_appendix(root, monkeypatch):
+    sec = _section(_run(root, monkeypatch), 4)
+    assert "**The fold models at the triage threshold** (SAP §6.5)" in sec
+    assert "| fold | sensitivity at triage | specificity at triage |" in sec and "| 4 | 0.970 | 0.680 |" in sec
+    assert "| A-raw | 0.930 / 0.600 | 0.940 / 0.620 | 0.950 / 0.640 | 0.960 / 0.660 | 0.970 / 0.680 |" in sec
+    th = root.runs / "A-mac" / "thresholds.json"
+    th.write_text(json.dumps(json.loads(th.read_text()) | {"per_fold": []}))
+    (root.runs / "M" / "thresholds.json").unlink()
+    sec = _section(_run(root, monkeypatch), 4)
+    assert "Not run: runs/M/thresholds.json is missing" in sec
+    assert "| A-mac | Not run: runs/A-mac/thresholds.json has no per_fold |" in sec and "| B-mean | 0.930" in sec
+    assert "| C16-test, unadapted | 0.3 | 0.7 |" in sec            # the main table stays
+
+
+def test_the_threshold_provenance_is_per_stage_and_thresholds_have_four_significant_digits(root, monkeypatch):
+    _patch_res(root, lambda res: res["thresholds"]["M"]["unadapted"].update(triage=0.0123456))
+    md = _run(root, monkeypatch)
+    sec = _section(md, 4)
+    assert ("**Unadapted:** set on the out-of-fold scores of the fold models on the 270 CAMELYON16 training slides "
+            "(111 tumour, 159 normal) (SAP §6.5)") in sec
+    assert "re-derived on the recalibrated probabilities of the 25 CAMELYON17 adaptation slides used (SAP §6.6, 2)" \
+           in sec and "**Fine-tuned:** the same rules" in sec
+    assert "| C16-test, unadapted | 0.01235 | 0.7 |" in sec
+    assert report.thr(0.95123456) == "0.9512" and report.thr(None) == "n/a"
+    assert "scanner-defined" not in md and "the datasets' own centre indices" in _section(md, 7)
+
+
+def test_the_recalibrations_failures_by_stage_and_macenko_fallbacks_come_from_results_json(root, monkeypatch):
+    def patch(res):
+        res["recalibration"]["M"]["recalibrated"].update(n_used=24, n_failed=1)
+        res["technical_failures"]["c17-adapt"].update(scored=24, failed=1, failed_by_stage={"download": 0,
+                                                                                            "extract": 1})
+        res["macenko_fallback"]["A-mac"]["c16-test"] = 2
+    _patch_res(root, patch)
+    md = _run(root, monkeypatch)
+    assert "| M | recal.json (unadapted ensemble) | 0.2 | 0.8 | ml | 24 | 1 | 0.35 | 0.6 |" in _section(md, 8)
+    flow = _section(md, 1)
+    assert "**Technical failures by stage**" in flow and "| C17-adapt (adaptation only) | 25 | 24 | 1 | 0 | 1 |" in flow
+    assert "**Macenko fallback** (deviations entry 6)" in flow and "| A-mac | 2 | 0 | 0 |" in flow
+
+
+def test_every_anchor_in_the_text_says_where_it_was_measured(root, monkeypatch):
+    md = _run(root, monkeypatch)
+    for ln in md.splitlines():
+        if "0.884" in ln or "0.810" in ln:
+            assert "CAMELYON16 test slides" in ln, ln
+        if "0.810" in ln:
+            assert "a benchmark, not a measurement in these hospitals" in ln, ln
+    assert "Ehteshami Bejnordi et al., JAMA 2017" in report.anchor_lines(False)
+    assert "under time pressure" in report.anchor_lines(False) and "panel mean" in report.anchor_lines(False)
+    assert "a benchmark, not a measurement in these hospitals" in report.anchor_lines(True)
+
+
+def test_the_figures_and_the_adaptation_table_use_reader_names(root, monkeypatch):
+    import matplotlib.figure
+
+    texts: dict[str, list[str]] = {}
+    real = matplotlib.figure.Figure.savefig
+
+    def spy(fig, path, *a, **k):
+        texts[Path(path).name] = [t.get_text() for t in fig.findobj(matplotlib.text.Text)]
+        return real(fig, path, *a, **k)
+    monkeypatch.setattr(matplotlib.figure.Figure, "savefig", spy)
+    md = _run(root, monkeypatch)
+    words = " ".join(texts["forest_adaptation.png"])
+    for name in report.STAT_NAMES.values():
+        assert name.lower() in words.lower(), name
+    assert not re.search(r"\b(sens_triage|spec_triage|intercept_|brier)\b", words)
+    assert "| step | set | n | AUC | sensitivity at the triage threshold | specificity at the triage threshold | " \
+           "calibration intercept | calibration slope | Brier score |" in _section(md, 8)
+    assert "Reference AUCs" in " ".join(texts["roc_c16_test.png"])
+
+
+def test_a_figure_whose_table_lacks_a_column_names_the_file(root, monkeypatch):
+    p = root.runs / "results" / "tables" / "calibration_curves.csv"
+    with open(p, newline="") as f:
+        rows = list(csv.DictReader(f))
+    _write(p, [c for c in rows[0] if c != "observed"], [[r[c] for c in r if c != "observed"] for r in rows])
+    md = _run(root, monkeypatch)
+    assert ("*Figure `calibration_c17.png`: Unreadable: runs/results/tables/calibration_curves.csv lacks observed.*"
+            in md)
+
+
+def test_the_preamble_states_one_seed_and_no_demographics_and_section_15_counts_the_resamples(root, monkeypatch):
+    md = _run(root, monkeypatch)
+    head = md.split("\n## 1. ")[0]
+    assert "**One seed.**" in head and "(SAP §6.7)" in head
+    assert "**No demographics.**" in head and "fairness" in head and "SAP §8" in head
+    assert "Section 15 gives the number of resamples left out" in head
+
+    def flag(res):
+        res["h1"]["auc"].update(flagged=True, n_undefined=7)
+        for arm in res["slide_level"]:
+            for st in res["slide_level"][arm].values():
+                for e in st.values():
+                    for v in e.values():
+                        if isinstance(v, dict) and "flagged" in v:
+                            v.update(flagged=False, n_undefined=0)
+    res = _patch_res(root, flag)
+    sec = _section(_run(root, monkeypatch), 15)
+    assert f"of the {res['n_boot']} resamples are left out (SAP §4.1, §7.5)" in sec
+    assert "| H1 | AUC: 7 |" in sec
+    assert not any(ln.startswith("| slide level") for ln in sec.splitlines())
+
+
+def test_the_validation_heading_keeps_its_table(root, monkeypatch):
+    shutil.copyfile(_REPO / "docs" / "data-validation.md", root.root / "docs" / "data-validation.md")
+    flow = _section(_run(root, monkeypatch), 1)
+    head = next(ln for ln in flow.splitlines() if ln.startswith("- CAMELYON16, ") and ln.endswith(":"))
+    after = flow.split(head)[1].lstrip("\n").splitlines()
+    assert after[0].startswith("  | ") and any(ln.startswith("  |---") for ln in after[:3])
+
+
+def test_the_deviations_table_stays_when_the_firth_record_is_missing(root, monkeypatch):
+    _patch_res(root, lambda res: res.pop("recalibration_method"))
+    md = _run(root, monkeypatch)
+    dev = _section(md, 13)
+    assert "| 1 | " in dev and "Unreadable: runs/results/results.json lacks recalibration_method." in dev
+    assert "## 14. Software" in md

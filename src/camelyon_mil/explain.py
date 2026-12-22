@@ -4,8 +4,15 @@ error-review sheets (`cm explain-eval`, after stamp 2 and `cm evaluate`).
 
 The first half is label-free: a map or a gallery carries the slide id and its contributions, nothing else. The
 contributions are those of model M's five unadapted fold models on phikon_raw, in eval mode on the CPU. The ABMIL
-logit splits exactly into per-tile contributions (mil.ABMIL.contributions), so a map shows where the slide's score
-comes from: red pushes towards tumour, blue against (matplotlib RdBu_r, symmetric around 0).
+logit splits exactly into per-tile contributions (mil.ABMIL.contributions): the contribution of tile i is its
+attention weight a_i x (output weights . hidden vector h_i + output bias), i.e. it includes the tile's attention share
+of the output bias (deviations entry 11). The attention weights sum to 1, so the contributions sum to the slide logit;
+the ensemble's contribution is the mean over the fold models, which sums to the mean fold logit. Galleries, the
+deletion test and the clusters rank tiles by this contribution. A map shows where the slide's score comes from: red
+pushes towards tumour, blue against (matplotlib RdBu_r, symmetric around 0).
+
+A CAMELYON16 test slide that the extraction recorded as a technical failure (SAP §5.6; features.scored_files) has no
+feature file and no prediction: every step here leaves it out and reports it.
 
 A level-0 pixel is mpp0 / mask_mpp thumbnail pixels: the thumbnail is stored at the tissue-mask level.
 """
@@ -24,13 +31,14 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from . import bucket, evaluate, manifest, mil, qc, stats, store
+from . import bucket, evaluate, features, manifest, mil, predict, qc, stats, store
 from .config import (
     CLUSTER_EXAMPLES,
     CLUSTER_K,
     CLUSTER_N_INIT,
     CLUSTER_TOP_FRACTION,
     DELETION_RANDOM_DRAWS,
+    DELETION_RATIO_MIN_RANDOM,
     DELETION_TOP_FRACTION,
     DELETION_TOP_K,
     ERROR_CATEGORIES,
@@ -38,6 +46,7 @@ from .config import (
     GALLERY_TILES,
     MAP_ALPHA,
     MASTER_SEED,
+    NOT_EXHAUSTIVELY_ANNOTATED,
     TUMOUR_TILE_FRACTION,
     Paths,
 )
@@ -55,7 +64,10 @@ def explain_dir(paths: Paths) -> Path:
 
 def slide_contributions(models: list[mil.ABMIL], h: Tensor) -> dict:
     """{"contrib" (n,): the ensemble's per-tile contributions, which sum to "logit"; "attn" (n,): the fold models'
-    mean attention weights; "logit": the ensemble logit}. Eval mode and no gradients; the models' mode is restored."""
+    mean attention weights; "logit": the ensemble logit}. A fold model's contribution of tile i is a_i x (w . h_i + b):
+    its attention weight times the output weights applied to its hidden vector plus the output bias, so each tile
+    carries its attention share of the bias (deviations entry 11); "contrib" is the mean over the fold models. Eval
+    mode and no gradients; the models' mode is restored."""
     h = h.float()
     contrib = mil.ensemble_contributions(models, h)
     logit = mil.ensemble_logit(models, h)
@@ -81,15 +93,22 @@ def _contrib_path(paths: Paths, slide_id: str) -> Path:
     return explain_dir(paths) / "contrib" / f"{slide_id}.npz"
 
 
+def c16_test_feature_files(paths: Paths) -> tuple[dict[str, Path], dict[str, str]]:
+    """({slide_id: feature file} of the CAMELYON16 test slides that have one, {slide_id: stage} of those the
+    extraction recorded as technical failures): features.scored_files. A test slide with neither raises
+    FeatureSetError."""
+    return features.scored_files(paths, "c16", _test_ids(paths), TEST_SET)
+
+
 def write_contributions(paths: Paths, arm: str = "M", set_name: str = TEST_SET) -> list[Path]:
-    """runs/explain/contrib/<slide_id>.npz for every CAMELYON16 test slide: coords0, tile_size0, mpp0, mask_mpp,
-    contrib, attn, logit."""
+    """runs/explain/contrib/<slide_id>.npz for every CAMELYON16 test slide with a feature file (the recorded technical
+    failures have none): coords0, tile_size0, mpp0, mask_mpp, contrib, attn, logit."""
     if set_name != TEST_SET:
         raise ValueError(f"explain covers the set {TEST_SET!r}, not {set_name!r}")
     models = mil.load_fold_models(paths, arm)
     if not models:
         raise FileNotFoundError(f"no fold models in {paths.runs / arm}")
-    files = feature_files(paths, "c16", _test_ids(paths))
+    files, _ = c16_test_feature_files(paths)
     out = []
     for sid, f in files.items():
         coords0, tile_size0 = store.read_coords(f)
@@ -203,14 +222,14 @@ def _top_count(n_tiles: int) -> int:
 
 def clusters(paths: Paths, out_png: Path, out_csv: Path) -> dict:
     """k-means (KMeans(CLUSTER_K, n_init=CLUSTER_N_INIT, random_state=MASTER_SEED)) on the phikon_raw vectors of the
-    top ceil(1 %) contributing tiles of every CAMELYON16 test slide. out_csv: cluster, slide_id, tile_index, distance
-    (to the cluster's centre), sorted by cluster then distance. out_png: CLUSTER_EXAMPLES tiles per cluster, the closest
-    to its centre, one row per cluster. Returns {"n_tiles", "sizes", "rows"}."""
+    top ceil(1 %) contributing tiles of every CAMELYON16 test slide with a feature file. out_csv: cluster, slide_id,
+    tile_index, distance (to the cluster's centre), sorted by cluster then distance. out_png: CLUSTER_EXAMPLES tiles
+    per cluster, the closest to its centre, one row per cluster. Returns {"n_tiles", "sizes", "rows"}."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from sklearn.cluster import KMeans
 
-    files = feature_files(paths, "c16", _test_ids(paths))
+    files, _ = c16_test_feature_files(paths)
     owner: list[tuple[str, int]] = []
     vectors = []
     for sid, f in files.items():
@@ -250,16 +269,18 @@ def clusters(paths: Paths, out_png: Path, out_csv: Path) -> dict:
 
 
 def run(paths: Paths, arm: str = "M") -> dict:
-    """The contributions, then a map and a gallery per slide, then the clusters. Returns the counts."""
+    """The contributions, then a map and a gallery per slide, then the clusters. Returns the counts, with the number
+    of test slides left out as recorded technical failures."""
     base = explain_dir(paths)
-    files = feature_files(paths, "c16", _test_ids(paths))
+    files, failed = c16_test_feature_files(paths)
     written = write_contributions(paths, arm)
     for sid, f in files.items():
         npz = _contrib_path(paths, sid)
         contribution_map(f, npz, base / "maps" / f"{sid}.png")
         gallery(f, npz, base / "galleries" / f"{sid}.png")
     res = clusters(paths, base / "clusters.png", base / "clusters.csv")
-    return {"slides": len(written), "cluster_tiles": res["n_tiles"], "cluster_sizes": res["sizes"]}
+    return {"slides": len(written), "technical_failures": len(failed), "cluster_tiles": res["n_tiles"],
+            "cluster_sizes": res["sizes"]}
 
 
 # --- the label-based checks (after stamp 2) -----------------------------------------------------------------------
@@ -331,42 +352,65 @@ def _positives(paths: Paths) -> list[str]:
     return sorted(s for s, (y, _, _) in evaluate.read_c16_test_labels(paths).items() if y == 1)
 
 
+SEPARATE_NOTE = "not exhaustively annotated: reported separately, outside the median (deviations entry 12)"
+
+
 def localisation(paths: Paths, out_csv: Path) -> dict:
     """Per positive CAMELYON16 test slide: the tile-level AUC (stats.auc) of the contributions against 'tumour tile'
     (tumour fraction >= TUMOUR_TILE_FRACTION), the tiles at least EXCLUDED_TILE_FRACTION inside exclusions left out.
-    A slide whose annotation is not on disk is listed under annotation_missing; one with no tumour tile is reported
-    as such and has no AUC. out_csv: slide_id, class, n_tiles, n_tumour, n_excluded, auc, note. Returns
-    {"n_positive", "n_scored", "median", "q1", "q3", "no_tumour_tile", "annotation_missing"}."""
+    A slide whose annotation is not on disk is listed under annotation_missing; one whose annotation cannot be read
+    (qc.AnnotationError: an unknown group, not XML, ...) under annotation_unreadable, with the reason; a technical
+    failure the extraction recorded (no feature file, so no contributions) under technical_failure; one with no
+    tumour tile is reported as such and has no AUC. A slide of NOT_EXHAUSTIVELY_ANNOTATED with an AUC is reported
+    under "separate" and left out of the median and the interquartile range (deviations entry 12). out_csv:
+    slide_id, class, n_tiles, n_tumour, n_excluded, auc, note. Returns {"n_positive", "n_scored" (in the median),
+    "median", "q1", "q3", "separate" {slide_id: auc}, "no_tumour_tile", "annotation_missing",
+    "annotation_unreadable" {slide_id: reason}, "technical_failure"}."""
     evaluate.check_stamp2(paths)
     labels = evaluate.read_c16_test_labels(paths)
-    rows, aucs, missing, no_tumour = [], [], [], []
-    for sid in _positives(paths):
+    _, recorded = c16_test_feature_files(paths)
+    failed = set(recorded)
+    positives = _positives(paths)
+    rows, aucs, missing, no_tumour, unreadable, separate = [], [], [], [], {}, {}
+    for sid in positives:
+        if sid in failed:
+            continue
         xml = test_annotation_dir(paths) / f"{sid}.xml"
         if not xml.is_file():
             missing.append(sid)
             continue
+        try:
+            ann = read_test_annotation(paths, xml)
+        except qc.AnnotationError as e:
+            unreadable[sid] = " ".join(str(e).split())
+            continue
         z = _contrib(paths, sid)
-        tum, exc = tile_tumour_fractions(read_test_annotation(paths, xml), z["coords0"], float(z["tile_size0"]),
-                                         float(z["mpp0"]))
+        tum, exc = tile_tumour_fractions(ann, z["coords0"], float(z["tile_size0"]), float(z["mpp0"]))
         keep = exc < EXCLUDED_TILE_FRACTION
         is_tumour = (tum >= TUMOUR_TILE_FRACTION) & keep
         row = {"slide_id": sid, "class": labels[sid][1], "n_tiles": len(tum), "n_tumour": int(is_tumour.sum()),
                "n_excluded": int((~keep).sum()), "auc": "", "note": ""}
+        notes = [SEPARATE_NOTE] if sid in NOT_EXHAUSTIVELY_ANNOTATED else []
         if not is_tumour.any():
-            row["note"] = "no tumour tile"
+            notes.append("no tumour tile")
             no_tumour.append(sid)
         else:
             auc = stats.auc(is_tumour[keep].astype(int), np.asarray(z["contrib"], float)[keep])
             if math.isnan(auc):
-                row["note"] = "no tile outside the tumour"
+                notes.append("no tile outside the tumour")
             else:
                 row["auc"] = repr(float(auc))
-                aucs.append(float(auc))
+                if sid in NOT_EXHAUSTIVELY_ANNOTATED:
+                    separate[sid] = float(auc)
+                else:
+                    aucs.append(float(auc))
+        row["note"] = "; ".join(notes)
         rows.append(row)
     _write_csv(out_csv, ["slide_id", "class", "n_tiles", "n_tumour", "n_excluded", "auc", "note"], rows)
     q1, med, q3 = (float(v) for v in np.percentile(aucs, [25, 50, 75])) if aucs else (math.nan,) * 3
-    return {"n_positive": len(rows) + len(missing), "n_scored": len(aucs), "median": med, "q1": q1, "q3": q3,
-            "no_tumour_tile": no_tumour, "annotation_missing": missing}
+    return {"n_positive": len(positives), "n_scored": len(aucs), "median": med, "q1": q1, "q3": q3,
+            "separate": separate, "no_tumour_tile": no_tumour, "annotation_missing": missing,
+            "annotation_unreadable": unreadable, "technical_failure": sorted(failed & set(positives))}
 
 
 class _Removal:
@@ -421,16 +465,50 @@ def _triage(paths: Paths) -> float:
     return float(json.loads((paths.runs / "M" / "thresholds.json").read_text())["triage"])
 
 
-def _errors(paths: Paths) -> dict[str, list[str]]:
-    """Model M at its triage threshold on CAMELYON16 test (positive = prob >= triage, as stats.sens_spec):
-    the true positives, false negatives and false positives, sorted."""
-    labels, prob, t = evaluate.read_c16_test_labels(paths), _predictions(paths), _triage(paths)
-    if set(prob) != set(labels):
+def recorded_test_failures(paths: Paths) -> int | None:
+    """The number of CAMELYON16 test slides the frozen predictions record as technical failures: runs/predictions/
+    M.json (the companion `cm predict` writes), else runs/results/results.json (technical_failures); None if neither
+    file holds the count. A file that is not JSON, or a count that is not a number, raises EvaluationError."""
+    for path, keys in ((predict.companion_path(paths, "M"), ("sets", TEST_SET, "failed")),
+                       (paths.runs / "results" / "results.json", ("technical_failures", TEST_SET, "failed"))):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(paths.root).as_posix()
+        try:
+            d = json.loads(path.read_text())
+        except ValueError:
+            raise evaluate.EvaluationError(f"{rel}: not valid JSON") from None
+        for k in keys:
+            d = d.get(k) if isinstance(d, dict) else None
+        if d is None:
+            continue
+        if isinstance(d, bool) or not isinstance(d, int):
+            raise evaluate.EvaluationError(f"{rel}: the count of c16-test technical failures is not a number")
+        return d
+    return None
+
+
+def technical_failures(paths: Paths, labels: dict, prob: dict[str, float]) -> list[str]:
+    """The CAMELYON16 test slides without a prediction of model M, sorted: the technical failures (SAP §5.6). Their
+    number must be the one the predictions record (recorded_test_failures), and every prediction must be of a test
+    slide; EvaluationError otherwise."""
+    without, stray = sorted(set(labels) - set(prob)), set(prob) - set(labels)
+    recorded = recorded_test_failures(paths)
+    if stray or len(without) != (recorded or 0):
         raise evaluate.EvaluationError(
             f"runs/predictions/M.csv ({len(prob)} c16-test slides) and the test labels ({len(labels)}) do not cover "
-            f"the same slides: {len(set(labels) - set(prob))} without a prediction, "
-            f"{len(set(prob) - set(labels))} without a label")
-    out: dict[str, list[str]] = {"TP": [], "FN": [], "FP": []}
+            f"the same slides: {len(without)} without a prediction, {len(stray)} without a label, and "
+            + ("no record of a technical failure" if recorded is None else
+               f"{recorded} technical failure(s) recorded in runs/predictions/M.json or results.json"))
+    return without
+
+
+def _errors(paths: Paths) -> dict[str, list[str]]:
+    """Model M at its triage threshold on CAMELYON16 test (positive = prob >= triage, as stats.sens_spec):
+    the true positives, false negatives and false positives among the scored slides, and the recorded technical
+    failures ("failed"), each sorted."""
+    labels, prob, t = evaluate.read_c16_test_labels(paths), _predictions(paths), _triage(paths)
+    out: dict[str, list[str]] = {"TP": [], "FN": [], "FP": [], "failed": technical_failures(paths, labels, prob)}
     for sid in sorted(prob):
         y = labels[sid][0]
         if y == 1:
@@ -440,13 +518,34 @@ def _errors(paths: Paths) -> dict[str, list[str]]:
     return out
 
 
+DELETION_COLUMNS = ["slide_id", "condition", "n_tiles", "k", "top_drop", "random_drop", "difference", "note"]
+RATIO_NOT_DEFINED = "not defined (random drop ≈ 0)"
+
+
+def deletion_summary(rows: list[dict]) -> dict[str, dict]:
+    """Per condition (deviations entry 10): n_slides, n_skipped, the median top drop, the median random drop, their
+    difference (median top - median random) and the ratio median top / median random, which is given only when the
+    median random drop exceeds DELETION_RATIO_MIN_RANDOM; otherwise ratio is None and ratio_note says why."""
+    out = {}
+    for name in [name for name, _ in _conditions(1)]:
+        mine = [r for r in rows if r["condition"] == name]
+        done = [r for r in mine if not r["note"]]
+        top = float(np.median([float(r["top_drop"]) for r in done])) if done else math.nan
+        rand = float(np.median([float(r["random_drop"]) for r in done])) if done else math.nan
+        defined = bool(done) and rand > DELETION_RATIO_MIN_RANDOM
+        out[name] = {"n_slides": len(done), "n_skipped": len(mine) - len(done), "median_top_drop": top,
+                     "median_random_drop": rand, "difference": top - rand if done else math.nan,
+                     "ratio": top / rand if defined else None,
+                     "ratio_note": "" if defined or not done else RATIO_NOT_DEFINED}
+    return out
+
+
 def deletion_test(paths: Paths, out_csv: Path) -> dict:
     """The true-positive slides at model M's triage threshold: the ensemble logit minus its logit with tiles removed,
     for the top 1, 5, 20 tiles and the top 1 % and 5 % (ceil) by contribution, against the mean drop over
     DELETION_RANDOM_DRAWS random removals of as many tiles (default_rng([MASTER_SEED, index in the sorted true
-    positives]), without replacement). k >= n tiles is recorded and skipped. out_csv: slide_id, condition, n_tiles,
-    k, top_drop, random_drop, note. Returns {"n_slides", "conditions": {name: {n_slides, n_skipped,
-    median_top_drop, median_random_drop, ratio}}}."""
+    positives]), without replacement). k >= n tiles is recorded and skipped. out_csv: DELETION_COLUMNS, difference
+    being top_drop - random_drop. Returns {"n_slides", "min_random_for_ratio", "conditions": deletion_summary}."""
     evaluate.check_stamp2(paths)
     models = mil.load_fold_models(paths, "M")
     if not models:
@@ -463,32 +562,24 @@ def deletion_test(paths: Paths, out_csv: Path) -> dict:
         rng = np.random.default_rng([MASTER_SEED, index])
         for name, k in _conditions(n):
             row = {"slide_id": sid, "condition": name, "n_tiles": n, "k": k, "top_drop": "", "random_drop": "",
-                   "note": ""}
+                   "difference": "", "note": ""}
             if k >= n:
                 row["note"] = "k >= n tiles: skipped"
             else:
                 keep = np.ones(n, bool)
                 keep[top_tiles(contrib, k)] = False
-                row["top_drop"] = repr(full - removal.logit(keep))
+                top = full - removal.logit(keep)
                 drops = []
                 for _ in range(DELETION_RANDOM_DRAWS):
                     keep = np.ones(n, bool)
                     keep[rng.choice(n, size=k, replace=False)] = False
                     drops.append(full - removal.logit(keep))
-                row["random_drop"] = repr(float(np.mean(drops)))
+                rand = float(np.mean(drops))
+                row.update(top_drop=repr(top), random_drop=repr(rand), difference=repr(top - rand))
             rows.append(row)
-    _write_csv(out_csv, ["slide_id", "condition", "n_tiles", "k", "top_drop", "random_drop", "note"], rows)
-    names = [name for name, _ in _conditions(1)]
-    conditions = {}
-    for name in names:
-        mine = [r for r in rows if r["condition"] == name]
-        done = [r for r in mine if not r["note"]]
-        top = float(np.median([float(r["top_drop"]) for r in done])) if done else math.nan
-        rand = float(np.median([float(r["random_drop"]) for r in done])) if done else math.nan
-        ratio = top / rand if done and rand != 0 and not math.isnan(rand) else None
-        conditions[name] = {"n_slides": len(done), "n_skipped": len(mine) - len(done), "median_top_drop": top,
-                            "median_random_drop": rand, "ratio": ratio}
-    return {"n_slides": len(tp), "conditions": conditions}
+    _write_csv(out_csv, DELETION_COLUMNS, rows)
+    return {"n_slides": len(tp), "min_random_for_ratio": DELETION_RATIO_MIN_RANDOM,
+            "conditions": deletion_summary(rows)}
 
 
 def _sheet(h5_path: Path, npz: dict, title: str, out_png: Path) -> Path:
@@ -586,8 +677,8 @@ def run_eval(paths: Paths, urlopen=urllib.request.urlopen) -> dict:
     evaluate.check_stamp2(paths)
     statuses = download_test_annotations(paths, urlopen)
     base = explain_dir(paths)
-    need = [s for s in _test_ids(paths) if not _contrib_path(paths, s).is_file()]
-    if need:
+    files, _ = c16_test_feature_files(paths)
+    if any(not _contrib_path(paths, s).is_file() for s in files):
         write_contributions(paths)
     loc = localisation(paths, base / "localisation.csv")
     dele = deletion_test(paths, base / "deletion.csv")
@@ -595,8 +686,10 @@ def run_eval(paths: Paths, urlopen=urllib.request.urlopen) -> dict:
     error_review_sheets(paths, base / "error_review")
     summary = {"localisation": loc, "deletion": dele,
                "error_review": {"false_negatives": len(err["FN"]), "false_positives": len(err["FP"])},
-               "not_exhaustively_annotated": [],        # the CAMELYON16 README lists no test slide as such
+               "technical_failures": err["failed"],          # c16-test slides without a prediction (SAP §5.6)
+               "not_exhaustively_annotated": list(NOT_EXHAUSTIVELY_ANNOTATED),     # deviations entry 12
                "annotation_missing": loc["annotation_missing"],
+               "annotation_unreadable": loc["annotation_unreadable"],
                "annotation_http_status": statuses,          # this run's 403/404 answers, by slide
                "no_tumour_tile": loc["no_tumour_tile"]}
     summary = _clean(summary)

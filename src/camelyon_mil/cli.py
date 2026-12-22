@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 import statistics
 import sys
 import urllib.error
@@ -18,6 +19,21 @@ from pathlib import Path
 from .config import NUM_WORKERS, TUMOR_108_MD5, project_paths
 
 KEEP = frozenset({"tumor_108"})   # the benchmark slide stays on disk
+_TRAINING_ID = re.compile(r"(?:normal|tumor)_\d+")
+
+
+def _refusal(cmd: str, e: BaseException, kind: bool = False) -> int:
+    """One line on stderr, `cm <cmd>: <message>` (with the error's type if kind), every CAMELYON16 training slide id
+    masked as <slide>: an error of the explain or demo commands must not name a training slide beside the test
+    slides. Returns 1."""
+    msg = _TRAINING_ID.sub("<slide>", " ".join(str(e).split()))
+    print(f"cm {cmd}: " + (f"{type(e).__name__}: " if kind else "") + msg, file=sys.stderr)
+    return 1
+
+
+def _f3(x) -> str:
+    """x to 3 decimals; "n/a" for None or nan (a summary with nothing scored)."""
+    return f"{x:.3f}" if isinstance(x, int | float) and math.isfinite(x) else "n/a"
 
 
 class AlreadyRunning(RuntimeError):
@@ -109,8 +125,9 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--force", action="store_true", help="overwrite an existing runs/<arm>/; a crash mid-arm leaves a "
                     "partial runs/<arm>/, so rerun with --force")
     arms = ["M", "A-raw", "A-mac", "B-mean", "B-r50", "all"]
-    ad = sub.add_parser("adapt", help="recalibrate and fine-tune the trained arms on the 125 CAMELYON17 adaptation "
-                                      "slides (writes runs/<arm>/recal*.json and ft_fold*.pt)")
+    ad = sub.add_parser("adapt", help="recalibrate and fine-tune the trained arms on the CAMELYON17 adaptation "
+                                      "slides, less any recorded technical failure (writes runs/<arm>/recal*.json "
+                                      "and ft_fold*.pt)")
     pd = sub.add_parser("predict", help="write the frozen predictions runs/predictions/<arm>.csv and .json, on the "
                                         "CPU (no labels; prints counts only)")
     for q in (ad, pd):
@@ -633,32 +650,37 @@ def _main(argv: list[str] | None) -> int:
         return 0
     if args.cmd == "explain-maps":
         from . import evaluate, explain
+        from .features import FeatureSetError
         try:
             evaluate.check_stamp2(paths)
+            res = explain.run(paths, args.arm)
         except evaluate.EvaluationError as e:
-            print("cm explain-maps: " + " ".join(str(e).split()), file=sys.stderr)
-            return 1
-        res = explain.run(paths, args.arm)
-        print(f"{res['slides']} slides; clusters from {res['cluster_tiles']} tiles, sizes {res['cluster_sizes']}")
+            return _refusal("explain-maps", e)
+        except (FeatureSetError, FileNotFoundError, ValueError) as e:
+            return _refusal("explain-maps", e, kind=True)
+        print(f"{res['slides']} slides ({res['technical_failures']} recorded technical failures left out); clusters "
+              f"from {res['cluster_tiles']} tiles, sizes {res['cluster_sizes']}")
         print(f"wrote {explain.explain_dir(paths)}/")
         return 0
     if args.cmd == "explain-eval":
-        import re
-
         from . import evaluate, explain, qc
+        from .features import FeatureSetError
         try:
             evaluate.check_stamp2(paths)
             res = explain.run_eval(paths)
-        except (evaluate.EvaluationError, FileNotFoundError, qc.AnnotationError, urllib.error.HTTPError) as e:
-            msg = re.sub(r"(?:normal|tumor)_\d+", "<slide>", " ".join(str(e).split()))     # never a training slide id
-            print(f"cm explain-eval: {type(e).__name__}: {msg}", file=sys.stderr)
-            return 1
+        except (evaluate.EvaluationError, FileNotFoundError, qc.AnnotationError, urllib.error.HTTPError,
+                FeatureSetError) as e:
+            return _refusal("explain-eval", e, kind=True)
         loc, dele, err = res["localisation"], res["deletion"], res["error_review"]
-        print(f"localisation: {loc['n_scored']} of {loc['n_positive']} positive slides scored, tile AUC median "
-              f"{loc['median']:.3f} (IQR {loc['q1']:.3f} to {loc['q3']:.3f}); {len(loc['no_tumour_tile'])} with no "
-              f"tumour tile, {len(loc['annotation_missing'])} without an annotation")
+        print(f"localisation: {loc['n_scored']} of {loc['n_positive']} positive slides in the median, tile AUC "
+              f"median {_f3(loc['median'])} (IQR {_f3(loc['q1'])} to {_f3(loc['q3'])}); "
+              f"{len(loc.get('separate') or {})} reported separately, {len(loc['no_tumour_tile'])} with no tumour "
+              f"tile, {len(loc['annotation_missing'])} without an annotation, "
+              f"{len(loc.get('annotation_unreadable') or {})} with an unreadable annotation, "
+              f"{len(loc.get('technical_failure') or [])} technical failures")
         print(f"deletion test: {dele['n_slides']} true-positive slides")
-        print(f"error review: {err['false_negatives']} false negatives, {err['false_positives']} false positives")
+        print(f"error review: {err['false_negatives']} false negatives, {err['false_positives']} false positives; "
+              f"{len(res.get('technical_failures') or [])} c16-test technical failures left out")
         print(f"wrote {explain.explain_dir(paths)}/")
         return 0
     if args.cmd == "report":
@@ -681,13 +703,15 @@ def _main(argv: list[str] | None) -> int:
         return 0
     if args.cmd == "demo-assets":
         from . import demo_assets, evaluate
+        from .features import FeatureSetError
         try:
             out = demo_assets.run(paths)
-        except (evaluate.EvaluationError, FileNotFoundError, ValueError) as e:
-            print("cm demo-assets: " + " ".join(str(e).split()), file=sys.stderr)
-            return 1
+        except (evaluate.EvaluationError, FileNotFoundError, ValueError, FeatureSetError) as e:
+            return _refusal("demo-assets", e)
         mb = sum(f.stat().st_size for f in out.rglob("*") if f.is_file()) / 1e6
-        print(f"wrote {out}/ ({len(list((out / 'assets' / 'maps').iterdir()))} slides, {mb:.0f} MB); not uploaded")
+        summary = json.loads((out / "assets" / demo_assets.SUMMARY).read_text())
+        print(f"wrote {out}/ ({summary['slides']} slides, {len(summary['technical_failures'])} c16-test technical "
+              f"failures left out, {mb:.0f} MB); not uploaded")
         return 0
     if args.cmd == "data-report":
         from .validation import write_report

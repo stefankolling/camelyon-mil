@@ -18,8 +18,10 @@ which needs the licence accepted on Hugging Face) for every 224 px tile cut at 0
 (at least 25 % tissue in the tile, tissue mask as in config.json). The repo's extraction code is
 src/camelyon_mil/extract.py (tiling, tissue mask) and src/camelyon_mil/encoders.py (the encoder).
 
-The contributions are the mean over the folds of w_i * (c . h_i + b); they sum to the mean fold logit, and a
-positive value pushes towards tumour. The probability is the sigmoid of the mean fold logit, in float64.
+The contributions are the mean over the folds of w_i * (c . h_i + b): a tile's attention weight times the output
+weights applied to its hidden vector plus the output bias, so each tile carries its attention share of the bias. They
+sum to the mean fold logit, and a positive value pushes towards tumour. The probability is the sigmoid of the mean
+fold logit, in float64.
 """
 from __future__ import annotations
 
@@ -94,8 +96,9 @@ def _sigmoid(x: float) -> float:
 
 
 def recalibrate(logit: float, config: dict) -> float:
-    """Optional: sigmoid(a + b * logit) in float64, with a and b of config["recalibration"] (fitted on 125
-    CAMELYON17 adaptation slides). Judge it against config["recalibration"]["thresholds"], not the main ones."""
+    """Optional: sigmoid(a + b * logit) in float64, with a and b of config["recalibration"], fitted on the CAMELYON17
+    adaptation slides (config["recalibration"]["fitted_on"] gives how many). Judge it against
+    config["recalibration"]["thresholds"], not the main ones."""
     r = config["recalibration"]
     return _sigmoid(float(r["a"]) + float(r["b"]) * float(logit))
 

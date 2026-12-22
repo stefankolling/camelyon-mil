@@ -1,8 +1,11 @@
 """`cm demo-assets`: release/space/, a folder ready to become a Hugging Face Space (built locally, never uploaded).
 
 It holds demo/app.py and demo/core.py, the requirements and the Space card, model-m/ (a copy of the release folder
-`cm package` built) and assets/: index.csv and, per CAMELYON16 test slide, the thumbnail (at most 1024 px on the long
-side), the contribution map and the gallery of runs/explain/. Order of work: the stamp-2 gate, then the check that the
+`cm package` built) and assets/: index.csv, summary.json (the slide count and the technical failures left out) and,
+per scored CAMELYON16 test slide, the thumbnail, the contribution map and the gallery of runs/explain/, each at most
+1024 px on the long side. The maps and galleries go as JPEG (quality 90) to keep the Space small; their PNG originals
+stay in runs/explain/. A test slide without a prediction is a technical failure only if the predictions record it as
+one (explain.technical_failures); it is left out and counted. Order of work: the stamp-2 gate, then the check that the
 evaluation has run (runs/results/results.json), and only then the test labels, for the true class of each slide. The
 assets hold CAMELYON16 test slides only (their ids match test_NNN); a training slide id never enters the index."""
 from __future__ import annotations
@@ -19,7 +22,7 @@ from PIL import Image
 
 from . import evaluate, package, store
 from .config import Paths
-from .explain import TEST_SET, explain_dir
+from .explain import TEST_SET, explain_dir, technical_failures
 from .features import feature_files
 
 DEMO_DIR = Path(__file__).resolve().parents[2] / "demo"
@@ -28,6 +31,7 @@ INDEX_COLUMNS = ["slide_id", "centre", "class", "prob", "triage", "thumbnail", "
 THUMB_MAX_PX = 1024
 JPEG_QUALITY = 90
 JPEG_CLEARLY_SMALLER = 0.5        # a JPEG thumbnail is used only if it is under half the size of the PNG
+SUMMARY = "summary.json"
 _TEST_ID = re.compile(r"test_\d{3}")
 
 
@@ -35,13 +39,29 @@ def space_dir(paths: Paths) -> Path:
     return paths.root / "release" / "space"
 
 
-def write_thumbnail(img: Image.Image, stem: Path) -> Path:
-    """The thumbnail at most THUMB_MAX_PX on its long side (never enlarged), as <stem>.png, or as <stem>.jpg (quality
-    90) when that is clearly smaller. Returns the file."""
+def _fit(img: Image.Image) -> Image.Image:
+    """RGB, at most THUMB_MAX_PX on the long side (never enlarged), the aspect kept."""
     img = img.convert("RGB")
     if max(img.size) > THUMB_MAX_PX:
         k = THUMB_MAX_PX / max(img.size)
         img = img.resize((max(1, round(img.width * k)), max(1, round(img.height * k))), Image.Resampling.LANCZOS)
+    return img
+
+
+def write_jpeg(src: Path, stem: Path) -> Path:
+    """An image of runs/explain/ (a map or a gallery) as <stem>.jpg, quality JPEG_QUALITY, at most THUMB_MAX_PX on the
+    long side. Returns the file."""
+    with Image.open(src) as im:
+        img = _fit(im)
+    out = stem.with_suffix(".jpg")
+    img.save(out, "JPEG", quality=JPEG_QUALITY)
+    return out
+
+
+def write_thumbnail(img: Image.Image, stem: Path) -> Path:
+    """The thumbnail at most THUMB_MAX_PX on its long side (never enlarged), as <stem>.png, or as <stem>.jpg (quality
+    90) when that is clearly smaller. Returns the file."""
+    img = _fit(img)
     png, jpg = io.BytesIO(), io.BytesIO()
     img.save(png, "PNG", optimize=True)
     img.save(jpg, "JPEG", quality=JPEG_QUALITY)
@@ -58,16 +78,15 @@ def _predictions(paths: Paths) -> dict[str, float]:
                 if r["set"] == TEST_SET and r["stage"] == "unadapted"}
 
 
-def build(paths: Paths, release: Path, tmp: Path) -> int:
-    """Fill tmp (an empty folder); returns the number of slides. The gate has passed."""
+def build(paths: Paths, release: Path, tmp: Path) -> dict:
+    """Fill tmp (an empty folder); returns the summary written to assets/summary.json: {"slides", "technical_failures"
+    (the test slides left out, sorted)}. The gate has passed."""
     prob = _predictions(paths)
     if bad := [s for s in prob if not _TEST_ID.fullmatch(s)]:
         raise ValueError(f"predictions for {len(bad)} slide(s) that are not CAMELYON16 test slides; the demo shows "
                          "test slides only")
     labels = evaluate.read_c16_test_labels(paths)
-    if set(labels) != set(prob):
-        raise ValueError(f"the predictions ({len(prob)} slides) and the test labels ({len(labels)}) do not cover the "
-                         "same slides")
+    failed = technical_failures(paths, labels, prob)
     files = feature_files(paths, "c16", prob)
     base = explain_dir(paths)
     missing = [str(p.relative_to(paths.root)) for sid in prob for p in
@@ -85,16 +104,18 @@ def build(paths: Paths, release: Path, tmp: Path) -> int:
     for sid, p in prob.items():
         thumb, _ = store.read_mask_and_thumbnail(files[sid])
         t = write_thumbnail(Image.fromarray(np.asarray(thumb)), assets / "thumbnails" / sid)
-        shutil.copyfile(base / "maps" / f"{sid}.png", assets / "maps" / f"{sid}.png")
-        shutil.copyfile(base / "galleries" / f"{sid}.png", assets / "galleries" / f"{sid}.png")
+        m = write_jpeg(base / "maps" / f"{sid}.png", assets / "maps" / sid)
+        g = write_jpeg(base / "galleries" / f"{sid}.png", assets / "galleries" / sid)
         _, cls, centre = labels[sid]
         rows.append([sid, centre, cls, repr(p), "flagged" if p >= threshold else "not flagged",
-                     f"thumbnails/{t.name}", f"maps/{sid}.png", f"galleries/{sid}.png"])
+                     f"thumbnails/{t.name}", f"maps/{m.name}", f"galleries/{g.name}"])
     with open(assets / "index.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(INDEX_COLUMNS)
         w.writerows(rows)
-    return len(rows)
+    summary = {"slides": len(rows), "technical_failures": failed}
+    (assets / SUMMARY).write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
 
 
 def run(paths: Paths, out: Path | None = None, release: Path | None = None) -> Path:

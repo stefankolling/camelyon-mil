@@ -148,5 +148,9 @@ EXCLUDED_TILE_FRACTION = 0.5   # §7.7: a tile at least this share inside exclus
 DELETION_TOP_K = (1, 5, 20)    # §7.7: deletion test, the top k tiles removed
 DELETION_TOP_FRACTION = (0.01, 0.05)   # §7.7: deletion test, the top 1 % and 5 % (ceil) removed
 DELETION_RANDOM_DRAWS = 100    # §7.7: random baseline, draws per case (rng seeded with MASTER_SEED and the slide)
+DELETION_RATIO_MIN_RANDOM = 0.01   # §7.7, deviations entry 10: the ratio top / random is reported only when the
+#                                    median random drop exceeds this (logit); otherwise it is not defined
+NOT_EXHAUSTIVELY_ANNOTATED = ("test_114",)   # §7.7, deviations entry 12: a scored positive slide among these has its
+#                                              localisation AUC reported separately, outside the median and IQR
 ERROR_CATEGORIES = ("germinal centre", "sinus histiocytes", "capsule or fat", "artefact", "very small deposit",
                     "other")   # §7.7, D14: the author's categories for the false negatives and positives

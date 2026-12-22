@@ -36,3 +36,13 @@ def test_find_root_resolves_cm_root(tmp_path, monkeypatch):
 
 def test_docs_data_is_under_docs(tmp_path):
     assert config.project_paths(tmp_path).docs_data == tmp_path / "docs" / "data"
+
+
+def test_the_plan4_explainability_constants_cite_their_sap_sections_and_deviations():
+    from camelyon_mil import config
+    assert config.DELETION_RATIO_MIN_RANDOM == 0.01
+    assert config.NOT_EXHAUSTIVELY_ANNOTATED == ("test_114",)
+    src = Path(config.__file__).read_text().splitlines()
+    for name, entry in (("DELETION_RATIO_MIN_RANDOM", "entry 10"), ("NOT_EXHAUSTIVELY_ANNOTATED", "entry 12")):
+        line = next(ln for ln in src if ln.startswith(f"{name} ="))
+        assert "§7.7" in line and entry in line, name

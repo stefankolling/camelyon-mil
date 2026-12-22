@@ -3,9 +3,9 @@ never imported and Phikon-v2 is never downloaded: the encoder is a stub."""
 import ast
 import csv
 import importlib
-import importlib.metadata
 import json
 import re
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +18,14 @@ from camelyon_mil import cli, config, encoders, evaluate, manifest, package, sto
 from camelyon_mil.config import MASK_METHOD, Paths
 
 DEMO = Path(__file__).resolve().parents[1] / "demo"
+UV_LOCK = DEMO.parent / "uv.lock"
+
+
+def locked(name: str) -> str:
+    """The version uv.lock pins for a package (the lock the tests run on, whether or not the demo group is
+    installed)."""
+    pkgs = tomllib.loads(UV_LOCK.read_text())["package"]
+    return next(p["version"] for p in pkgs if p["name"] == name)
 GATE = {"stamp_commit": "c0ffee1234567890c0ffee1234567890c0ffee12", "stamp_created": "x", "code_changed": False,
         "reason": None, "changes": [], "diffstat": ""}
 IDS = ("test_001", "test_002", "test_003")
@@ -227,6 +235,10 @@ def test_demo_assets_writes_the_space_folder_with_one_index_row_per_slide(assets
         for k in ("thumbnail", "map", "gallery"):
             assert (out / "assets" / r[k]).is_file()
         assert max(Image.open(out / "assets" / r["thumbnail"]).size) == 1024
+        for k, d in (("map", "maps"), ("gallery", "galleries")):  # JPEG copies; the PNG originals stay in runs/explain
+            assert r[k].endswith(".jpg") and Image.open(out / "assets" / r[k]).format == "JPEG"
+            assert (paths.runs / "explain" / d / f"{r['slide_id']}.png").is_file()
+    assert json.loads((out / "assets" / "summary.json").read_text()) == {"slides": 3, "technical_failures": []}
     text = (out / "assets" / "index.csv").read_text()
     assert "normal_001" not in text and not (paths.root / "release" / "space").exists()
     assert all(re.fullmatch(r"test_\d{3}", r["slide_id"]) for r in rows)
@@ -312,6 +324,8 @@ def test_browse_lists_the_slides_by_score_and_needs_no_encoder(demo):
     thumb, cmap, gal, text = d.browse_detail("test_002")
     assert Path(thumb).is_file() and Path(cmap).is_file() and Path(gal).is_file()
     assert "micro" in text and "flagged" in text
+    t = d.config["thresholds"]["triage"]
+    assert f"triage threshold {t:.4g}:" in text and d.browse_note() == "3 CAMELYON16 test slides."
     assert d.browse_detail("nope")[0] is None
 
 
@@ -384,12 +398,77 @@ def test_the_space_card_has_the_required_front_matter_and_text():
     text = (DEMO / "README.md").read_text()
     front = dict(line.split(": ", 1) for line in text.split("---")[1].strip().splitlines())
     assert front == {"title": "Lymph-node metastasis detector (research demo)", "emoji": "🔬", "sdk": "gradio",
-                     "sdk_version": importlib.metadata.version("gradio"), "app_file": "app.py",
+                     "sdk_version": locked("gradio"), "app_file": "app.py",
                      "license": "cc-by-nc-4.0", "pinned": "false"}
     low = text.lower()
     for needle in ("not a medical device", "physician, not a pathologist", "camelyon16 test", "cc0", "phikon-v2",
                    "non-commercial", "95 %", "hf_token"):
         assert needle in low, needle
     reqs = (DEMO / "requirements.txt").read_text().split()
-    assert {"gradio==" + importlib.metadata.version("gradio"), "torch", "transformers", "safetensors", "pillow",
-            "numpy"} <= set(reqs)
+    pins = dict(r.split("==") for r in reqs)
+    assert len(pins) == len(reqs)                                  # every requirement is pinned
+    assert pins == {name: locked(name) for name in ("gradio", "torch", "transformers", "safetensors", "pillow",
+                                                    "numpy")}
+    assert pins["gradio"] == front["sdk_version"]
+
+
+
+def test_the_space_card_states_its_licences_limits_and_mask_approximation():
+    text = " ".join((DEMO / "README.md").read_text().split())
+    assert "This Space's code (`app.py`, `core.py`) and the model weights: CC BY-NC 4.0." in text
+    assert "The limit of 400 tiles counts the whole grid of the region, glass included" in text
+    assert "approximates it: on test images at most 2 % of the mask pixels differ" in text
+    assert "All 129 are shown except any technical failure" in text and "`assets/summary.json`" in text
+    for claim in ("unopened", "unseen", "never seen"):
+        assert claim not in text.lower()
+
+
+def test_maps_and_galleries_become_jpegs_of_at_most_1024_px(tmp_path, monkeypatch):
+    from camelyon_mil import demo_assets
+    monkeypatch.setattr(evaluate, "check_stamp2", lambda paths, allow_code_change=None: dict(GATE))
+    paths, release = make_release(tmp_path)
+    write_explain_and_h5(paths)
+    big = paths.runs / "explain" / "maps" / "test_002.png"
+    rng = np.random.default_rng(2)
+    Image.fromarray(rng.integers(0, 256, (1200, 2000, 3), dtype=np.uint8)).save(big)
+    monkeypatch.setattr(evaluate, "read_c16_test_labels",
+                        lambda p: {s: (int(c != "negative"), c, 0) for s, c in CLASSES.items()})
+    out = demo_assets.run(paths, tmp_path / "space", release=release)
+    with Image.open(out / "assets" / "maps" / "test_002.jpg") as im:
+        assert im.format == "JPEG" and im.size == (1024, 614)
+    assert big.is_file() and Image.open(big).size == (2000, 1200)          # the original is untouched
+    assert (out / "assets" / "maps" / "test_002.jpg").stat().st_size < big.stat().st_size / 3
+
+
+def test_a_recorded_technical_failure_is_left_out_of_the_demo_and_counted(tmp_path, monkeypatch, app):
+    from camelyon_mil import demo_assets, predict
+    monkeypatch.setattr(evaluate, "check_stamp2", lambda paths, allow_code_change=None: dict(GATE))
+    paths, release = make_release(tmp_path)
+    write_explain_and_h5(paths)                                    # test_004 has no features and no prediction
+    labels = {s: (int(c != "negative"), c, 0) for s, c in {**CLASSES, "test_004": "macro"}.items()}
+    monkeypatch.setattr(evaluate, "read_c16_test_labels", lambda p: labels)
+    with pytest.raises(evaluate.EvaluationError, match="1 without a prediction"):
+        demo_assets.run(paths, tmp_path / "space", release=release)          # not recorded: refused
+    predict.companion_path(paths, "M").write_text(json.dumps({"sets": {"c16-test": {"slides": 4, "scored": 3,
+                                                                                      "failed": 1}}}))
+    out = demo_assets.run(paths, tmp_path / "space", release=release)
+    assert json.loads((out / "assets" / "summary.json").read_text()) == {"slides": 3,
+                                                                          "technical_failures": ["test_004"]}
+    rows = list(csv.DictReader(open(out / "assets" / "index.csv", newline="")))
+    assert [r["slide_id"] for r in rows] == list(IDS)
+    note = app.Demo(out, loader=lambda r: None).browse_note()
+    assert note == "3 CAMELYON16 test slides; 1 left out as technical failures (no features, no score): test_004."
+
+
+def test_the_cli_reports_a_feature_set_error_in_one_masked_line(tmp_path, monkeypatch, capsys):
+    from camelyon_mil import demo_assets
+    from camelyon_mil.features import FeatureSetError
+
+    def boom(paths):
+        raise FeatureSetError("data/features/c16: normal_001.h5 is incomplete;\n test_002.h5 too")
+    monkeypatch.setattr(demo_assets, "run", boom)
+    monkeypatch.setattr(cli, "project_paths", lambda *a, **k: Paths(tmp_path))
+    assert cli.main(["demo-assets"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("cm demo-assets: ") and err.count("\n") == 1 and "normal_" not in err
+    assert "<slide>.h5 is incomplete" in err

@@ -344,6 +344,7 @@ def evaluation_root(tmp_path, *, c16_strength=6.0, c17_strength=3.0, invert=(0, 
     slides = {"c16-test": set(c16),
               **{s: {sid for sid in c17_slides if predict.ROLE_SET[role[sid[:11]]] == s}
                  for s in ("c17-held", "c17-adapt")}}
+    adapt_failed = {sid: st for sid, st in failed.items() if sid in slides["c17-adapt"]}
     for k, arm in enumerate(arms or ARMS):
         d = paths.runs / arm
         d.mkdir(parents=True)
@@ -351,12 +352,20 @@ def evaluation_root(tmp_path, *, c16_strength=6.0, c17_strength=3.0, invert=(0, 
             (d / f"fold{f}.pt").write_bytes(f"{arm} fold {f}".encode())
             (d / f"ft_fold{f}.pt").write_bytes(f"{arm} ft fold {f}".encode())
         a, b, a_ft, b_ft = 0.2 + 0.05 * k, 0.8, -0.1, 1.1
+        fallback = (macenko_fallback or {}) if mil.ARMS[arm].infer_feature == mil.MACENKO_FEATURE else {}
+        per_fold = [{"fold": f, "sensitivity": round(0.93 + 0.01 * f, 4), "specificity": round(0.6 + 0.02 * f, 4)}
+                    for f in range(5)]
         (d / "thresholds.json").write_text(json.dumps({"arm": arm, "triage": 0.3, "flagging": 0.7, "n_pos": 111,
-                                                       "n_neg": 159, "per_fold": [], "code_commit": "x", "seed": 1}))
+                                                       "n_neg": 159, "per_fold": per_fold, "code_commit": "x",
+                                                       "seed": 1}))
+        counts = {"n_used": len(slides["c17-adapt"]) - len(adapt_failed), "n_failed": len(adapt_failed),
+                  "failed_by_stage": features.stage_counts(adapt_failed),
+                  "macenko_fallback": fallback.get("c17-adapt", 0)}       # as adapt_arm records them
         (d / "recal.json").write_text(json.dumps({"a": a, "b": b, "method": "ml", "triage": 0.35, "flagging": 0.6,
-                                                  "n_pos": 34, "n_neg": 91}))
+                                                  "n_pos": 34, "n_neg": 91, **counts}))
         (d / "ft_recal.json").write_text(json.dumps({"a": a_ft, "b": b_ft, "method": "firth" if k == 0 else "ml",
-                                                     "triage": 0.4, "flagging": 0.65, "n_pos": 34, "n_neg": 91}))
+                                                     "triage": 0.4, "flagging": 0.65, "n_pos": 34, "n_neg": 91,
+                                                     **counts}))
         per_h = {"recalibrated": {str(c): {"a": a + 0.1 * c, "b": b, "fallback": c == 2} for c in range(5)},
                  "fine_tuned": {str(c): {"a": a_ft, "b": b_ft + 0.1 * c, "fallback": c == 4} for c in range(5)}}
         (d / "recal_per_hospital.json").write_text(json.dumps(per_h))
@@ -379,7 +388,6 @@ def evaluation_root(tmp_path, *, c16_strength=6.0, c17_strength=3.0, invert=(0, 
             rows.append([sid, s, "fine-tuned", repr(z_ft), repr(mil.prob_from_logit(a_ft + b_ft * z_ft)), ""])
         rows.sort(key=lambda r: (r[1], r[2], r[0]))
         _write_csv(paths.runs / "predictions" / f"{arm}.csv", HEADER, rows)
-        fallback = (macenko_fallback or {}) if mil.ARMS[arm].infer_feature == mil.MACENKO_FEATURE else {}
         predict.companion_path(paths, arm).write_text(json.dumps(_companion(arm, rows, slides, failed, fallback)))
     if make_stamp:
         make_stamp2(paths)

@@ -19,12 +19,19 @@ physician, not a pathologist; no pathological judgement is offered with it.
 
 ## What it does
 
-- **Browse the test slides:** the 129 CAMELYON16 test slides with model M's score, its decision at the triage
+- **Browse the test slides:** the CAMELYON16 test slides with model M's score, its decision at the triage
   threshold, the contribution map (red pushes towards tumour, blue against), the highest-contributing tiles and the
-  true class. These slides are from the CAMELYON16 test set (CC0). Nothing from the training set is shown.
+  true class. All 129 are shown except any technical failure (a slide that could not be downloaded or extracted),
+  which is left out and counted in `assets/summary.json` and on the tab. These slides are from the CAMELYON16 test
+  set (CC0). Nothing from the training set is shown. The maps and galleries are JPEG copies (quality 90, at most
+  1024 px) of the study's PNG originals.
 - **Score a region:** upload an H&E image and its resolution. It is resampled to 0.5 um/px, cut into 224 px tiles
-  without overlap, encoded with Phikon-v2 on CPU and scored by model M. A region is not a slide: the threshold
-  applies to whole slides, so the region's probability is shown with the caveat and not as a diagnosis.
+  without overlap, encoded with Phikon-v2 on CPU and scored by model M. The limit of 400 tiles counts the whole grid
+  of the region, glass included, not only the tissue tiles. The tissue tiles are chosen with a re-implementation of
+  the study's tissue mask (saturation, median filter, holes filled, specks removed) that approximates it: on test
+  images at most 2 % of the mask pixels differ, so a tile at the edge of the tissue may be kept or dropped
+  differently from the study's extraction. A region is not a slide: the threshold applies to whole slides, so the
+  region's probability is shown with the caveat and not as a diagnosis.
 
 ## How the threshold was set
 
@@ -34,7 +41,7 @@ fixed before any test result and is in `model-m/config.json`. Sensitivity on the
 
 ## Licences
 
-- The code, the released weights and this demo: CC BY-NC 4.0.
+- This Space's code (`app.py`, `core.py`) and the model weights: CC BY-NC 4.0.
 - The tile features come from **Phikon-v2** (`owkin/phikon-v2`), under Owkin's non-commercial licence. It is a gated
   model: to use the *Score a region* tab, accept its licence on Hugging Face and give this Space a read token as the
   `HF_TOKEN` secret. The *Browse* tab needs no token.

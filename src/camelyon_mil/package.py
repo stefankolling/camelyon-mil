@@ -14,6 +14,7 @@ import torch
 from safetensors.torch import save_file
 
 from . import evaluate, mil
+from .adapt import read_split
 from .config import (
     ATTN_DIM,
     DROPOUT,
@@ -31,11 +32,14 @@ from .config import (
     TILE_UM,
     Paths,
 )
-from .report import est, n_text
+from .report import est, h1_anchor_text, h2_anchor_text, n_text
 
 ARM = "M"
 INFERENCE_SRC = Path(__file__).with_name("release_inference.py")
-RECAL_FITTED_ON = "125 CAMELYON17 adaptation slides (25 patients, centres 0–4)"
+CONTRIBUTION = ("A tile's contribution is its attention weight × (the output weights · its hidden vector + the "
+                "output bias), so each tile carries its attention share of the output bias; the contributions sum to "
+                "the fold model's logit, and the ensemble's are the mean over the fold models (study deviations "
+                "entry 11)")
 TRIAGE_RULE = ("triage: the highest threshold at which at least 95 % of the CAMELYON16 training tumour slides are "
                "positive, on the out-of-fold scores of the single fold models; flagging: the lowest threshold at "
                "which at least 95 % of the normal training slides are negative (SAP §6.5). A score at or above a "
@@ -72,9 +76,34 @@ def _write_weights(paths: Paths, out: Path) -> tuple[list[str], str]:
     return names, commits.pop()
 
 
+def _count(d: dict, key: str, file: str) -> int:
+    v = d.get(key)
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError(f"runs/{ARM}/{file} records no {key}")
+    return v
+
+
+def fitted_on(paths: Paths, rc: dict) -> str:
+    """What the pooled recalibration was fitted on: the slides used and left out (recal.json: n_used, n_failed, the
+    technical failures of SAP §5.6, deviations entry 7) and the adaptation patients and centres of the CAMELYON17
+    split (docs/data/c17_split.csv)."""
+    n_used, n_failed = _count(rc, "n_used", "recal.json"), _count(rc, "n_failed", "recal.json")
+    adapt = [c for c, role in read_split(paths).values() if role == "adaptation"]
+    if not adapt:
+        raise ValueError("docs/data/c17_split.csv lists no adaptation patient")
+    centres = sorted(set(adapt))
+    span = f"{centres[0]}–{centres[-1]}" if centres == list(range(centres[0], centres[-1] + 1)) else \
+        ", ".join(map(str, centres))
+    left = f"; {n_failed} technical failure{'s' if n_failed != 1 else ''} left out" if n_failed else ""
+    return (f"{n_used} of the {n_used + n_failed} CAMELYON17 adaptation slides ({len(adapt)} patients, centres "
+            f"{span}{left})") if n_failed else (f"{n_used} CAMELYON17 adaptation slides ({len(adapt)} patients, "
+                                                f"centres {span})")
+
+
 def build_config(paths: Paths, weights: list[str], code_commit: str, stamp2_commit: str) -> dict:
     th = _read(paths.runs / ARM / "thresholds.json")
     rc = _read(paths.runs / ARM / "recal.json")
+    n_pos, n_neg = _count(th, "n_pos", "thresholds.json"), _count(th, "n_neg", "thresholds.json")
     return {
         "model": "model-m",
         "arm": ARM,
@@ -89,9 +118,10 @@ def build_config(paths: Paths, weights: list[str], code_commit: str, stamp2_comm
                            "min_object_px": MIN_OBJECT_PX, "um_per_px": MASK_UM_PER_PX}},
         "ensemble": {"rule": "mean of the fold logits, then the sigmoid (float64)",
                      "contributions": "mean over the folds of the per-tile contributions; they sum to the mean logit"},
-        "thresholds": {"triage": float(th["triage"]), "flagging": float(th["flagging"]), "rule": TRIAGE_RULE},
+        "thresholds": {"triage": float(th["triage"]), "flagging": float(th["flagging"]), "rule": TRIAGE_RULE,
+                       "set_on": {"training_slides": n_pos + n_neg, "tumour": n_pos, "normal": n_neg}},
         "recalibration": {"a": rc["a"], "b": rc["b"], "method": rc["method"], "optional": True,
-                          "fitted_on": RECAL_FITTED_ON,
+                          "fitted_on": fitted_on(paths, rc), "n_used": rc["n_used"], "n_failed": rc["n_failed"],
                           "thresholds": {"triage": float(rc["triage"]), "flagging": float(rc["flagging"]),
                                          "rule": "the same two rules, re-derived on the recalibrated "
                                                  "probabilities (SAP §6.6)"}},
@@ -134,22 +164,22 @@ def _evaluation(res: dict | None) -> list[str]:
     met1 = _g(h1, "met")
     lines = []
     if isinstance(met1, bool):
-        lines += [f"**H1: {'met' if met1 else 'not met'}.** AUC of model M on the 129 CAMELYON16 test slides: "
-                  f"{est(_g(h1, 'auc'))}, n = {n_text(h1)}. The rule: the lower 95 % bound is above "
-                  f"{_anchor(h1)}, the best pathologist under time pressure (SAP §4.2).", ""]
+        lines += [f"**H1: {'met' if met1 else 'not met'}.** AUC of model M on the CAMELYON16 test slides: "
+                  f"{est(_g(h1, 'auc'))}, n = {n_text(h1)}. The rule (SAP §2.2, §4.2): the lower 95 % bound is "
+                  f"above {h1_anchor_text(_anchor(h1))}.", ""]
     else:
         lines += ["**H1:** Not yet evaluated (no decision in the results).", ""]
     status = _g(h2, "status")
     if status == "tested" and isinstance(_g(h2, "met"), bool):
         lines += [f"**H2: {'met' if h2['met'] else 'not met'}.** AUC of model M, unadapted, on the CAMELYON17 "
                   f"hospitals new to the model (centres 1, 3, 4; centre-to-hospital mapping: see Limitations): "
-                  f"{est(_g(h2, 'auc'))}, n = {n_text(h2)}. The rule: the lower 95 % bound is above "
-                  f"{_anchor(h2)}, the mean AUC of the 11 pathologists (SAP §2.2, §4.2).", ""]
+                  f"{est(_g(h2, 'auc'))}, n = {n_text(h2)}. The rule (SAP §4.2): the lower 95 % bound is above "
+                  f"{h2_anchor_text(_anchor(h2))}.", ""]
     elif status == "not tested":
         lines += [f"**H2: not tested** (H1 was not met, so the SAP draws no decision). Descriptive AUC on the "
                   f"CAMELYON17 hospitals 1, 3, 4 (centre-to-hospital mapping: see Limitations): {est(_g(h2, 'auc'))}, "
-                  f"n = {n_text(h2)}. The anchor, {_anchor(h2)}, is the mean AUC of the 11 pathologists "
-                  "(SAP §2.2); no decision is drawn against it.", ""]
+                  f"n = {n_text(h2)}. The anchor is {h2_anchor_text(_anchor(h2))}; no decision is drawn against "
+                  "it.", ""]
     else:
         lines += ["**H2:** Not yet evaluated.", ""]
     rows = []
@@ -199,7 +229,7 @@ def build_card(config: dict, res: dict | None) -> str:
         "prob, contributions = score(models, features)      # features: (n_tiles, 1024)",
         "flagged = triage(prob, json.load(open(\"config.json\")))", "```", "",
         "`prob` is the sigmoid of the mean fold logit. `contributions` (n,) are per-tile shares of that mean logit "
-        "and sum to it; positive values push towards tumour.", "",
+        f"and sum to it; positive values push towards tumour. {CONTRIBUTION}.", "",
         "The triage threshold in `config.json` is "
         f"{th['triage']:.4g} and the flagging threshold {th['flagging']:.4g} (probability scale). Rule: {th['rule']}",
         "",
@@ -211,13 +241,15 @@ def build_card(config: dict, res: dict | None) -> str:
         "(`config.json`, `recalibration.thresholds`). `inference.py` offers `recalibrate(logit, config)`; get the "
         "logit with `score(..., return_logit=True)`.", "",
         "## Training data", "",
-        "- **Weights:** 270 CAMELYON16 training slides (159 normal, 111 tumour), 5-fold cross-validation, one model "
-        "per fold. Only slide-level labels were used (weak supervision). In each epoch, one of 5 versions of every "
-        "slide was drawn: the raw tiles, or one of 4 precomputed versions in which the tile images were perturbed in "
-        "HED colour space before feature extraction (SAP §6.3, §6.4).",
-        "- **Not trained on:** the CAMELYON16 test slides and the CAMELYON17 held-out slides, which stayed unopened "
-        "until the models were frozen and time-stamped (OpenTimestamps).",
-        "- **Recalibration only:** 125 CAMELYON17 adaptation slides of 25 patients.",
+        f"- **Weights:** {th['set_on']['training_slides']} CAMELYON16 training slides ({th['set_on']['normal']} "
+        f"normal, {th['set_on']['tumour']} tumour), {config['architecture']['n_folds']}-fold cross-validation, one "
+        "model per fold. Only slide-level labels were used (weak supervision). In each epoch, one of 5 versions of "
+        "every slide was drawn: the raw tiles, or one of 4 precomputed versions in which the tile images were "
+        "perturbed in HED colour space before feature extraction (SAP §6.3, §6.4).",
+        "- **Not trained on:** the CAMELYON16 test slides and the CAMELYON17 held-out slides. Their slides were "
+        "processed like the others (features extracted, thumbnails checked), but their labels were withheld until "
+        "the models and their predictions were frozen and time-stamped (OpenTimestamps).",
+        f"- **Recalibration only:** {rc['fitted_on']}.",
         "- Source: the CAMELYON open data (CC0; Litjens et al., GigaScience 2018).", "",
         "## Evaluation", "",
         *_evaluation(res),

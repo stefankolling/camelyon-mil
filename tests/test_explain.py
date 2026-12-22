@@ -208,3 +208,49 @@ def test_explain_maps_takes_model_m_only():
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["explain-maps", "--arm", "A-raw"])
     assert cli.build_parser().parse_args(["explain-maps"]).arm == "M"
+
+
+def _models(paths):
+    (paths.runs / "M").mkdir(parents=True, exist_ok=True)
+    for j in range(5):
+        torch.manual_seed(j)
+        torch.save({"state_dict": mil.ABMIL(1024, "attention").state_dict()}, paths.runs / "M" / f"fold{j}.pt")
+
+
+def test_explain_maps_leaves_out_a_recorded_technical_failure_and_refuses_an_unrecorded_gap(tmp_path, monkeypatch):
+    from camelyon_mil import evaluate
+    from camelyon_mil.features import FeatureSetError, failures_csv
+
+    paths, ids, _ = _blob_root(tmp_path)
+    _models(paths)
+    gone = ids[3]
+    (paths.features / "c16" / f"{gone}.h5").unlink()
+    (paths.runs / "explain" / "contrib" / f"{gone}.npz").unlink()
+    with pytest.raises(FeatureSetError):                           # no file and no record: not a technical failure
+        explain.run(paths)
+    failures_csv(paths, "c16").parent.mkdir(parents=True, exist_ok=True)
+    failures_csv(paths, "c16").write_text(f"slide_id,stage,error,time\n{gone},download,'timeout',t\n")
+    res = explain.run(paths)
+    assert res["slides"] == 15 and res["technical_failures"] == 1
+    base = paths.runs / "explain"
+    assert not (base / "maps" / f"{gone}.png").exists() and (base / "maps" / f"{ids[0]}.png").exists()
+    monkeypatch.setattr(evaluate, "check_stamp2", lambda p: {})
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["explain-maps"]) == 0
+
+
+def test_cm_explain_maps_reports_a_feature_set_error_in_one_masked_line(tmp_path, monkeypatch, capsys):
+    from camelyon_mil import evaluate
+    from camelyon_mil.features import FeatureSetError
+
+    paths = _root(tmp_path)
+    monkeypatch.setattr(evaluate, "check_stamp2", lambda p: {})
+
+    def boom(p, arm="M"):
+        raise FeatureSetError("data/features/c16: normal_001.h5 is incomplete,\n tumor_002.h5 was made with mask x")
+    monkeypatch.setattr(explain, "run", boom)
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["explain-maps"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("cm explain-maps: FeatureSetError: ") and err.count("\n") == 1
+    assert "normal_" not in err and "tumor_" not in err and "<slide>.h5 is incomplete" in err

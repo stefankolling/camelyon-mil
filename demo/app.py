@@ -1,7 +1,8 @@
 """Lymph-node metastasis detector: a research demo of model M (CAMELYON16/17).
 
-Browse: the 129 CAMELYON16 test slides with model M's score, the threshold decision, the contribution map, the gallery
-of the highest-contributing tiles and the true class. Score a region: an H&E image is cut into 224 px tiles at
+Browse: the CAMELYON16 test slides (all 129 but any technical failure, which assets/summary.json counts) with model
+M's score, the threshold decision, the contribution map, the gallery of the highest-contributing tiles and the true
+class. Thresholds are shown to 4 significant digits. Score a region: an H&E image is cut into 224 px tiles at
 0.5 um/px, encoded with Phikon-v2 on CPU and scored by the release's inference.py. With --local a third tab scores a
 whole .tif on disk with the project's own extraction code.
 
@@ -35,6 +36,17 @@ class Demo:
         self._encoder = None
         with open(self.assets / "index.csv", newline="") as f:
             self.index = {r["slide_id"]: r for r in csv.DictReader(f)}
+        summary = self.assets / "summary.json"
+        self.summary = json.loads(summary.read_text()) if summary.is_file() else None
+
+    def browse_note(self) -> str:
+        """The number of slides shown and of the test slides left out as technical failures (assets/summary.json)."""
+        n = len(self.index)
+        if not self.summary:
+            return f"{n} CAMELYON16 test slides."
+        failed = self.summary.get("technical_failures") or []
+        return (f"{n} CAMELYON16 test slides" + (f"; {len(failed)} left out as technical failures (no features, no "
+                                                  f"score): {', '.join(failed)}." if failed else "."))
 
     # --- browse (needs no encoder and no token) ---
     def browse_rows(self) -> list[list]:
@@ -48,7 +60,7 @@ class Demo:
         if r is None:
             return None, None, None, "Select a slide in the table."
         t = self.config["thresholds"]["triage"]
-        text = (f"**{slide_id}**: model M score {float(r['prob']):.3f}; triage threshold {t:.3f}: "
+        text = (f"**{slide_id}**: model M score {float(r['prob']):.3f}; triage threshold {t:.4g}: "
                 f"**{r['triage']}**. True class: **{r['class']}** (centre {r['centre']}).")
         return tuple(str(self.assets / r[k]) for k in ("thumbnail", "map", "gallery")) + (text,)
 
@@ -77,7 +89,7 @@ class Demo:
         t = self.config["thresholds"]["triage"]
         msg = (f"Probability of tumour: **{res['prob']:.3f}** from {len(feats)} tissue tiles of "
                f"{region['n_grid']} ({region['rows']} x {region['cols']}). Triage threshold for whole slides: "
-               f"{t:.3f}; this region would be {'above' if res['flagged'] else 'below'} it.\n\n"
+               f"{t:.4g}; this region would be {'above' if res['flagged'] else 'below'} it.\n\n"
                f"*{core.CAVEAT}.* Overlay: red pushes towards tumour, blue against; colour range "
                f"+/-{limit:.3f} (contribution to the logit).")
         return msg, overlay
@@ -103,7 +115,7 @@ class Demo:
                "contrib": res["contributions"]}
         png = explain.contribution_map(h5, npz, work / "map.png")
         t = self.config["thresholds"]["triage"]
-        return (f"Score of the slide: **{res['prob']:.3f}** from {len(feats)} tiles; triage threshold {t:.3f}: "
+        return (f"Score of the slide: **{res['prob']:.3f}** from {len(feats)} tiles; triage threshold {t:.4g}: "
                 f"**{'flagged' if res['flagged'] else 'not flagged'}**."), str(png)
 
     def _extract(self, tif: Path, out: Path) -> None:
@@ -125,7 +137,7 @@ def build(demo: Demo):
         with gr.Tab("Browse the test slides"):
             table = gr.Dataframe(value=demo.browse_rows(), interactive=False,
                                  headers=["slide", "score", "decision", "true class", "centre"])
-            info = gr.Markdown("Select a slide in the table (click a column header to sort).")
+            info = gr.Markdown(demo.browse_note() + " Select a slide in the table (click a column header to sort).")
             with gr.Row():
                 thumb, cmap = gr.Image(label="slide"), gr.Image(label="contribution map")
             gal = gr.Image(label="highest-contributing tiles")
@@ -138,9 +150,9 @@ def build(demo: Demo):
             pick.__annotations__ = {"evt": gr.SelectData}      # postponed annotations hide it from gradio
             table.select(pick, None, [thumb, cmap, gal, info])
         with gr.Tab("Score a region"):
-            gr.Markdown("Upload an RGB image of an H&E region (at most 400 tiles of 112 um, about 2.2 mm square at "
-                        "most) and its resolution. It is scored on CPU; the first request loads the Phikon-v2 "
-                        "encoder, which is a gated model. " + core.CAVEAT + ".")
+            gr.Markdown("Upload an RGB image of an H&E region (at most 400 tiles of 112 um in its whole grid, glass "
+                        "included: about 2.2 mm square at most) and its resolution. It is scored on CPU; the first "
+                        "request loads the Phikon-v2 encoder, which is a gated model. " + core.CAVEAT + ".")
             with gr.Row():
                 img = gr.Image(type="pil", label="H&E region")
                 with gr.Column():

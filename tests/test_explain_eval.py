@@ -2,6 +2,7 @@
 import csv
 import io
 import json
+import re
 import urllib.error
 
 import numpy as np
@@ -10,8 +11,9 @@ import torch
 from helpers import FakeResp, evaluation_root
 from PIL import Image
 
-from camelyon_mil import cli, evaluate, explain, manifest, mil, qc, store
-from camelyon_mil.config import MASK_METHOD, project_paths
+from camelyon_mil import cli, evaluate, explain, manifest, mil, predict, qc, store
+from camelyon_mil.config import DELETION_RATIO_MIN_RANDOM, MASK_METHOD, NOT_EXHAUSTIVELY_ANNOTATED, project_paths
+from camelyon_mil.features import FeatureSetError, failures_csv
 from camelyon_mil.predict import HEADER
 
 CLASSES = {"test_001": (1, "macro", 0), "test_002": (1, "micro", 0), "test_003": (0, "negative", 1),
@@ -198,14 +200,25 @@ def test_the_deletion_test_drops_the_logit_more_for_top_tiles_than_random(tmp_pa
     explain.write_contributions(paths)
     res = explain.deletion_test(paths, paths.runs / "explain" / "deletion.csv")
     assert res["n_slides"] == 2                                    # the true positives: test_001 and test_005
+    assert res["min_random_for_ratio"] == DELETION_RATIO_MIN_RANDOM
     for name in ("top1", "top5", "top1pct", "top5pct"):
         c = res["conditions"][name]
         assert c["median_top_drop"] > c["median_random_drop"] + 0.05
-        assert c["ratio"] is not None
+        assert c["difference"] == pytest.approx(c["median_top_drop"] - c["median_random_drop"])
+        # deviations entry 10: the ratio only where the median random drop exceeds the cutoff
+        assert (c["ratio"] is None) == (c["median_random_drop"] <= DELETION_RATIO_MIN_RANDOM)
+    # both branches occur on this root: removing one random tile barely moves the logit, 1 % of them does
+    assert res["conditions"]["top1"]["ratio"] is None
+    assert res["conditions"]["top1"]["ratio_note"] == "not defined (random drop ≈ 0)"
+    c = res["conditions"]["top1pct"]
+    assert c["ratio"] == pytest.approx(c["median_top_drop"] / c["median_random_drop"]) and c["ratio_note"] == ""
     c = res["conditions"]["top20"]                                 # test_005 has 15 tiles: skipped
     assert c["n_slides"] == 1 and c["n_skipped"] == 1
     with open(paths.runs / "explain" / "deletion.csv", newline="") as f:
         rows = list(csv.DictReader(f))
+    for r in rows:
+        if not r["note"]:
+            assert float(r["difference"]) == pytest.approx(float(r["top_drop"]) - float(r["random_drop"]))
     skipped = [r for r in rows if r["note"]]
     assert [(r["slide_id"], r["condition"]) for r in skipped] == [("test_005", "top20")]
     top1 = next(r for r in rows if r["slide_id"] == "test_001" and r["condition"] == "top1")
@@ -271,7 +284,8 @@ def test_run_eval_downloads_the_positives_records_a_404_and_writes_explain_json(
     assert (base / "localisation.csv").exists() and (base / "deletion.csv").exists()
     assert (base / "error_review" / "error_review.csv").exists()
     j = json.loads((base / "explain.json").read_text())
-    assert j["annotation_missing"] == ["test_005"] and j["not_exhaustively_annotated"] == []
+    assert j["annotation_missing"] == ["test_005"] and j["not_exhaustively_annotated"] == ["test_114"]
+    assert j["technical_failures"] == [] and j["annotation_unreadable"] == {}
     assert set(j) >= {"localisation", "deletion", "error_review", "no_tumour_tile"}
     assert j["error_review"] == {"false_negatives": 1, "false_positives": 1}
     assert res == j
@@ -298,7 +312,7 @@ def test_cm_explain_eval_prints_counts_only(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CM_ROOT", str(paths.root))
     assert cli.main(["explain-eval"]) == 0
     out = capsys.readouterr().out
-    assert "median 0.8" in out and "test_00" not in out and "tumor_" not in out
+    assert "median 0.800" in out and "test_00" not in out and "tumor_" not in out
 
 
 def test_explain_py_never_names_the_hidden_directory():
@@ -398,7 +412,8 @@ def test_another_http_error_aborts(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("exc", [FileNotFoundError("x/normal_001.h5"), qc.AnnotationError("tumor_002.xml: not XML"),
-                                 urllib.error.HTTPError("http://u/tumor_003.xml", 500, "boom", None, None)])
+                                 urllib.error.HTTPError("http://u/tumor_003.xml", 500, "boom", None, None),
+                                 FeatureSetError("data/features/c16: normal_004.h5 is incomplete; test_001.h5 too")])
 def test_cm_explain_eval_reports_expected_failures_in_one_line(tmp_path, monkeypatch, capsys, exc):
     paths = _eval_root(tmp_path, monkeypatch)
 
@@ -410,3 +425,115 @@ def test_cm_explain_eval_reports_expected_failures_in_one_line(tmp_path, monkeyp
     err = capsys.readouterr().err
     assert err.startswith("cm explain-eval: ") and err.count("\n") == 1
     assert "normal_" not in err and "tumor_" not in err and "Traceback" not in err
+
+
+
+def test_deletion_summary_gives_the_difference_and_leaves_the_ratio_out_at_or_below_the_cutoff():
+    def rows(cond, pairs, skipped=0):
+        return ([{"condition": cond, "top_drop": t, "random_drop": r, "note": ""} for t, r in pairs]
+                + [{"condition": cond, "top_drop": "", "random_drop": "", "note": "k >= n tiles: skipped"}] * skipped)
+    out = explain.deletion_summary(rows("top1", [(2.0, 0.004), (1.0, -0.02), (3.0, 0.009)])
+                                   + rows("top5", [(2.0, 0.5), (4.0, 0.3)], skipped=1)
+                                   + rows("top20", [(1.0, DELETION_RATIO_MIN_RANDOM)]))
+    t1 = out["top1"]
+    assert t1["median_top_drop"] == 2.0 and t1["median_random_drop"] == 0.004
+    assert t1["difference"] == pytest.approx(1.996) and t1["ratio"] is None
+    assert t1["ratio_note"] == explain.RATIO_NOT_DEFINED == "not defined (random drop ≈ 0)"
+    t5 = out["top5"]
+    assert t5["n_slides"] == 2 and t5["n_skipped"] == 1 and t5["ratio"] == pytest.approx(3.0 / 0.4)
+    assert out["top20"]["ratio"] is None                             # exactly at the cutoff: not above it
+    assert out["top1pct"]["n_slides"] == 0 and out["top1pct"]["ratio"] is None
+    assert out["top1pct"]["ratio_note"] == ""                        # nothing measured, nothing to explain
+
+
+def test_the_report_says_not_defined_for_a_random_drop_below_the_cutoff(tmp_path, monkeypatch):
+    from camelyon_mil import report
+    paths = _eval_root(tmp_path, monkeypatch)
+    explain.write_contributions(paths)
+    res = explain.deletion_test(paths, paths.runs / "explain" / "deletion.csv")
+    assert res["conditions"]["top1"]["median_random_drop"] <= DELETION_RATIO_MIN_RANDOM    # the case is real
+    ctx = report.Ctx(paths, {}, None, tmp_path)
+    lines = report._deletion_lines(ctx, {"deletion": explain._clean(res)}, [])
+    row = next(ln for ln in lines if ln.startswith("| top1 |"))
+    assert row.endswith("| not defined (random drop ≈ 0) |")
+    assert re.search(r"\| top1pct \| .* \| \d+\.\d\d \|$", next(ln for ln in lines if ln.startswith("| top1pct |")))
+
+
+def test_a_scored_test_114_is_reported_separately_and_kept_out_of_the_median(tmp_path, monkeypatch):
+    assert NOT_EXHAUSTIVELY_ANNOTATED == ("test_114",)
+    monkeypatch.setitem(CLASSES, "test_114", (1, "macro", 0))
+    monkeypatch.setitem(PROB, "test_114", 0.9)
+    monkeypatch.setitem(SIZES, "test_114", 10)
+    paths = _eval_root(tmp_path, monkeypatch)
+    n = 10
+    tumour = [("Tumor", _square(0, 0, 672, 224))]                        # tiles 0-2
+    _put_xml(paths, "test_001", tumour)
+    _contrib_npz(paths, "test_001", np.array([3, 2, 1, 0, 0, 0, 0, 0, 0, 0], float), n)          # AUC 1
+    _put_xml(paths, "test_114", tumour)
+    _contrib_npz(paths, "test_114", np.array([0, 0, 0, 1, 1, 1, 1, 1, 1, 1], float), n)          # AUC 0
+    res = explain.localisation(paths, paths.runs / "explain" / "localisation.csv")
+    assert res["separate"] == {"test_114": 0.0}
+    assert res["n_scored"] == 1 and res["median"] == 1.0 and res["q1"] == 1.0     # test_114 is not in the median
+    with open(paths.runs / "explain" / "localisation.csv", newline="") as f:
+        rows = {r["slide_id"]: r for r in csv.DictReader(f)}
+    assert float(rows["test_114"]["auc"]) == 0.0 and "deviations entry 12" in rows["test_114"]["note"]
+
+
+def test_an_annotation_with_an_unknown_group_is_recorded_and_skipped(tmp_path, monkeypatch):
+    paths = _eval_root(tmp_path, monkeypatch)
+
+    def fake(url, timeout):
+        group = "Gleason 3" if url.endswith("test_002.xml") else "Tumor"
+        return FakeResp(_xml([(group, _square(0, 0, 672, 224))]).encode())
+    res = explain.run_eval(paths, urlopen=fake)
+    assert list(res["annotation_unreadable"]) == ["test_002"]
+    assert "Gleason 3" in res["annotation_unreadable"]["test_002"]
+    assert res["localisation"]["n_scored"] == 2                      # test_001 and test_005 still scored
+    j = json.loads((paths.runs / "explain" / "explain.json").read_text())
+    assert j["annotation_unreadable"] == res["annotation_unreadable"]
+
+
+def _fail_test_slide(paths, sid, recorded):
+    """sid becomes a recorded technical failure: no feature file, a row in failures-c16.csv, no prediction, and the
+    predictions' companion recording `recorded` c16-test failures."""
+    (paths.features / "c16" / f"{sid}.h5").unlink()
+    failures_csv(paths, "c16").parent.mkdir(parents=True, exist_ok=True)
+    failures_csv(paths, "c16").write_text(f"slide_id,stage,error,time\n{sid},extract,'no tissue',t\n")
+    pred = paths.runs / "predictions" / "M.csv"
+    pred.write_text("".join(ln for ln in pred.read_text().splitlines(True) if not ln.startswith(f"{sid},")))
+    predict.companion_path(paths, "M").write_text(json.dumps(
+        {"sets": {"c16-test": {"slides": 5, "scored": 5 - recorded, "failed": recorded}}}))
+
+
+def test_a_c16_test_technical_failure_is_left_out_and_reported(tmp_path, monkeypatch):
+    paths = _eval_root(tmp_path, monkeypatch)
+    _fail_test_slide(paths, "test_002", recorded=1)                     # a positive, the false negative
+    res = explain.run_eval(paths, urlopen=_opener())
+    assert res["technical_failures"] == ["test_002"]
+    assert res["localisation"]["technical_failure"] == ["test_002"] and res["localisation"]["n_positive"] == 3
+    assert res["error_review"] == {"false_negatives": 0, "false_positives": 1}
+    assert not (paths.runs / "explain" / "contrib" / "test_002.npz").exists()
+
+
+def test_a_missing_prediction_the_companion_does_not_record_is_refused(tmp_path, monkeypatch):
+    paths = _eval_root(tmp_path, monkeypatch)
+    _fail_test_slide(paths, "test_002", recorded=2)
+    with pytest.raises(evaluate.EvaluationError, match="1 without a prediction.*2 technical failure"):
+        explain._errors(paths)
+    predict.companion_path(paths, "M").write_text("{ nope")
+    with pytest.raises(evaluate.EvaluationError, match="not valid JSON"):
+        explain._errors(paths)
+
+
+def test_cm_explain_eval_prints_n_a_for_a_median_of_nothing(tmp_path, monkeypatch, capsys):
+    paths = _eval_root(tmp_path, monkeypatch)
+    monkeypatch.setattr(explain, "run_eval", lambda p, urlopen=None: {
+        "localisation": {"n_positive": 3, "n_scored": 0, "median": None, "q1": None, "q3": None, "separate": {},
+                         "no_tumour_tile": [], "annotation_missing": ["test_001", "test_002", "test_005"],
+                         "annotation_unreadable": {}, "technical_failure": []},
+        "deletion": {"n_slides": 0}, "error_review": {"false_negatives": 0, "false_positives": 0},
+        "technical_failures": []})
+    monkeypatch.setenv("CM_ROOT", str(paths.root))
+    assert cli.main(["explain-eval"]) == 0
+    out = capsys.readouterr().out
+    assert "0 of 3 positive slides in the median, tile AUC median n/a (IQR n/a to n/a)" in out

@@ -2,8 +2,8 @@
 
 `cm report` runs after `cm evaluate`, `cm explain-maps` and `cm explain-eval`. It calls evaluate.check_stamp2 first,
 then reads only runs/results/results.json and tables/*.csv, runs/explain/ (explain.json, the CSVs, the maps and
-galleries), the frozen predictions of model M (to rank the example slides), docs/data-validation.md and
-docs/data/c17_split.csv.
+galleries), the frozen predictions of model M (to rank the example slides), each arm's frozen runs/<arm>/
+thresholds.json (the fold models' operating points, SAP §6.5), docs/data-validation.md and docs/data/c17_split.csv.
 It computes no statistic: every number is copied from a result file, with its 95 % interval, n, and the dagger where
 the interval is flagged (SAP §4.1). A section whose input is missing is left out with the reason "not run".
 
@@ -24,8 +24,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import evaluate
-from .config import ERROR_CATEGORIES, H1_ANCHOR, H2_ANCHOR, H2_CENTRES, N_BOOT, Paths
+from . import evaluate, mil
+from .config import (
+    DELETION_RATIO_MIN_RANDOM,
+    ERROR_CATEGORIES,
+    H1_ANCHOR,
+    H2_ANCHOR,
+    H2_CENTRES,
+    N_BOOT,
+    NOT_EXHAUSTIVELY_ANNOTATED,
+    Paths,
+)
 
 DPI = 150
 STAGES = evaluate.STAGES
@@ -40,6 +49,31 @@ SET_LABEL = {"c16-test": "C16-test", "c17-held": "C17-held", "c17-h2": "C17-H2 (
 FONT = 8                  # the smallest text of any figure, in points
 CLUSTERS_PNG = "clusters.png"
 DEVIATION_1 = "§6.6 (2) and (3)"      # the SAP section of deviation 1 (Firth), the first row of deviations.csv
+# The deviations this report cites by number (docs/data/deviations.csv): a text each row's change contains, and the
+# number it has there; the report looks the row up in results.json and falls back to the number.
+DEVIATION_CITED = {"macenko": ("macenko_failed", 6), "adapt_failed": ("remaining adaptation slides", 7),
+                   "ratio": ("ratio top/random", 10), "bias": ("share of the output bias", 11),
+                   "test_114": ("test_114", 12)}
+STAT_NAMES = {"auc": "AUC", "sens_triage": "sensitivity at the triage threshold",
+              "spec_triage": "specificity at the triage threshold", "intercept": "calibration intercept",
+              "slope": "calibration slope", "brier": "Brier score"}      # evaluate.ADAPT_STATS, for readers
+STAGE_FIT = {"recalibrated": "recal.json (unadapted ensemble)", "fine-tuned": "ft_recal.json (fine-tuned ensemble)"}
+
+
+ANCHOR_SOURCE = "Ehteshami Bejnordi et al., JAMA 2017"
+BENCHMARK = "a benchmark, not a measurement in these hospitals (SAP §2.2)"
+
+
+def h1_anchor_text(a: str) -> str:
+    """The H1 anchor with its context: who measured it, on which slides, how (SAP §2.2)."""
+    return (f"{a}, the AUC of the best of the 11 pathologists reading under time pressure, measured on the CAMELYON16 "
+            f"test slides ({ANCHOR_SOURCE})")
+
+
+def h2_anchor_text(a: str, c17: bool = True) -> str:
+    """The H2 anchor with its context; beside CAMELYON17 results it is a benchmark, not a measurement there."""
+    return (f"{a}, the panel mean: the mean AUC of the 11 pathologists, measured on the CAMELYON16 test slides "
+            f"({ANCHOR_SOURCE})" + (f"; for the CAMELYON17 hospitals {BENCHMARK}" if c17 else ""))
 
 
 class NotRun(Exception):
@@ -179,11 +213,39 @@ class Ctx:
         return (f"† More than {share} of the bootstrap resamples were left out because the statistic was undefined in "
                 "them; the interval is flagged as unreliable (SAP §4.1).")
 
-    def csv(self, path: Path) -> list[dict]:
+    def csv(self, path: Path, need: Sequence[str] = ()) -> list[dict]:
+        """The rows of a CSV; NotRun if it is missing, Unreadable (naming the file) if it lacks a column of need."""
+        rel = path.relative_to(self.paths.root).as_posix()
         if not path.is_file():
-            raise NotRun(f"{path.relative_to(self.paths.root).as_posix()} is missing")
+            raise NotRun(f"{rel} is missing")
         with open(path, newline="") as f:
-            return list(csv.DictReader(f))
+            reader = csv.DictReader(f)
+            if missing := [c for c in need if c not in (reader.fieldnames or [])]:
+                raise Unreadable(f"{rel} lacks {missing[0]}")
+            return list(reader)
+
+    def thresholds(self, arm: str) -> dict:
+        """runs/<arm>/thresholds.json; NotRun if it is missing."""
+        p = self.paths.runs / arm / "thresholds.json"
+        if not p.is_file():
+            raise NotRun(f"runs/{arm}/thresholds.json is missing")
+        try:
+            d = json.loads(p.read_text())
+        except ValueError:
+            raise Unreadable(f"runs/{arm}/thresholds.json is not valid JSON") from None
+        if not isinstance(d, dict):
+            raise Unreadable(f"runs/{arm}/thresholds.json is not a JSON object")
+        return d
+
+    def deviation(self, key: str) -> int:
+        """The number of a deviation this report cites (DEVIATION_CITED), as results.json lists the deviations."""
+        needle, default = DEVIATION_CITED[key]
+        devs = _g(self.results, "deviations")
+        if isinstance(devs, list):
+            for i, d in enumerate(devs):
+                if isinstance(d, dict) and needle in str(d.get("change", "")):
+                    return i + 1
+        return default
 
     def explain_json(self) -> dict:
         p = self.explain / "explain.json"
@@ -221,10 +283,18 @@ def _save(fig, path: Path) -> None:
     fig.savefig(path, dpi=DPI)
 
 
-def _anchor_text(ax) -> None:
-    ax.text(0.97, 0.04, f"Reference AUCs (SAP §2.2), 11 pathologists:\nbest {H1_ANCHOR:.3f} (H1 anchor), "
-                        f"mean {H2_ANCHOR:.3f} (H2 anchor)", transform=ax.transAxes, ha="right", va="bottom",
-            fontsize=FONT, bbox={"boxstyle": "round", "facecolor": "white", "edgecolor": "0.7"})
+def anchor_lines(c17: bool) -> str:
+    """The reference AUCs of a ROC figure, with their context (SAP §2.2)."""
+    text = (f"Reference AUCs (SAP §2.2), measured on the CAMELYON16 test slides\n({ANCHOR_SOURCE}): "
+            f"{H1_ANCHOR:.3f}, the best of 11 pathologists\nunder time pressure (H1 anchor); {H2_ANCHOR:.3f}, the "
+            "panel mean (H2 anchor).")
+    return text + ("\nOn CAMELYON17 they are a benchmark, not a measurement in these hospitals." if c17 else "")
+
+
+def _anchor_text(ax, c17: bool = False) -> None:
+    """The anchors, under the axes (below the x label), so they never cover a curve or the legend."""
+    ax.text(0.0, -0.13, anchor_lines(c17), transform=ax.transAxes, ha="left", va="top", fontsize=FONT,
+            linespacing=1.3)
 
 
 def marks_flags(fn):
@@ -233,10 +303,21 @@ def marks_flags(fn):
     return fn
 
 
+def reads(source: str):
+    """The input a figure builder reads; a figure that cannot be drawn from it names it (_figure_line)."""
+    def mark(fn):
+        fn.source = source
+        return fn
+    return mark
+
+
 def _flag_handle(ctx: Ctx, marker: str = ""):
     from matplotlib.lines import Line2D
 
     return Line2D([], [], color="C0", lw=0, marker=marker, ms=4, label=ctx.flag_short)
+
+
+ROC_COLUMNS = ("arm", "stage", "set", "level", "fpr", "tpr")
 
 
 def _roc_points(rows: list[dict], arm: str, stage: str, set_name: str, level: str = "slide"):
@@ -245,8 +326,8 @@ def _roc_points(rows: list[dict], arm: str, stage: str, set_name: str, level: st
     return ([p[0] for p in pts], [p[1] for p in pts]) if pts else None
 
 
-def _roc_axes(title: str):
-    fig = _fig(5.2, 5.2)
+def _roc_axes(title: str, c17: bool = False):
+    fig = _fig(5.2, 6.3 if c17 else 6.1)
     ax = fig.subplots()
     ax.plot([0, 1], [0, 1], color="0.7", lw=0.8, ls="--")
     ax.set(xlim=(0, 1), ylim=(0, 1), xlabel="1 - specificity", ylabel="sensitivity", title=title)
@@ -255,8 +336,9 @@ def _roc_axes(title: str):
 
 
 @marks_flags
+@reads("runs/results/results.json")
 def fig_roc_c16(ctx: Ctx, path: Path) -> None:
-    res, rows = ctx.need_results(), ctx.csv(ctx.tables / "roc_curves.csv")
+    res, rows = ctx.need_results(), ctx.csv(ctx.tables / "roc_curves.csv", ROC_COLUMNS)
     pts = _roc_points(rows, MAIN, "unadapted", "c16-test")
     if pts is None:
         raise NotRun("roc_curves.csv has no curve of M on C16-test")
@@ -267,35 +349,38 @@ def fig_roc_c16(ctx: Ctx, path: Path) -> None:
     handles, labels = ax.get_legend_handles_labels()
     if "†" in labels[-1]:
         handles.append(_flag_handle(ctx))
-    ax.legend(handles=handles, loc="lower right", fontsize=FONT, bbox_to_anchor=(1.0, 0.16))
+    ax.legend(handles=handles, loc="lower right", fontsize=FONT)
     _save(fig, path)
 
 
 @marks_flags
+@reads("runs/results/results.json")
 def fig_roc_c17(ctx: Ctx, path: Path) -> None:
-    res, rows = ctx.need_results(), ctx.csv(ctx.tables / "roc_curves.csv")
+    res, rows = ctx.need_results(), ctx.csv(ctx.tables / "roc_curves.csv", ROC_COLUMNS)
     pts = _roc_points(rows, MAIN, "unadapted", "c17-h2")
     if pts is None:
         raise NotRun("roc_curves.csv has no curve of M on C17-H2")
     sl = _g(res, "slide_level", MAIN, "unadapted") or {}
-    fig, ax = _roc_axes("Model M on C17-H2 (unadapted)")
+    fig, ax = _roc_axes("Model M on C17-H2 (unadapted)", c17=True)
     for c in H2_CENTRES:
         p = _roc_points(rows, MAIN, "unadapted", f"c17-held-centre{c}")
         if p is not None:
             ax.plot(*p, lw=0.9, alpha=0.5, label=f"centre {c}: AUC {est(_g(sl, f'c17-held-centre{c}', 'auc'))}")
     e = sl.get("c17-h2") or {}
     ax.plot(*pts, color="C0", lw=1.8, label=f"C17-H2: AUC {est(e.get('auc'))}, n = {e.get('n')}")
-    _anchor_text(ax)
+    _anchor_text(ax, c17=True)
     handles, labels = ax.get_legend_handles_labels()
     if any("†" in lb for lb in labels):
         handles.append(_flag_handle(ctx))
-    ax.legend(handles=handles, loc="lower right", fontsize=FONT, bbox_to_anchor=(1.0, 0.16))
+    ax.legend(handles=handles, loc="lower right", fontsize=FONT)
     _save(fig, path)
 
 
 @marks_flags
+@reads("runs/results/tables/calibration_curves.csv")
 def fig_calibration(ctx: Ctx, path: Path) -> None:
-    rows = ctx.csv(ctx.tables / "calibration_curves.csv")
+    rows = ctx.csv(ctx.tables / "calibration_curves.csv", ("arm", "stage", "set", "p", "observed", "lo", "hi",
+                                                            "flagged"))
     fig = _fig(5.6, 5.2)
     ax = fig.subplots()
     ax.plot([0, 1], [0, 1], color="0.6", lw=0.8, ls="--", label="ideal")
@@ -343,7 +428,16 @@ def _forest(ax, rows: Sequence[tuple[str, dict | None]], xlabel: str, ref: float
         ax.axvline(ref, color="0.5", lw=0.8, ls="--")
 
 
+def stat_name(stat: str) -> str:
+    return STAT_NAMES.get(stat, stat)
+
+
+def _title(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
 @marks_flags
+@reads("runs/results/results.json")
 def fig_forest_adaptation(ctx: Ctx, path: Path) -> None:
     ad = _g(ctx.need_results(), "adaptation", MAIN)
     if not ad:
@@ -353,12 +447,13 @@ def fig_forest_adaptation(ctx: Ctx, path: Path) -> None:
     for ax, stat in zip(axes.ravel(), evaluate.ADAPT_STATS, strict=True):
         rows = [(f"{pair.replace(' minus ', ' - ')}, {set_label(s)}", _g(ad, pair, s, stat))
                 for pair in (f"{a} minus {b}" for a, b in evaluate.ADAPT_PAIRS) for s in ("c17-held", "c17-h2")]
-        _forest(ax, rows, f"difference in {stat}", ref=0.0, flag_label=ctx.flag_short)
-        ax.set_title(stat, fontsize=FONT + 1)
+        _forest(ax, rows, f"difference in the {stat_name(stat)}", ref=0.0, flag_label=ctx.flag_short)
+        ax.set_title(_title(stat_name(stat)), fontsize=FONT + 1)
     _save(fig, path)
 
 
 @marks_flags
+@reads("runs/results/results.json")
 def fig_forest_arms(ctx: Ctx, path: Path) -> None:
     arms = ctx.need_results()["arms"]
     if not arms:
@@ -373,6 +468,7 @@ def fig_forest_arms(ctx: Ctx, path: Path) -> None:
 
 
 @marks_flags
+@reads("runs/results/results.json")
 def fig_forest_hospitals(ctx: Ctx, path: Path) -> None:
     res = ctx.need_results()
     rows = [(f"C17 centre {c}", _g(res, "slide_level", MAIN, "unadapted", f"c17-held-centre{c}", "auc"))
@@ -388,6 +484,7 @@ def fig_forest_hospitals(ctx: Ctx, path: Path) -> None:
     _save(fig, path)
 
 
+@reads("runs/explain/explain.json")
 def fig_deletion(ctx: Ctx, path: Path) -> None:
     cond = _g(ctx.explain_json(), "deletion", "conditions")
     done = {k: v for k, v in (cond or {}).items() if _num(v.get("median_top_drop")) is not None}
@@ -458,9 +555,12 @@ def _figure_line(ctx: Ctx, name: str, caption: str, builder: Callable[[Ctx, Path
     except NotRun as e:
         (fig_dir / name).unlink(missing_ok=True)
         return [f"*Figure `{name}`: not run ({e}).*", ""]
+    except Unreadable as e:
+        (fig_dir / name).unlink(missing_ok=True)
+        return [f"*Figure `{name}`: Unreadable: {e}.*", ""]
     except SHAPE_ERRORS as e:
         (fig_dir / name).unlink(missing_ok=True)
-        return [f"*Figure `{name}`: {unreadable('its input', e)}.*", ""]
+        return [f"*Figure `{name}`: {unreadable(getattr(builder, 'source', 'its input'), e)}.*", ""]
     notes.append(name)
     if getattr(builder, "marks_flags", False):
         caption += f". Flagged estimates are marked: {ctx.flag_short}"
@@ -483,17 +583,63 @@ def sec_flow(ctx: Ctx) -> list[str]:
                     "without a scored node"], rows)
     if (n := counts.get("c17-excluded-patients")) is not None:
         lines += [f"CAMELYON17 patients excluded from the held-out set (near-duplicates, SAP §5.5): {n}.", ""]
+    lines += guarded("runs/results/results.json (technical_failures)", lambda: _failure_lines(ctx))
+    lines += guarded("runs/results/results.json (macenko_fallback)", lambda: _fallback_lines(ctx))
     lines += _validation_lines(ctx)
     return lines
 
 
+def _failure_lines(ctx: Ctx) -> list[str]:
+    """The technical failures per set, by the stage at which the extraction recorded them (SAP §5.6)."""
+    tf = ctx.need_results()["technical_failures"]
+    if not isinstance(tf, dict) or not tf:
+        raise Unreadable("runs/results/results.json lacks technical_failures")
+    stages = sorted({st for c in tf.values() for st in c["failed_by_stage"]})
+    rows = [[set_label(s) if s != "c17-adapt" else "C17-adapt (adaptation only)", c["slides"], c["scored"],
+             c["failed"], *(c["failed_by_stage"].get(st, 0) for st in stages)] for s, c in tf.items()]
+    return ["**Technical failures by stage** (`technical_failures` in results.json; a slide is a failure only if the "
+            "extraction recorded it, at download or at extraction; SAP §5.6):", "",
+            *table(["set", "slides", "scored", "failed", *(f"failed at {st}" for st in stages)], rows)]
+
+
+def _fallback_lines(ctx: Ctx) -> list[str]:
+    """The Macenko fallback per arm and set (deviations entry 6): slides an arm on Macenko features scored raw."""
+    fb = ctx.need_results()["macenko_fallback"]
+    if not isinstance(fb, dict) or not fb:
+        raise Unreadable("runs/results/results.json lacks macenko_fallback")
+    mac = [a for a in fb if a in mil.ARMS and mil.ARMS[a].infer_feature == mil.MACENKO_FEATURE]
+    shown = [a for a in fb if a in mac or any(fb[a].values())]
+    sets = list(dict.fromkeys(s for a in shown for s in fb[a]))
+    n = ctx.deviation("macenko")
+    lines = [f"**Macenko fallback** (deviations entry {n}): slides whose Macenko stain estimate failed, scored on raw "
+             "Phikon-v2 features by the arm that otherwise uses Macenko features. The other arms use no Macenko "
+             "features" + (" and have none." if set(shown) == set(mac) else "."), ""]
+    return lines + table(["arm", *(set_label(s) if s != "c17-adapt" else "C17-adapt" for s in sets)],
+                         [[a, *(fb[a].get(s, "–") for s in sets)] for a in shown])
+
+
 def _validation_lines(ctx: Ctx) -> list[str]:
+    """The counts of docs/data-validation.md that the flow needs, each with the table that follows it there."""
     p = ctx.paths.root / "docs" / "data-validation.md"
     if not p.is_file():
         return ["Data validation: not run (docs/data-validation.md is missing).", ""]
-    keep = [ln for ln in p.read_text().splitlines()
-            if ln.startswith(("CAMELYON16, ", "The owner's verdicts", "Patients excluded from"))]
-    return [*(f"- {ln}" for ln in keep), "", "The checks are in `docs/data-validation.md`.", ""]
+    src = p.read_text().splitlines()
+    out: list[str] = []
+    for i, ln in enumerate(src):
+        if not ln.startswith(("CAMELYON16, ", "The owner's verdicts", "Patients excluded from")):
+            continue
+        out.append(f"- {ln}")
+        if ln.rstrip().endswith(":"):              # a heading of a table: copy the table with it
+            j = i + 1
+            while j < len(src) and not src[j].strip():
+                j += 1
+            block = []
+            while j < len(src) and src[j].startswith("|"):
+                block.append(src[j])
+                j += 1
+            if block:
+                out += ["", *(f"  {b}" for b in block), ""]
+    return [*out, "", "The checks are in `docs/data-validation.md`.", ""]
 
 
 def sec_characteristics(ctx: Ctx) -> list[str]:
@@ -555,20 +701,20 @@ def sec_hypotheses(ctx: Ctx, notes: list[str]) -> list[str]:
     a1, a2 = h1["anchor"], h2["anchor"]
     status = h2["status"]
     lines = [f"**H1: {'met' if met1 else 'not met'}.** The AUC of model M, unadapted, on C16-test is "
-             f"{est(h1['auc'])}, n = {n_text(h1)}; the rule is a lower 95 % bound above {a1:.3f}, the best "
-             f"pathologist under time pressure (SAP §4.2, §7.2).", ""]
+             f"{est(h1['auc'])}, n = {n_text(h1)}; the rule is a lower 95 % bound above "
+             f"{h1_anchor_text(f'{a1:.3f}')} (SAP §4.2, §7.2).", ""]
     if met1:
         met2 = h2.get("met")
         if not isinstance(met2, bool):
             raise KeyError("h2.met")
         h2_text = (f"**H2: {'met' if met2 else 'not met'}.** The AUC of model M, unadapted, on C17-H2 "
                    f"(centres {', '.join(map(str, h2['centres']))}) is {est(h2['auc'])}, n = {n_text(h2)} slides of "
-                   f"{h2['n_patients']} patients; the rule is a lower 95 % bound above {a2:.3f}, the mean of the "
-                   f"11 pathologists. Status in results.json: {status}.")
+                   f"{h2['n_patients']} patients; the rule is a lower 95 % bound above "
+                   f"{h2_anchor_text(f'{a2:.3f}')}. Status in results.json: {status}.")
     else:
         h2_text = (f"**H2: not tested (H1 not met); descriptive only.** The AUC of model M, unadapted, on C17-H2 is "
                    f"{est(h2['auc'])}, n = {n_text(h2)} slides of {h2['n_patients']} patients; no decision is "
-                   f"drawn against {a2:.3f} (SAP §4.2). Status in results.json: {status}.")
+                   f"drawn against {h2_anchor_text(f'{a2:.3f}')} (SAP §4.2). Status in results.json: {status}.")
     lines += [h2_text, ""]
     sb = h2["slide_bootstrap"]
     dl = h1["delong"]
@@ -580,14 +726,21 @@ def sec_hypotheses(ctx: Ctx, notes: list[str]) -> list[str]:
     lines += _figure_line(ctx, "roc_c16_test.png", "ROC of model M on C16-test", fig_roc_c16, notes)
     lines += _figure_line(ctx, "roc_c17_h2.png", "ROC of model M on C17-H2, with each hospital's curve", fig_roc_c17,
                           notes)
-    lines += [f"The reference AUCs are the two SAP anchors: {H1_ANCHOR:.3f}, the best pathologist, and "
-              f"{H2_ANCHOR:.3f}, the mean of the 11 pathologists (SAP §2.2). No individual pathologist is drawn.", ""]
+    lines += [f"The reference AUCs are the two SAP anchors, both measured on the CAMELYON16 test slides "
+              f"({ANCHOR_SOURCE}): {H1_ANCHOR:.3f}, the best of the 11 pathologists reading under time pressure, and "
+              f"{H2_ANCHOR:.3f}, the panel mean (SAP §2.2). Beside the CAMELYON17 results they are a benchmark, not a "
+              "measurement in these hospitals. No individual pathologist is drawn.", ""]
     return lines
+
+
+def thr(x) -> str:
+    """A threshold, to 4 significant digits (a probability threshold can sit close to 0 or 1)."""
+    return f"{x:.4g}" if _num(x) is not None else "n/a"
 
 
 def _thr(res: dict, stage: str) -> tuple[str, str]:
     t = _g(res, "thresholds", MAIN, stage) or {}
-    return (f"{t['triage']:.3f}" if "triage" in t else "n/a", f"{t['flagging']:.3f}" if "flagging" in t else "n/a")
+    return thr(t.get("triage")), thr(t.get("flagging"))
 
 
 def _m_rows(res: dict) -> list[tuple[str, str, str, dict]]:
@@ -596,16 +749,72 @@ def _m_rows(res: dict) -> list[tuple[str, str, str, dict]]:
     return [(s, st, f"{set_label(s)}, {st}", e) for s, st in out if (e := _g(res, "slide_level", MAIN, st, s))]
 
 
+def _provenance(ctx: Ctx, res: dict) -> str:
+    """Where each stage's thresholds come from (SAP §6.5, §6.6), with the slide counts the files record."""
+    try:
+        th = ctx.thresholds(MAIN)
+        train = f"the {int(th['n_pos']) + int(th['n_neg'])} CAMELYON16 training slides ({th['n_pos']} tumour, " \
+                f"{th['n_neg']} normal)"
+    except (NotRun, Unreadable, KeyError, TypeError, ValueError):
+        train = "the CAMELYON16 training slides"
+    n = _g(res, "recalibration", MAIN, "recalibrated", "n_used")
+    adapt = f"the {n} CAMELYON17 adaptation slides used" if isinstance(n, int) else "the CAMELYON17 adaptation slides"
+    return ("Model M. Each stage has its own pair of thresholds; a score at or above a threshold is positive. "
+            f"**Unadapted:** set on the out-of-fold scores of the fold models on {train} (SAP §6.5): triage is the "
+            "highest threshold at which at least 95 % of the training tumour slides are positive, flagging the lowest "
+            "at which at least 95 % of the normal training slides are negative. **Recalibrated:** the same two rules, "
+            f"re-derived on the recalibrated probabilities of {adapt} (SAP §6.6, 2). **Fine-tuned:** the same rules "
+            "on the fine-tuned and recalibrated probabilities of the same adaptation slides (SAP §6.6, 3). No "
+            "threshold was set on an evaluated slide. Exploratory (SAP §4.2).")
+
+
+def _per_fold(ctx: Ctx, arm: str) -> list[dict]:
+    pf = ctx.thresholds(arm).get("per_fold")
+    if not isinstance(pf, list) or not pf:
+        raise NotRun(f"runs/{arm}/thresholds.json has no per_fold")
+    return pf
+
+
+def _fold_lines(ctx: Ctx) -> list[str]:
+    """SAP §6.5: each fold model's sensitivity and specificity at the triage threshold, on its own out-of-fold
+    slides (runs/M/thresholds.json, per_fold)."""
+    rows = [[f["fold"], _f3(float(f["sensitivity"])), _f3(float(f["specificity"]))] for f in _per_fold(ctx, MAIN)]
+    return ["**The fold models at the triage threshold** (SAP §6.5): the thresholds come from single fold models but "
+            "are applied to the ensemble, so here is each fold model's sensitivity and specificity at the unadapted "
+            "triage threshold, on its own out-of-fold CAMELYON16 training slides (`runs/M/thresholds.json`, "
+            "`per_fold`; point estimates, no interval).", "",
+            *table(["fold", "sensitivity at triage", "specificity at triage"], rows)]
+
+
+def _fold_appendix(ctx: Ctx) -> list[str]:
+    arms = [a for a in mil.ARMS if a != MAIN]
+    folds: dict[str, list[dict] | str] = {}
+    for a in arms:
+        try:
+            folds[a] = _per_fold(ctx, a)
+        except NotRun as e:
+            folds[a] = f"Not run: {e}"
+    n = max((len(f) for f in folds.values() if isinstance(f, list)), default=0)
+    rows = [[a, f] + [""] * max(n - 1, 0) if isinstance(f, str) else
+            [a, *(f"{_f3(float(x['sensitivity']))} / {_f3(float(x['specificity']))}" for x in f)]
+            for a, f in folds.items()]
+    return ["**Appendix: the fold models of the other arms** (sensitivity / specificity at each arm's own unadapted "
+            "triage threshold, on the fold's out-of-fold slides; SAP §6.5):", "",
+            *table(["arm", *(f"fold {k}" for k in range(max(n, 1)))], rows)]
+
+
 def sec_operating(ctx: Ctx) -> list[str]:
     res = ctx.need_results()
     rows = [[label, *_thr(res, st), n_text(e), est(e.get("sens_triage")), est(e.get("spec_triage")),
              est(e.get("sens_flagging")), est(e.get("spec_flagging"))] for s, st, label, e in _m_rows(res)]
     if not rows:
         raise Unreadable("runs/results/results.json lacks slide-level results of M")
-    return ["Model M. Triage: the highest threshold with at least 95 % sensitivity; flagging: the lowest with at "
-            "least 95 % specificity on the adaptation data (SAP §6.5). Exploratory (SAP §4.2).", "",
-            *table(["set, stage", "triage threshold", "flagging threshold", "n", "sensitivity, triage",
-                    "specificity, triage", "sensitivity, flagging", "specificity, flagging"], rows)]
+    lines = [_provenance(ctx, res), "",
+             *table(["set, stage", "triage threshold", "flagging threshold", "n", "sensitivity, triage",
+                     "specificity, triage", "sensitivity, flagging", "specificity, flagging"], rows)]
+    lines += guarded("runs/M/thresholds.json", lambda: _fold_lines(ctx))
+    lines += guarded("runs/<arm>/thresholds.json", lambda: _fold_appendix(ctx))
+    return lines
 
 
 def sec_calibration(ctx: Ctx, notes: list[str]) -> list[str]:
@@ -650,11 +859,37 @@ def sec_hospital(ctx: Ctx, notes: list[str]) -> list[str]:
     if not rows:
         raise Unreadable("runs/results/results.json lacks per-hospital results")
     lines = ["Model M, unadapted, slide level at the triage threshold; the last column is the patient-level AUC "
-             "(CAMELYON17 only). The hospital numbers are the scanner-defined centres of the data (SAP §5.4).", "",
+             "(CAMELYON17 only). The centre numbers are the datasets' own centre indices. For CAMELYON17, their "
+             "mapping to hospitals follows the order of the dataset's README: an assumption, checked by the scanner "
+             "metadata for the two centres it can tell apart, 2 and 4 (SAP §3.2), and varied in sensitivity "
+             "analysis 5.", "",
              *table(["hospital", "n", "AUC", "sensitivity, triage", "specificity, triage", "patient level: n, AUC"],
                     rows)]
     lines += _figure_line(ctx, "forest_hospitals.png", "AUC of M per hospital", fig_forest_hospitals, notes)
     return lines
+
+
+def _recal_lines(ctx: Ctx) -> list[str]:
+    """The pooled recalibrations of every arm (SAP §6.6; `recalibration` in results.json): a, b, the method
+    (deviations entry 1), the slides used and left out (deviations entry 7), and the re-derived thresholds."""
+    rc = ctx.need_results()["recalibration"]
+    if not isinstance(rc, dict) or not rc:
+        raise Unreadable("runs/results/results.json lacks recalibration")
+    rows = []
+    for arm, fits in rc.items():
+        for stage, f in fits.items():
+            rows.append([arm, STAGE_FIT.get(stage, stage), f"{f['a']:.4g}", f"{f['b']:.4g}", f["method"],
+                         f.get("n_used", "n/a"), f.get("n_failed", "n/a"), thr(f.get("triage")),
+                         thr(f.get("flagging"))])
+    n = ctx.deviation("adapt_failed")
+    devs = _g(ctx.results, "deviations")
+    firth = deviation_one(devs if isinstance(devs, list) else []) + 1
+    return ["**The pooled recalibrations**, `sigmoid(a + b · logit)`, fitted on the CAMELYON17 adaptation slides "
+            "pooled across hospitals (SAP §6.6). *Used* and *left out* count the adaptation slides fitted and the "
+            f"technical failures left out (deviations entry {n}); the method is maximum likelihood (ml) or Firth's "
+            f"penalised likelihood (firth, deviations entry {firth}).", "",
+            *table(["arm", "fit", "a", "b", "method", "used", "left out", "triage threshold", "flagging threshold"],
+                   rows)]
 
 
 def _adapt_rows(ad: dict) -> list[list]:
@@ -672,9 +907,10 @@ def sec_adaptation(ctx: Ctx, notes: list[str]) -> list[str]:
     ad = res["adaptation"]
     if not _g(ad, MAIN):
         raise Unreadable("runs/results/results.json lacks adaptation of M")
-    head = ["step", "set", "n", *evaluate.ADAPT_STATS]
-    lines = ["Model M: paired differences between the stages (the later minus the earlier), on one set of resamples "
-             "(SAP §7.3, 5).", "", *table(head, _adapt_rows(ad[MAIN]))]
+    head = ["step", "set", "n", *(stat_name(k) for k in evaluate.ADAPT_STATS)]
+    lines = guarded("runs/results/results.json (recalibration)", lambda: _recal_lines(ctx))
+    lines += ["Model M: paired differences between the stages (the later minus the earlier), on one set of resamples "
+              "(SAP §7.3, 5).", "", *table(head, _adapt_rows(ad[MAIN]))]
     lines += _figure_line(ctx, "forest_adaptation.png", "Paired differences between the adaptation stages (M)",
                           fig_forest_adaptation, notes)
     others = [a for a in ad if a != MAIN]
@@ -755,7 +991,8 @@ def sec_sensitivity(ctx: Ctx) -> list[str]:
     lines += ["**3. DeLong and the slide bootstrap:** see the H1 and H2 table.", ""]
     # (4) worst case
     wc = res.get("worst_case")
-    lines += ["**4. Worst case** (technically failed slides count as misclassified, SAP §7.6)", ""]
+    lines += ["**4. Worst case** (technically failed slides count as misclassified, SAP §7.6). The anchors are those "
+              f"of H1 ({h1_anchor_text(f'{H1_ANCHOR:.3f}')}) and H2 ({h2_anchor_text(f'{H2_ANCHOR:.3f}')}).", ""]
     if isinstance(wc, str):
         lines += [f"{wc[:1].upper()}{wc[1:]}: the worst case equals the main analysis.", ""]
     elif isinstance(wc, dict):
@@ -773,7 +1010,8 @@ def sec_sensitivity(ctx: Ctx) -> list[str]:
         lines += ["Not run: results.json has no worst-case entry.", ""]
     # (5) hospital mapping
     hm = _g(res, "hospital_mapping", MAIN, "unadapted")
-    lines += ["**5. The hospital mapping** (H2 again with the other two assignments the scanner evidence allows)", ""]
+    lines += ["**5. The hospital mapping** (H2 again with the other two assignments the scanner evidence allows). "
+              f"The H2 anchor is {h2_anchor_text(f'{H2_ANCHOR:.3f}')}.", ""]
     lines += (table(["new hospitals", "n", "AUC", "lower bound above the H2 anchor"],
                     [[", ".join(map(str, e.get("centres", []))), n_text(e), est(e.get("auc")),
                       {True: "yes", False: "no"}.get(e.get("lo_above_h2_anchor"), "–")] for e in hm.values()])
@@ -781,7 +1019,8 @@ def sec_sensitivity(ctx: Ctx) -> list[str]:
     # (6) test_116
     t = res.get("test_116")
     lines += ["**6. H1 without test_116** (it shares a pathology case with a training slide, SAP §3.2)", ""]
-    lines += ([f"AUC {est(t['auc'])}, n = {n_text(t)}; lower bound above {H1_ANCHOR:.3f}: "
+    lines += ([f"AUC {est(t['auc'])}, n = {n_text(t)}; lower bound above {H1_ANCHOR:.3f} (the H1 anchor, the best of "
+               "the 11 pathologists under time pressure on the CAMELYON16 test slides): "
                f"{'yes' if t.get('lo_above_h1_anchor') else 'no'}.", ""] if t
               else ["Not run: results.json has no test_116 analysis.", ""])
     # ties
@@ -807,9 +1046,17 @@ def _read_review(ctx: Ctx) -> list[dict]:
 def sec_explain(ctx: Ctx, notes: list[str]) -> list[str]:
     ex = ctx.explain_json()           # a missing explain.json leaves the whole section out
     lines = ["Explanations are claims, so they are checked like claims (SAP §7.7). All on the CAMELYON16 test "
-             "slides, model M's ensemble.", ""]
+             "slides, model M's ensemble. A tile's contribution is its attention weight × (the output weights · the "
+             "tile's hidden vector + the output bias): each tile carries its attention share of the output bias "
+             f"(deviations entry {ctx.deviation('bias')}), so the contributions sum to the slide logit, also for the "
+             "logit-averaged ensemble (the mean over the fold models). The maps, the galleries, the deletion test and "
+             "the clusters rank tiles by it.", ""]
+    failed = ex.get("technical_failures")
+    if isinstance(failed, list):
+        lines += [f"C16-test slides left out as technical failures (no features, no prediction; SAP §5.6): "
+                  f"{len(failed)}" + (f" ({', '.join(failed)})" if failed else "") + ".", ""]
     parts: list[tuple[str, Callable[[], list[str]]]] = [
-        ("runs/explain/explain.json", lambda: _localisation_lines(ex)),
+        ("runs/explain/explain.json", lambda: _localisation_lines(ctx, ex)),
         ("runs/explain/explain.json", lambda: _deletion_lines(ctx, ex, notes)),
         ("runs/explain/error_review/error_review.csv", lambda: _error_lines(ctx, ex)),
         ("runs/explain/ (deletion.csv, error_review.csv, the predictions)", lambda: _examples_lines(ctx, notes)),
@@ -820,39 +1067,73 @@ def sec_explain(ctx: Ctx, notes: list[str]) -> list[str]:
     return lines
 
 
-def _localisation_lines(ex: dict) -> list[str]:
+def _f3n(x) -> str:
+    return _f3(float(x)) if _num(x) is not None else "n/a"
+
+
+def _localisation_lines(ctx: Ctx, ex: dict) -> list[str]:
     loc = ex["localisation"]
     lines = ["**Localisation.** Tile-level AUC of the contributions against the tumour annotation, per slide with a "
              "metastasis.", ""]
     if loc["n_scored"]:
-        lines += [f"{loc['n_scored']} of {loc['n_positive']} positive slides scored; median tile AUC "
-                  f"{loc['median']:.3f}, interquartile range {loc['q1']:.3f} to {loc['q3']:.3f}.", ""]
+        lines += [f"{loc['n_scored']} of {loc['n_positive']} positive slides in the median: median tile AUC "
+                  f"{_f3n(loc['median'])}, interquartile range {_f3n(loc['q1'])} to {_f3n(loc['q3'])}.", ""]
     else:
-        lines += [f"No positive slide was scored ({loc['n_positive']} positive slides).", ""]
+        lines += [f"No positive slide was scored for the median ({loc['n_positive']} positive slides).", ""]
     nt, am, ne = ex["no_tumour_tile"], ex["annotation_missing"], ex["not_exhaustively_annotated"]
     status = ex["annotation_http_status"]
+    bad = ex.get("annotation_unreadable") or loc.get("annotation_unreadable") or {}
+    tf = loc.get("technical_failure") or []
+    sep = loc.get("separate") or {}
+    n12 = ctx.deviation("test_114")
+    if list(ne) != list(NOT_EXHAUSTIVELY_ANNOTATED):
+        raise Unreadable(f"runs/explain/explain.json lists {list(ne)} as not exhaustively annotated, not "
+                         f"{list(NOT_EXHAUSTIVELY_ANNOTATED)} (deviations entry {n12}): run `cm explain-eval` again")
+    ne_text = "none" if not ne else "; ".join(
+        f"{s}: tile AUC {_f3n(sep[s])}, reported here and left out of the median and the interquartile range"
+        if s in sep else f"{s}: no localisation AUC (not a scored positive slide)" for s in ne)
     return [*lines, f"- slides with no tumour tile (no AUC): {len(nt)}" + (f" ({', '.join(nt)})" if nt else ""),
             f"- slides without an annotation: {len(am)}" + (f" ({_missing_text(am, status)})" if am else ""),
-            "- slides the dataset's notes list as not exhaustively annotated, reported separately: "
-            + (", ".join(ne) if ne else "none"), ""]
+            f"- slides whose annotation could not be read (skipped): {len(bad)}"
+            + (" (" + "; ".join(f"{s}: {r}" for s, r in bad.items()) + ")" if bad else ""),
+            f"- positive slides left out as technical failures: {len(tf)}" + (f" ({', '.join(tf)})" if tf else ""),
+            "- slides treated as not exhaustively annotated, reported separately (deviations entry "
+            f"{n12}: the challenge's lesion-level evaluation left test_114 out for that reason, although the data "
+            f"bucket's README lists no test slide): {ne_text}", ""]
+
+
+RATIO_NOT_DEFINED = "not defined (random drop ≈ 0)"
+
+
+def ratio_cell(v: dict, cutoff: float) -> str:
+    """The ratio top / random only where the median random drop exceeds the cutoff (deviations entry 10)."""
+    rand, ratio = _num(v.get("median_random_drop")), _num(v.get("ratio"))
+    if rand is None:
+        return "n/a"
+    if rand <= cutoff:
+        return RATIO_NOT_DEFINED
+    return f"{ratio:.2f}" if ratio is not None else "n/a"
 
 
 def _deletion_lines(ctx: Ctx, ex: dict, notes: list[str]) -> list[str]:
     dele = ex["deletion"]
+    cutoff = _num(dele.get("min_random_for_ratio"))
+    cutoff = DELETION_RATIO_MIN_RANDOM if cutoff is None else cutoff
     lines = ["**Deletion test.** The true-positive slides at the triage threshold; the drop in the ensemble logit "
-             "when the top tiles are removed, against the same number of random tiles (mean of 100 draws).", ""]
+             "when the top tiles are removed, against the same number of random tiles (mean of 100 draws). Per "
+             "number of tiles removed: the median drop for the top tiles, the median drop for random tiles and their "
+             "difference (top − random). Removing random low-contribution tiles barely moves the logit, so the "
+             f"random median sits near 0 with an unstable sign: the ratio top / random is given only where the "
+             f"median random drop exceeds {cutoff:g} in the logit, and is otherwise not defined (deviations entry "
+             f"{ctx.deviation('ratio')}). Every slide's values are in `runs/explain/deletion.csv`.", ""]
     cond = dele["conditions"]
     if not cond:
         return [*lines, "Not run: explain.json has no deletion result.", ""]
-
-    def three(x):
-        return f"{x:.3f}" if _num(x) is not None else "n/a"
-
     lines += [f"{dele['n_slides']} true-positive slides.", "",
               *table(["tiles removed", "slides", "skipped", "median drop, top", "median drop, random",
-                      "ratio top / random"],
-                     [[k, v["n_slides"], v["n_skipped"], three(v["median_top_drop"]), three(v["median_random_drop"]),
-                       f"{v['ratio']:.2f}" if _num(v["ratio"]) is not None else "n/a"] for k, v in cond.items()])]
+                      "difference (top − random)", "ratio top / random"],
+                     [[k, v["n_slides"], v["n_skipped"], _f3n(v["median_top_drop"]), _f3n(v["median_random_drop"]),
+                       _f3n(v.get("difference")), ratio_cell(v, cutoff)] for k, v in cond.items()])]
     return lines + _figure_line(ctx, "deletion.png", "Median logit drop, top tiles against random tiles",
                                 fig_deletion, notes)
 
@@ -918,13 +1199,16 @@ def sec_deviations(ctx: Ctx) -> list[str]:
     cols = ("date", "sap_section", "change", "reason", "decided_before", "consequence")
     lines += table(["#", *cols], [[i + 1, *(d.get(c, "") for c in cols)] for i, d in enumerate(devs)])
     if devs:
-        methods = res["recalibration_method"]
         lines += [f"**Deviation {deviation_one(devs) + 1} (Firth's penalised likelihood), per arm:**", ""]
-        for arm, m in methods.items():
-            fired = [st for st, how in m.items() if how == "firth"]
-            lines += [f"- {arm}: " + (f"triggered for the {', '.join(fired)} fit" if fired
-                                      else "not triggered (maximum likelihood for every fit)")
-                      + " (" + ", ".join(f"{st}: {how}" for st, how in m.items()) + ")"]
+        methods = res.get("recalibration_method")
+        if not isinstance(methods, dict) or not all(isinstance(m, dict) for m in methods.values()):
+            lines += ["Unreadable: runs/results/results.json lacks recalibration_method."]
+        else:
+            for arm, m in methods.items():
+                fired = [st for st, how in m.items() if how == "firth"]
+                lines += [f"- {arm}: " + (f"triggered for the {', '.join(fired)} fit" if fired
+                                          else "not triggered (maximum likelihood for every fit)")
+                          + " (" + ", ".join(f"{st}: {how}" for st, how in m.items()) + ")"]
         lines += [""]
     if ch := (res.get("changes_since_stamp") or "").strip():
         lines += ["**Changes since stamp 2** (code, `pyproject.toml` and `uv.lock` against the stamp's commit):", "",
@@ -954,11 +1238,65 @@ def sec_software(ctx: Ctx) -> list[str]:
     return [*lines, ""]
 
 
+def _estimates(node, path: tuple = ()):
+    """(path, summary) of every bootstrap summary in results.json: a dict with point, n_undefined and flagged."""
+    if isinstance(node, dict):
+        if {"point", "n_undefined", "flagged"} <= set(node):
+            yield path, node
+            return
+        for k, v in node.items():
+            yield from _estimates(v, (*path, str(k)))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from _estimates(v, (*path, str(i)))
+
+
+RESULT_PART = {"h1": "H1", "h2": "H2", "slide_level": "slide level", "patient_level": "patient level",
+               "adaptation": "adaptation, paired difference", "arms": "arms", "itc_positive_slide":
+               "ITC positive, slide level", "itc_positive_patient": "ITC positive, patient level",
+               "hospital_mapping": "hospital mapping", "per_hospital_recalibration": "per-hospital recalibration",
+               "test_116": "H1 without test_116", "worst_case": "worst case"}
+ESTIMATE_NAME = {**STAT_NAMES, "sens_flagging": "sensitivity at the flagging threshold",
+                 "spec_flagging": "specificity at the flagging threshold"}
+
+
+def _part_text(path: tuple) -> str:
+    """A results.json path, for readers: its part, then the arm, stage and set."""
+    if not path:
+        return "–"
+    head, *rest = path
+    return ", ".join([RESULT_PART.get(head, head), *(set_label(p) for p in rest)])
+
+
+def sec_resamples(ctx: Ctx) -> list[str]:
+    """SAP §4.1, §7.5: the resamples left out of each flagged estimate's interval, from results.json's n_undefined."""
+    res = ctx.need_results()
+    n_boot = res.get("n_boot")
+    every = [(p, e) for p, e in _estimates({k: v for k, v in res.items() if k not in ("stamp", "constants")})
+             if isinstance(e.get("n_undefined"), int)]
+    flagged = [(p, e) for p, e in every if e.get("flagged") is True]
+    some = [(p, e) for p, e in every if e["n_undefined"] > 0]
+    lines = [f"A bootstrap resample in which a statistic is undefined (for example a hospital resample without a "
+             f"positive slide) is left out of that statistic's interval; an interval is flagged (†) if more than "
+             f"{ctx.flag_share} of the {n_boot} resamples are left out (SAP §4.1, §7.5). Of {len(every)} intervals in "
+             f"results.json, {len(some)} have resamples left out and {len(flagged)} are flagged. Every interval's "
+             "count is the n_undefined column of `runs/results/tables/*.csv`.", ""]
+    if not flagged:
+        return [*lines, "No estimate is flagged." + (f" The most resamples left out of any interval: "
+                                                     f"{max(e['n_undefined'] for _, e in some)}." if some else ""), ""]
+    groups: dict[tuple, list[str]] = {}
+    for p, e in flagged:
+        groups.setdefault(p[:-1], []).append(f"{ESTIMATE_NAME.get(p[-1], p[-1])}: {e['n_undefined']}")
+    return [*lines, f"**Resamples left out, per flagged estimate** (of {n_boot}):", "",
+            *table(["analysis", "flagged estimates: resamples left out"],
+                   [[_part_text(k), "; ".join(v)] for k, v in groups.items()])]
+
+
 SECTION_FILE = {"Flow of slides and patients": "runs/results/results.json (counts)",
                 "Set characteristics": "runs/results/results.json (counts, sets)"}
 SECTION_FILE.update({t: "runs/results/results.json" for t in (
     "H1 and H2", "Operating points", "Calibration", "Patient level", "Per hospital", "Adaptation", "Arms",
-    "Tumour size", "Sensitivity analyses", "Deviations", "Software")})
+    "Tumour size", "Sensitivity analyses", "Deviations", "Software", "Resamples left out")})
 SECTION_FILE["Explainability"] = "runs/explain/explain.json"
 
 
@@ -982,6 +1320,7 @@ def build_document(ctx: Ctx, notes: list[str]) -> str:
         ("Explainability", lambda: sec_explain(ctx, notes)),
         ("Deviations", lambda: sec_deviations(ctx)),
         ("Software", lambda: sec_software(ctx)),
+        ("Resamples left out", lambda: sec_resamples(ctx)),
     ]
     doc = ["# Results", "",
            f"> **Do not edit.** Generated by `cm report` from `runs/results/results.json` (stamp-2 commit "
@@ -990,7 +1329,12 @@ def build_document(ctx: Ctx, notes: list[str]) -> str:
            "Every number is copied from a result file. Estimates are given as point (95 % CI), to 3 decimals, with n. "
            "Only H1 and H2 are decided, as a fixed sequence (SAP §4.2); every other result is descriptive and "
            "exploratory, with an unadjusted interval. The author is a physician, not a pathologist.", "",
-           ctx.flag_text, ""]
+           ctx.flag_text + " Section 15 gives the number of resamples left out for each flagged estimate.", "",
+           "**One seed.** Every model was trained with one master seed (1); multiple seeds are out of scope, so the "
+           "intervals do not include seed-to-seed variation (SAP §6.7).", "",
+           "**No demographics.** The public data carry no age, sex or other patient characteristics, so fairness "
+           "across patient groups cannot be assessed; the hospitals are the only groups compared (SAP §8, "
+           "TRIPOD+AI item 14).", ""]
     for k, (title, build) in enumerate(sections, 1):
         doc += [f"## {k}. {title}", ""]
         doc += guarded(SECTION_FILE.get(title, "results.json"), build)

@@ -16,7 +16,8 @@ from camelyon_mil.config import PHIKON_REVISION, Paths
 
 N_FOLDS = 3          # the real run has 5; three keep the test fast and prove the general case
 THRESH = {"triage": 0.31, "flagging": 0.77}
-RECAL = {"a": -0.42, "b": 1.37, "method": "logistic", "triage": 0.5, "flagging": 0.9}
+RECAL = {"a": -0.42, "b": 1.37, "method": "logistic", "triage": 0.5, "flagging": 0.9, "n_pos": 34, "n_neg": 90,
+         "n_used": 124, "n_failed": 1, "failed_by_stage": {"download": 0, "extract": 1}, "macenko_fallback": 0}
 ITC = {"n": 375, "n_pos": 172, "n_neg": 203, "auc": {"point": 0.8123, "lo": 0.7711, "hi": 0.8555, "n_undefined": 0,
                                                          "flagged": False}}
 GATE = {"stamp_commit": "c0ffee1234567890c0ffee1234567890c0ffee12", "stamp_created": "x", "code_changed": False,
@@ -48,9 +49,21 @@ def results_json(h1_met=True, h2_status="tested", h2_met=True):
     }
 
 
+def write_split(paths, per_centre=(5, 15), centres=range(5)):
+    """docs/data/c17_split.csv: per centre, per_centre[0] adaptation and per_centre[1] held-out patients."""
+    rows = ["patient_id,center,role,note"]
+    for c in centres:
+        for j in range(sum(per_centre)):
+            rows.append(f"patient_{c * 20 + j:03d},{c},{'adaptation' if j < per_centre[0] else 'held-out'},")
+    paths.docs_data.mkdir(parents=True, exist_ok=True)
+    (paths.docs_data / "c17_split.csv").write_text("\n".join(rows) + "\n")
+
+
 def make_root(tmp_path, results=None):
-    """A synthetic root: n fold models in runs/M (the real checkpoint format), thresholds, recal, optional results."""
+    """A synthetic root: n fold models in runs/M (the real checkpoint format), thresholds, recal, the CAMELYON17
+    split, optional results."""
     paths = Paths(tmp_path / "root")
+    write_split(paths)
     d = paths.runs / "M"
     d.mkdir(parents=True)
     for k in range(N_FOLDS):
@@ -162,8 +175,11 @@ def test_config_holds_the_architecture_encoder_tiles_thresholds_recalibration_an
     assert cfg["thresholds"]["triage"] == THRESH["triage"] and cfg["thresholds"]["flagging"] == THRESH["flagging"]
     assert "95 %" in cfg["thresholds"]["rule"]
     assert cfg["recalibration"] == {"a": RECAL["a"], "b": RECAL["b"], "method": "logistic", "optional": True,
-                                    "fitted_on": "125 CAMELYON17 adaptation slides (25 patients, centres 0–4)",
+                                    "fitted_on": "124 of the 125 CAMELYON17 adaptation slides (25 patients, centres "
+                                                 "0–4; 1 technical failure left out)",
+                                    "n_used": 124, "n_failed": 1,
                                     "thresholds": {"triage": 0.5, "flagging": 0.9, "rule": rc["thresholds"]["rule"]}}
+    assert cfg["thresholds"]["set_on"] == {"training_slides": 270, "tumour": 111, "normal": 159}
     assert cfg["stamp2_commit"] == GATE["stamp_commit"] and cfg["code_commit"] == "f01dc0de" * 5
     a = cfg["architecture"]
     assert (a["in_dim"], a["hidden_dim"], a["attention_dim"], a["dropout"]) == (1024, 512, 256, 0.25)
@@ -285,3 +301,55 @@ def test_a_checkpoint_without_a_code_commit_is_rejected(tmp_path, gate_ok, commi
     with pytest.raises(ValueError, match="code commit"):
         package.run(paths, tmp_path / "o")
     assert not (tmp_path / "o").exists()
+
+
+def test_the_recalibration_counts_come_from_recal_json_and_the_split(tmp_path, gate_ok):
+    paths = make_root(tmp_path, results_json())
+    rec = json.loads((paths.runs / "M" / "recal.json").read_text())
+    (paths.runs / "M" / "recal.json").write_text(json.dumps(rec | {"n_used": 60, "n_failed": 0}))
+    write_split(paths, per_centre=(4, 16), centres=(0, 2, 4))
+    out = package.run(paths, tmp_path / "o")
+    cfg = json.loads((out / "config.json").read_text())
+    assert cfg["recalibration"]["fitted_on"] == "60 CAMELYON17 adaptation slides (12 patients, centres 0, 2, 4)"
+    md = (out / "README.md").read_text()
+    assert "**Recalibration only:** 60 CAMELYON17 adaptation slides (12 patients, centres 0, 2, 4)." in md
+    assert "125" not in md and "25 patients" not in md
+    src = (out / "inference.py").read_text()
+    assert "125" not in src and 'config["recalibration"]["fitted_on"]' in src
+
+
+def test_a_recal_json_without_its_counts_is_refused(tmp_path, gate_ok):
+    paths = make_root(tmp_path, results_json())
+    rec = json.loads((paths.runs / "M" / "recal.json").read_text())
+    rec.pop("n_used")
+    (paths.runs / "M" / "recal.json").write_text(json.dumps(rec))
+    with pytest.raises(ValueError, match="recal.json records no n_used"):
+        package.run(paths, tmp_path / "o")
+    assert not (tmp_path / "o").exists()
+
+
+def test_the_card_says_the_test_slides_were_processed_with_their_labels_withheld(built):
+    _, out = built
+    md = (out / "README.md").read_text()
+    for claim in ("unopened", "unseen", "never seen"):
+        assert claim not in md.lower(), claim
+    assert ("Their slides were processed like the others (features extracted, thumbnails checked), but their labels "
+            "were withheld until the models and their predictions were frozen and time-stamped") in md
+
+
+def test_the_anchors_carry_their_source_and_the_h2_anchor_is_a_benchmark_for_camelyon17(built):
+    _, out = built
+    md = (out / "README.md").read_text()
+    h1 = next(ln for ln in md.splitlines() if ln.startswith("**H1"))
+    h2 = next(ln for ln in md.splitlines() if ln.startswith("**H2"))
+    assert "0.884, the AUC of the best of the 11 pathologists reading under time pressure, measured on the " \
+           "CAMELYON16 test slides (Ehteshami Bejnordi et al., JAMA 2017)" in h1
+    assert "0.810, the panel mean" in h2 and "measured on the CAMELYON16 test slides" in h2
+    assert "a benchmark, not a measurement in these hospitals (SAP §2.2)" in h2
+
+
+def test_the_card_defines_a_contribution_with_its_bias_share(built):
+    _, out = built
+    md = (out / "README.md").read_text()
+    assert "its attention weight × (the output weights · its hidden vector + the output bias)" in md
+    assert "attention share of the output bias" in md
