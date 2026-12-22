@@ -133,3 +133,35 @@ def test_c16_labels_and_centres(tmp_path):
         manifest.SlideRecord("p", "c17", "labelled", 2, "patient_004", "k/p", 1, "x", "")])
     assert mil.c16_train_labels(paths) == {"a": 0, "b": 1, "c": 1}
     assert mil.c16_train_centres(paths) == {"a": 0, "b": 1, "c": 1}
+
+
+def test_ensembles_restore_the_training_flag():
+    models = [_model(seed=s) for s in range(2)]
+    models[0].train()
+    h = torch.randn(4, 1024)
+    mil.ensemble_logit(models, h)
+    assert models[0].training and not models[1].training
+    mil.ensemble_contributions(models, h)
+    assert models[0].training and not models[1].training
+
+
+def test_xavier_weight_scale():
+    torch.manual_seed(0)
+    w = mil.ABMIL().fc[0].weight
+    expect = (2 / (1024 + 512)) ** 0.5
+    assert w.std().item() == pytest.approx(expect, rel=0.05)
+
+
+def test_dropout():
+    m = mil.ABMIL()
+    drops = [x for x in m.modules() if isinstance(x, torch.nn.Dropout)]
+    assert len(drops) == 3 and all(d.p == 0.25 for d in drops)
+    h = torch.randn(30, 1024)
+    m.eval()
+    assert torch.equal(m(h)[0], m(h)[0])
+    m.train()
+    torch.manual_seed(1)
+    a = m(h)[0]
+    torch.manual_seed(2)
+    b = m(h)[0]
+    assert a.item() != b.item()

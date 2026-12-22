@@ -5,6 +5,7 @@ exactly into per-tile contributions that sum to it (§7.7): each tile carries it
 """
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -73,18 +74,31 @@ class ABMIL(nn.Module):
         return w * (x @ self.classifier.weight.T).squeeze(-1) + w * self.classifier.bias
 
 
+@contextlib.contextmanager
+def _eval_mode(models: list[ABMIL]):
+    """Eval mode for the block; each model's earlier train/eval flag is restored after it."""
+    was = [m.training for m in models]
+    try:
+        for m in models:
+            m.eval()
+        yield
+    finally:
+        for m, t in zip(models, was, strict=True):
+            m.train(t)
+
+
 @torch.no_grad()
 def ensemble_logit(models: list[ABMIL], h: Tensor) -> Tensor:
-    for m in models:
-        m.eval()
-    return torch.stack([m(h)[0] for m in models]).mean(0)
+    h = h.float()
+    with _eval_mode(models):
+        return torch.stack([m(h)[0] for m in models]).mean(0)
 
 
 @torch.no_grad()
 def ensemble_contributions(models: list[ABMIL], h: Tensor) -> Tensor:
-    for m in models:
-        m.eval()
-    return torch.stack([m.contributions(h) for m in models]).mean(0)
+    h = h.float()
+    with _eval_mode(models):
+        return torch.stack([m.contributions(h) for m in models]).mean(0)
 
 
 class Bags:
@@ -106,7 +120,7 @@ class Bags:
         return self._data[feature][slide_id]
 
     def versions(self, arm: Arm, slide_id: str) -> int:
-        return 1 + 4 * ("phikon_hed" in arm.train_features)
+        return 1 + (4 if len(arm.train_features) > 1 else 0)
 
     def train_version(self, arm: Arm, slide_id: str, v: int) -> Tensor:
         """v = 0 the raw (first) feature, 1..4 the hed views."""
@@ -114,7 +128,7 @@ class Bags:
             raise IndexError(f"arm {arm.name} has {self.versions(arm, slide_id)} versions, not {v}")
         if v == 0:
             return self.get(arm.train_features[0], slide_id)
-        return self.get("phikon_hed", slide_id)[v - 1]
+        return self.get(arm.train_features[1], slide_id)[v - 1]
 
     def infer(self, arm: Arm, slide_id: str) -> Tensor:
         return self.get(arm.infer_feature, slide_id)
