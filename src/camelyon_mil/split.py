@@ -1,7 +1,8 @@
 """The CAMELYON17 patient split (spec §4.2): per centre, 5 patients for adaptation and 15 held out, stratified by
 node status (pN1mi or worse), with a fixed seed (config.SPLIT_SEED), drawn once.
 
-The one reader of data/sealed/c17_labels.csv before the evaluation. It writes:
+The one reader of data/sealed/c17_labels.csv that uses its labels before the evaluation (manifest.check_written also
+opens the file, for the class totals of the manifest check only, and passes on none). It writes:
 - docs/data/c17_split.csv: patient_id, center, role (adaptation, held-out, excluded), note. No label: the file is
   committed and stamped with the SAP (stamp 1) before any training. An existing file is never rewritten with another
   result (SplitError): the split is drawn once;

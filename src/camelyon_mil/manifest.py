@@ -2,8 +2,8 @@
 
 Test labels never enter the manifest or data/meta/. The CAMELYON16 reference file is read from
 data/sealed/raw/, and the test labels are written to data/sealed/ (read only by the evaluation, plan 3).
-CAMELYON17 labels go to data/sealed/c17_labels.csv, read only by the patient split (split.py),
-which passes on the adaptation patients' labels."""
+CAMELYON17 labels go to data/sealed/c17_labels.csv, used only by the patient split (split.py), which passes on the
+adaptation patients' labels; check_written also opens the file, for the class totals only."""
 from __future__ import annotations
 
 import csv
