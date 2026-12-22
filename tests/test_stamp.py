@@ -125,3 +125,52 @@ def test_the_cli_stamps_without_ots_and_verifies(repo, monkeypatch, capsys):
     (repo / "docs" / "SAP.md").write_text("changed")
     assert cli.main(["stamp-verify", "stamp1"]) == 1
     assert cli.main(["stamp", "stamp1", *FILES, "--no-ots"]) == 1         # never overwritten
+
+
+def _failing(exc):
+    def runner(cmd, **kw):
+        raise exc
+    return runner
+
+
+@pytest.mark.parametrize("exc", [
+    subprocess.CalledProcessError(1, ["ots", "stamp"]),
+    FileNotFoundError(2, "No such file or directory", "ots"),
+])
+def test_a_failed_ots_call_is_a_recoverable_stamp_error(repo, exc):
+    with pytest.raises(stamp.StampError) as info_:
+        stamp.create(repo, "stamp1", FILES, runner=_failing(exc))
+    message = str(info_.value)
+    manifest = repo / "stamps" / "stamp1" / "MANIFEST.txt"
+    assert "ots stamp" in message and str(manifest) in message
+    assert manifest.exists()
+    assert info_.value.__cause__ is exc
+
+
+def test_the_cli_reports_a_failed_ots_call_in_one_line(repo, monkeypatch, capsys):
+    monkeypatch.setenv("CM_ROOT", str(repo))
+    monkeypatch.setattr(stamp, "ots_command", lambda: ["/nonexistent/ots"])
+    assert cli.main(["stamp", "stamp1", *FILES]) == 1
+    err = capsys.readouterr().err
+    assert [line for line in err.splitlines() if line.startswith("cm stamp:")] == [
+        line for line in err.splitlines() if line]
+    assert len(err.splitlines()) == 1 and "ots stamp" in err
+    assert (repo / "stamps" / "stamp1" / "MANIFEST.txt").exists()
+
+
+def test_verify_refuses_a_manifest_entry_outside_the_repository(repo, tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret")
+    stamp.create(repo, "stamp1", FILES, run_ots=False)
+    manifest = repo / "stamps" / "stamp1" / "MANIFEST.txt"
+    manifest.write_text(manifest.read_text() + f"{'0' * 64}  ../outside.txt\n"
+                        + f"{'0' * 64}  {outside}\n")
+    assert stamp.verify(repo, "stamp1") == ["../outside.txt: outside the repository",
+                                            f"{outside}: outside the repository"]
+
+
+def test_a_path_with_a_newline_is_refused_before_anything_is_written(repo):
+    (repo / "docs" / "a\nb.txt").write_text("x")
+    with pytest.raises(stamp.StampError, match="newline"):
+        stamp.create(repo, "stamp1", [*FILES, "docs/a\nb.txt"], run_ots=False)
+    assert not (repo / "stamps").exists()

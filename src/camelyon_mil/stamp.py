@@ -80,6 +80,8 @@ def create(root: Path, name: str, files: list[Path | str], *, run_ots: bool = Tr
     rels = [_relative(root, f) for f in files]
     if len(set(rels)) != len(rels):
         raise StampError("a file is listed twice")
+    if bad := [r for r in rels if "\n" in r or "\r" in r]:
+        raise StampError(f"a path with a newline cannot be written to a manifest: {bad[0]!r}")
     untracked = [r for r in rels if not is_tracked(root, r)]
     when = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
     lines = [f"# stamp: {name}", f"# created: {when}", f"# git commit: {git_head(root)}",
@@ -90,10 +92,15 @@ def create(root: Path, name: str, files: list[Path | str], *, run_ots: bool = Tr
     manifest = d / "MANIFEST.txt"
     manifest.write_text("\n".join(lines) + "\n")
     if run_ots:
-        runner([*ots_command(), "stamp", str(manifest)], check=True)
+        cmd = [*ots_command(), "stamp", str(manifest)]
+        hint = f"the manifest stays: run `{' '.join(cmd)}` again by hand"
+        try:
+            runner(cmd, check=True)
+        except (subprocess.CalledProcessError, OSError) as e:
+            first = (str(e).splitlines() or [type(e).__name__])[0]
+            raise StampError(f"ots stamp {manifest} failed ({first}); {hint}") from e
         if not manifest.with_name(manifest.name + ".ots").exists():
-            raise StampError(f"ots wrote no proof next to {manifest}; the manifest stays: run "
-                             f"`{' '.join(ots_command())} stamp {manifest}` again by hand")
+            raise StampError(f"ots wrote no proof next to {manifest}; {hint}")
     return manifest
 
 
@@ -102,9 +109,12 @@ def verify(root: Path, name: str) -> list[str]:
     if not manifest.exists():
         raise StampError(f"no stamp {name}")
     problems = []
+    root_resolved = root.resolve()
     for hexd, rel in parse_manifest(manifest.read_text())[1]:
-        p = root / rel
-        if not p.is_file():
+        p = (root / rel).resolve()
+        if not p.is_relative_to(root_resolved):
+            problems.append(f"{rel}: outside the repository")
+        elif not p.is_file():
             problems.append(f"{rel}: missing")
         elif digest(p) != hexd:
             problems.append(f"{rel}: changed since the stamp")
