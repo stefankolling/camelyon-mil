@@ -16,6 +16,12 @@ from camelyon_mil import bucket, cli, config, extract, fetch, manifest, runner, 
 from camelyon_mil.features import FeatureSetError
 
 
+def test_the_overlap_help_describes_the_registration_score_not_hashes():
+    sub = next(a for a in cli.build_parser()._actions if getattr(a, "choices", None))
+    helps = {c.dest: c.help for c in sub._choices_actions}
+    assert "registration" in helps["qc-overlap"] and "hash" not in helps["qc-overlap"]
+
+
 def test_help_exits_cleanly(capsys):
     with pytest.raises(SystemExit) as e:
         cli.main(["--help"])

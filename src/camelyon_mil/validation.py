@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import math
+import re
 import statistics
 from collections import Counter
 from collections.abc import Callable
@@ -15,10 +16,10 @@ from pathlib import Path
 
 from .config import Paths
 from .features import FeatureSetError, feature_files
-from .gitinfo import git_head
+from .gitinfo import git_head, tracked_changes
 from .hospitals import FIELDS
 from .manifest import check_written
-from .overlap import FINE_UM_PER_PX, MIN_SCORE, REFINE_MIN
+from .overlap import FINE_UM_PER_PX, MIN_SCORE, REFINE_MIN, REFINE_TOP
 from .store import read_attrs
 
 C16_TEST_POSITIVE = 49     # CAMELYON16 test: 49 slides with metastases, 80 without (Ehteshami Bejnordi et al. 2017)
@@ -87,8 +88,10 @@ def _hospitals(paths: Paths) -> list[str]:
     cols = ["dataset", "center", "slides"] + [c for f in ("manufacturer", "mpp", "tile", "compression", "jpegtables")
                                                for c in (f, f + "_share")]
     full = [m for m in _rows(paths.qc / "hospital_matches.csv") or [] if int(m["fields_equal"]) == len(FIELDS)]
+    shown = [{k: (f"{100 * float(v):.0f} %" if k.endswith("_share") and v != "" else v) for k, v in c.items()}
+             for c in centres]
     out = ["Each centre's most common value per field, and the share of its slides that have it "
-           "(`data/qc/hospital_centres.csv`):", _table(centres, cols),
+           "(`data/qc/hospital_centres.csv`):", _table(shown, cols),
            f"CAMELYON17 centres equal to a CAMELYON16 centre on all {len(FIELDS)} fields: "
            + (", ".join(f"c17 {m['c17_center']} = c16 {m['c16_center']}" for m in full) or "none") + "."]
     decision = _rows(paths.docs_data / "hospital-mapping.csv")
@@ -103,10 +106,13 @@ def _hospitals(paths: Paths) -> list[str]:
 def _overlap(paths: Paths) -> list[str]:
     cands = _rows(paths.qc / "overlap_candidates.csv")
     if cands is None:
-        return [_not_run("cm probe --set c17", "cm qc-overlap")]
+        return [_not_run("cm probe --set c17", "cm qc-overlap"), _case_numbers(paths)]
     kinds = Counter(c["kind"] for c in cands)
-    out = [f"Candidate pairs (coarse registration score ≥ {REFINE_MIN} or among a slide's best 3, then band-passed "
-           f"score at {FINE_UM_PER_PX:g} µm/px ≥ {MIN_SCORE}): "
+    out = [f"Candidate pairs: a pair is re-scored if its coarse registration score is ≥ {REFINE_MIN:.2f}, or if it is "
+           f"among the {REFINE_TOP} best pairs of a CAMELYON17 slide (to CAMELYON16 slides, and to other patients' "
+           f"CAMELYON17 slides) or of a CAMELYON16 test slide (to CAMELYON16 training slides); it is a candidate if "
+           f"its band-passed score at {FINE_UM_PER_PX:g} µm/px ≥ {MIN_SCORE:.2f}. Pairs between two CAMELYON16 "
+           "training slides, or two test slides, are re-scored only above the coarse gate. Candidates: "
            + ", ".join(f"{k} {kinds[k]}" for k in ("c16-c17", "c17-c17", "c16-c16")) + "."]
     if nearest := _rows(paths.qc / "overlap_nearest.csv"):
         sc = [float(r["score_c16"]) for r in nearest if r["score_c16"] != ""]
@@ -124,7 +130,27 @@ def _overlap(paths: Paths) -> list[str]:
     if (split_rows := _rows(paths.docs_data / "c17_split.csv")) is not None:
         excluded = [r["patient_id"] for r in split_rows if r["role"] == "excluded"]
         out.append(f"Patients excluded from the held-out set: {', '.join(excluded) or 'none'}.")
+    out.append(_case_numbers(paths))
     return out
+
+
+def _case_numbers(paths: Paths) -> str:
+    """The case-number paragraph of check 4, from data/qc/case_counts.csv and case_numbers.csv (`cm qc-cases`)."""
+    counts, shared = _rows(paths.qc / "case_counts.csv"), _rows(paths.qc / "case_numbers.csv")
+    if counts is None or shared is None:
+        return "Pathology case numbers: " + _not_run("cm qc-cases") + "."
+    n = {r["measure"]: int(r["value"]) for r in counts}
+
+    def c16(what: str) -> int:
+        return n[f"{what} c16-train"] + n[f"{what} c16-test"]
+
+    sharing = ", ".join(f"{r['test_slide']} (with {r['shares_with'].replace(';', ', ')})" for r in shared) or "none"
+    return (f"Pathology case numbers (CAMELYON16 scanner metadata, `cm qc-cases`): {c16('with case')} of "
+            f"{c16('slides')} CAMELYON16 slides carry one; CAMELYON17: {n['with case c17']} of {n['slides c17']}. "
+            f"Cases repeated within train: {n['repeated c16-train']}; within test: {n['repeated c16-test']}; across "
+            f"train and test: {n['repeated train-test']}; across CAMELYON16 and CAMELYON17: {n['repeated c16-c17']}. "
+            f"CAMELYON16 test slides sharing a case with another slide: {sharing}"
+            + ("; handled in `docs/SAP.md` §7.4." if shared else "."))
 
 
 def _tissue(paths: Paths) -> list[str]:
@@ -133,12 +159,17 @@ def _tissue(paths: Paths) -> list[str]:
         out.append(_not_run("cm qc-tumour"))
     else:
         tot = {k: sum(int(r[k]) for r in cov)
-               for k in ("lesions", "lesions_missed", "lesions_unmeasured", "lesions_excluded")}
-        worst = min(cov, key=lambda r: float(r["pct_in_tiles"]))
-        out.append(f"Tumour coverage (`cm qc-tumour`, the gate): {tot['lesions']} lesions on {len(cov)} CAMELYON16 "
-                   f"train tumour slides; {tot['lesions_missed']} missed, {tot['lesions_unmeasured']} unmeasured, "
-                   f"{tot['lesions_excluded']} wholly inside exclusions. Least tumour area in kept tiles: "
-                   f"{float(worst['pct_in_tiles']):.1f} % ({worst['slide_id']}).")
+               for k in ("lesions", "lesions_missed", "lesions_unmeasured", "lesions_excluded",
+                         "lesions_excluded_missed")}
+        with_area = [r for r in cov if not math.isnan(float(r["pct_in_tiles"]))]      # no annotated area: "nan"
+        text = (f"Tumour coverage (`cm qc-tumour`, the gate): {tot['lesions']} lesions on {len(cov)} CAMELYON16 "
+                f"train tumour slides; {tot['lesions_missed']} missed, {tot['lesions_unmeasured']} unmeasured, "
+                f"{tot['lesions_excluded']} wholly inside exclusions ({tot['lesions_excluded_missed']} of them touched "
+                "by no kept tile).")
+        if with_area:
+            worst = min(with_area, key=lambda r: float(r["pct_in_tiles"]))
+            text += f" Least tumour area in kept tiles: {float(worst['pct_in_tiles']):.1f} % ({worst['slide_id']})."
+        out.append(text)
     if (dice := _rows(paths.qc / "tissue_dice.csv")) is None:
         out.append(_not_run("cm qc-tissue"))
     else:
@@ -161,6 +192,12 @@ def _tissue(paths: Paths) -> list[str]:
                                        "recall", "guard_recall"]))
         out.append("The decision for CAMELYON17: `docs/notes/tissue-mask.md`, *CAMELYON17: the tinted-glass "
                    "decision*.")
+    c16_sheet = [f"`data/qc/{p.name}`" for p in paths.qc.glob("contact_sheet_c16.png")]
+    c17_sheets = sorted(paths.qc.glob("contact_sheet_c17_*.png"),
+                        key=lambda p: int(re.search(r"_(\d+)\.png$", p.name).group(1)))
+    out.append("Contact sheets, the tissue-mask outline on each slide's image: CAMELYON16: "
+               + (", ".join(c16_sheet) or _not_run("cm qc-tissue")) + "; CAMELYON17: "
+               + (", ".join(f"`data/qc/{p.name}`" for p in c17_sheets) or _not_run("cm qc-contact --set c17")) + ".")
     return out
 
 
@@ -250,6 +287,12 @@ def build_report(paths: Paths) -> str:
         head = git_head(paths.root)
     except RuntimeError:
         head = "unknown (not a git repository)"
+    try:
+        dirty = [line for line in tracked_changes(paths.root) if line[3:] != "docs/data-validation.md"]
+    except RuntimeError:
+        dirty = []
+    if dirty:
+        head += f", with uncommitted changes to {len(dirty)} tracked files"
     parts = ["# Data validation",
              f"Generated by `cm data-report` on {datetime.now(UTC):%Y-%m-%d} at git commit {head}. Do not edit: "
              "rerun the checks and the command."]

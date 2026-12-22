@@ -54,7 +54,7 @@ def test_a_report_without_inputs_names_the_commands(tmp_path):
     text = validation.build_report(config.project_paths(tmp_path))
     assert text.startswith("# Data validation\n") and "not run yet: `cm metadata`" in text
     for cmd in ("cm probe --set c17", "cm qc-hospitals", "cm qc-overlap", "cm qc-glass", "cm qc-tumour",
-                "cm qc-tissue", "cm split"):
+                "cm qc-tissue", "cm split", "cm qc-cases", "cm qc-contact --set c17"):
         assert f"`{cmd}`" in text, cmd
 
 
@@ -121,3 +121,88 @@ def test_write_report(tmp_path):
     first, second = out.read_text().splitlines()[:2]
     assert out == tmp_path / "docs" / "data-validation.md" and first == "# Data validation"
     assert "`cm data-report`" in second and gitinfo.git_head(tmp_path) in second
+
+
+def _centres(paths, **share):
+    _csv(paths.qc / "hospital_centres.csv",
+         [{"dataset": "c16", "center": 0, "slides": 60, **dict.fromkeys(hospitals.FIELDS, "x"),
+           **{f + "_share": 1.0 for f in hospitals.FIELDS}, **share}])
+
+
+def test_the_hospital_shares_are_whole_percentages(tmp_path):
+    paths = config.project_paths(tmp_path)
+    _centres(paths, manufacturer_share=59 / 60, tile_share=0.5)
+    text = validation.build_report(paths)
+    assert "| 98 % |" in text and "| 50 % |" in text and "| 100 % |" in text and "0.98333" not in text
+
+
+def _coverage(paths, *rows):
+    base = {"mask_method": "m", "lesions": 2, "tumour_mm2": 1, "pct_in_mask": 100, "pct_in_tiles": 99.3,
+            "lesions_missed": 0, "lesions_unmeasured": 0, "lesions_excluded": 1, "lesions_excluded_missed": 1}
+    _csv(paths.qc / "tumour_coverage.csv", [{"slide_id": f"tumor_00{k}", **base, **r} for k, r in enumerate(rows, 1)])
+
+
+def test_the_tumour_coverage_skips_a_slide_without_annotated_area_and_reports_the_excluded_missed(tmp_path):
+    paths = config.project_paths(tmp_path)
+    _coverage(paths, {"pct_in_tiles": "nan"}, {"pct_in_tiles": 97.5}, {"pct_in_tiles": 99.0})
+    text = validation.build_report(paths)
+    assert "6 lesions on 3 CAMELYON16" in text
+    assert "3 wholly inside exclusions (3 of them touched by no kept tile)" in text
+    assert "Least tumour area in kept tiles: 97.5 % (tumor_002)" in text
+    _coverage(paths, {"pct_in_tiles": "nan"})
+    assert "Least tumour area" not in validation.build_report(paths)
+
+
+def test_the_header_flags_uncommitted_changes_to_tracked_files_but_not_the_reports_own(tmp_path):
+    _git(tmp_path, "init", "-q")
+    for name in ("a.txt", "docs/data-validation.md"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text("1")
+        _git(tmp_path, "add", name)
+    _git(tmp_path, "commit", "-qm", "x")
+    paths = config.project_paths(tmp_path)
+    assert "uncommitted" not in validation.build_report(paths)
+    (tmp_path / "docs" / "data-validation.md").write_text("2")
+    assert "uncommitted" not in validation.build_report(paths)
+    (tmp_path / "a.txt").write_text("2")
+    assert "at git commit " in (text := validation.build_report(paths))
+    assert ", with uncommitted changes to 1 tracked files. Do not edit" in text
+
+
+def test_the_overlap_text_states_the_constants_it_runs_with(tmp_path, monkeypatch):
+    paths = config.project_paths(tmp_path)
+    _csv(paths.qc / "overlap_candidates.csv", [{"kind": "c16-c17", "a": "a", "b": "b", "coarse": 0.9, "score": 0.9}])
+    monkeypatch.setattr(validation, "REFINE_TOP", 5)
+    monkeypatch.setattr(validation, "REFINE_MIN", 0.6)
+    monkeypatch.setattr(validation, "MIN_SCORE", 0.3)
+    text = validation.build_report(paths)
+    assert "coarse registration score is ≥ 0.60" in text and "among the 5 best pairs of a CAMELYON17 slide" in text
+    assert "CAMELYON16 test slide (to CAMELYON16 training slides)" in text and "score at 64 µm/px ≥ 0.30" in text
+    assert "perceptual" not in text and "best 3" not in text
+
+
+def test_the_case_number_paragraph_comes_from_the_files(tmp_path):
+    paths = config.project_paths(tmp_path)
+    _csv(paths.qc / "case_counts.csv", [{"measure": m, "value": v} for m, v in [
+        ("slides c16-train", 270), ("slides c16-test", 129), ("slides c17", 500), ("with case c16-train", 269),
+        ("with case c16-test", 129), ("with case c17", 0), ("repeated c16-train", 0), ("repeated c16-test", 0),
+        ("repeated train-test", 1), ("repeated c16-c17", 0), ("shared test", 1)]])
+    _csv(paths.qc / "case_numbers.csv", [{"test_slide": "test_116", "center": 1, "shares_with": "c16-train"}])
+    text = validation.build_report(paths)
+    assert ("398 of 399 CAMELYON16 slides carry one; CAMELYON17: 0 of 500. Cases repeated within train: 0; within "
+            "test: 0; across train and test: 1; across CAMELYON16 and CAMELYON17: 0. CAMELYON16 test slides sharing "
+            "a case with another slide: test_116 (with c16-train); handled in `docs/SAP.md` §7.4.") in text
+    assert "not run yet: `cm qc-cases`" not in text
+    (paths.qc / "case_numbers.csv").write_text("test_slide,center,shares_with\n")            # no test slide shares one
+    assert "with another slide: none." in validation.build_report(paths)
+
+
+def test_the_contact_sheets_present_are_listed(tmp_path):
+    paths = config.project_paths(tmp_path)
+    for name in ("contact_sheet_c16.png", "contact_sheet_c17_2.png", "contact_sheet_c17_10.png",
+                 "contact_sheet_c17_1.png"):
+        (paths.qc / name).parent.mkdir(parents=True, exist_ok=True)
+        (paths.qc / name).write_bytes(b"")
+    text = validation.build_report(paths)
+    assert ("CAMELYON16: `data/qc/contact_sheet_c16.png`; CAMELYON17: `data/qc/contact_sheet_c17_1.png`, "
+            "`data/qc/contact_sheet_c17_2.png`, `data/qc/contact_sheet_c17_10.png`.") in text

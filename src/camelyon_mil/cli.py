@@ -88,8 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "removes their JSON and npz first (--set c17)")
     sub.add_parser("qc-hospitals", help="check 3: the scanner signature of each centre, and which CAMELYON17 "
                                         "centres match a CAMELYON16 one (needs `cm probe` of both sets)")
-    sub.add_parser("qc-overlap", help="check 4: near-duplicate slides across CAMELYON16 and CAMELYON17 "
-                                      "(perceptual hashes; needs `cm probe --set c17`)")
+    sub.add_parser("qc-overlap", help="check 4: near-duplicate slides across CAMELYON16 and CAMELYON17, by a two-stage "
+                                      "registration score (coarse for every pair, band-passed for the best; needs "
+                                      "`cm probe --set c17`)")
     qc = sub.add_parser("qc-contact", help="check 5: contact sheets of the probe images with the tissue-mask outline "
                                            "(CAMELYON17: 100 slides a page, data/qc/contact_sheet_c17_<n>.png)")
     qc.add_argument("--set", choices=["c17"], required=True)
