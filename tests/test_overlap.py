@@ -20,52 +20,90 @@ def _layout(seed: int, h: int = 480, w: int = 720) -> np.ndarray:
     return img
 
 
-def _hashes(img):
-    return overlap.slide_hashes(img, tissue.tissue_mask(img))
+MPP = 64.0                                                       # the test layouts: 120 × 180 px signals
 
 
-def _distance(a, b) -> int:
-    return int(overlap.distances(_hashes(a)[None], _hashes(b)[None])[0, 0])
+def _signal(img, mpp=MPP):
+    return overlap.signal(img, mpp)
 
 
-def test_distances_take_the_smallest_over_the_second_slides_orientations():
-    a = np.zeros((1, 8, 64), bool)
-    b = np.ones((1, 8, 64), bool)
-    b[0, 5, :3] = False                                         # orientation 5 differs from a in 61 bits
-    assert overlap.distances(a, b).tolist() == [[61]]
-    assert overlap.distances(b, a).tolist() == [[64]]           # b's upright hash against all of a's
+def _jpeg(img, quality):
+    buf = io.BytesIO()
+    Image.fromarray(img).save(buf, "JPEG", quality=quality)
+    return np.asarray(Image.open(buf).convert("RGB"))
 
 
-@pytest.mark.parametrize("change", ["rot90", "rot270", "flip", "rescale", "jpeg"])
-def test_the_same_slide_rotated_mirrored_rescaled_or_recompressed_stays_close(change):
+def test_signal_is_zero_for_black_glass_and_grey_frames():
+    black = np.zeros((200, 300, 3), np.uint8)
+    glass = np.full((200, 300, 3), 255, np.uint8)
+    framed = glass.copy()
+    framed[:20] = 90                                              # a grey frame and black ink: no stain
+    framed[:, -20:] = 0
+    for img in (black, glass, framed):
+        s = _signal(img, 16.0)
+        assert s.ndim == 2 and s.dtype == np.float32 and not s.any()
+
+
+def test_signal_is_zero_on_beige_glass_and_positive_on_tissue():
+    beige = np.empty((200, 300, 3), np.uint8)
+    beige[:] = (235, 225, 205)
+    assert not _signal(beige, 16.0).any()
+    he = synthetic_he(200, 300, seed=1)
+    assert _signal(he, 16.0).max() > 0
+    tinted = np.clip(he.astype(int) - (20, 30, 50), 0, 255).astype(np.uint8)     # tinted glass, same tissue
+    assert _signal(tinted, 16.0).max() > 0
+
+
+def test_signal_shape_follows_the_physical_scale():
     img = _layout(1)
-    if change == "rot90":
-        other = np.rot90(img).copy()
-    elif change == "rot270":
-        other = np.rot90(img, 3).copy()
-    elif change == "flip":
-        other = np.fliplr(img).copy()
-    elif change == "rescale":
-        other = np.asarray(Image.fromarray(img).resize((576, 384), Image.BILINEAR))
-    else:
-        buf = io.BytesIO()
-        Image.fromarray(img).save(buf, "JPEG", quality=60)
-        other = np.asarray(Image.open(buf).convert("RGB"))
-    assert _distance(other, img) <= 4
+    a, b = _signal(img, 16.0), _signal(img, 15.56)
+    assert abs(a.shape[0] - b.shape[0]) <= 1 and abs(a.shape[1] - b.shape[1]) <= 1
 
 
-def test_different_slides_are_far_apart():
-    assert min(_distance(_layout(1), _layout(s)) for s in (2, 3, 4)) > overlap.MAX_DISTANCE
+def test_signal_is_cropped_to_the_stain_and_an_empty_one_is_4_by_4():
+    img = np.full((400, 600, 3), 255, np.uint8)
+    img[100:200, 300:500] = synthetic_he(100, 200, seed=3)
+    s = _signal(img, 16.0)
+    assert s.shape < (400 * 16 / overlap.UM_PER_PX, 600 * 16 / overlap.UM_PER_PX)     # smaller than the slide
+    assert s[0].any() and s[-1].any() and s[:, 0].any() and s[:, -1].any()           # tight on the stain
+    assert _signal(np.zeros((400, 600, 3), np.uint8), 16.0).shape == (4, 4)
 
 
-def test_prepared_crops_to_the_tissue_and_whitens_the_glass():
+@pytest.mark.parametrize("change", ["rot90", "rot270", "flip", "transpose"])
+def test_a_slide_against_its_rotated_or_flipped_copy_scores_high(change):
+    a = _signal(_layout(1))
     img = _layout(1)
-    mask = tissue.tissue_mask(img)
-    grey = overlap.prepared(img, mask)
-    ys, xs = np.nonzero(mask)
-    assert grey.shape == (ys.max() - ys.min() + 1, xs.max() - xs.min() + 1)
-    assert grey[~mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]].min() == 255
-    assert overlap.prepared(img, np.zeros_like(mask)).shape == img.shape[:2]     # no tissue: the whole image
+    other = {"rot90": np.rot90(img), "rot270": np.rot90(img, 3), "flip": np.fliplr(img),
+             "transpose": img.transpose(1, 0, 2)}[change].copy()
+    assert overlap.score(a, _signal(other)) >= 0.99
+
+
+def test_a_translated_copy_scores_high():
+    img = _layout(1)
+    moved = np.full((600, 900, 3), 255, np.uint8)
+    moved[60:60 + 480, 128:128 + 720] = img
+    assert overlap.score(_signal(img), _signal(moved)) >= 0.99
+
+
+def test_a_recoloured_and_recompressed_copy_scores_high():
+    img = _layout(1)
+    od = 255 - img.astype(np.float32)
+    od[..., 1] *= 1.1                                            # absorbance x 1.1 on one channel
+    other = _jpeg(np.clip(255 - od, 0, 255).astype(np.uint8), 75)
+    assert overlap.score(_signal(img), _signal(other)) >= 0.9
+
+
+def test_different_layouts_score_below_the_threshold():
+    a = _signal(_layout(1))
+    for s in (2, 3, 4):
+        assert overlap.score(a, _signal(_layout(s))) < overlap.MIN_SCORE
+
+
+def test_score_is_symmetric_and_zero_against_nothing():
+    a, b = _signal(_layout(1)), _signal(np.rot90(_layout(2)).copy())
+    assert overlap.score(a, b) == pytest.approx(overlap.score(b, a), abs=1e-6)
+    assert overlap.score(np.zeros((4, 4), np.float32), a) == 0.0
+    assert overlap.score(a, np.zeros((4, 4), np.float32)) == 0.0
 
 
 def test_run_finds_the_rotated_copy_and_only_it(tmp_path):
@@ -81,7 +119,7 @@ def test_run_finds_the_rotated_copy_and_only_it(tmp_path):
         store.write_slide(paths.features / "c16" / f"{sid}.h5", coords0=np.zeros((1, 2)), tile_size0=448.0,
                           mpp0=0.25, features={"phikon_raw": np.zeros((1, 1024))}, thumbnail=img,
                           tissue_mask=tissue.tissue_mask(img),
-                          attrs={"slide_id": sid, "mask_method": config.MASK_METHOD})
+                          attrs={"slide_id": sid, "mask_method": config.MASK_METHOD, "mask_mpp": MPP})
     out17 = paths.qc / "probe" / "c17"
     out17.mkdir(parents=True)
     c17 = {"patient_000_node_0": np.rot90(a).copy(), "patient_000_node_1": _layout(5),
@@ -89,18 +127,26 @@ def test_run_finds_the_rotated_copy_and_only_it(tmp_path):
     for sid, img in c17.items():
         np.savez_compressed(out17 / f"{sid}.npz", thumb=img, mask=tissue.tissue_mask(img))
         (out17 / f"{sid}.json").write_text(json.dumps({"probe_version": probe.PROBE_VERSION, "coarse": True,
-                                                       "thumb": True}))
+                                                       "thumb": True, "mask_mpp": MPP}))
     recs = [SlideRecord(s, "c16", "train", 0, s, f"k/{s}", 1, "", "") for s in ("tumor_001", "normal_001")]
     recs += [SlideRecord(s, "c17", "labelled", 0, s[:11], f"k/{s}", 1, "", "") for s in c17]
     manifest.write_records(paths.manifest, recs)
 
-    assert overlap.run(paths) == {"c16": 2, "c17": 3, "c17_missing": [], "candidates": 1}
+    s = overlap.run(paths)
+    assert {k: s[k] for k in ("c16", "c17", "c17_missing", "candidates")} == {
+        "c16": 2, "c17": 3, "c17_missing": [], "candidates": 1}
+    assert 0 < s["top_score_other"] < overlap.MIN_SCORE
     with open(paths.qc / "overlap_candidates.csv") as f:
         rows = list(csv.DictReader(f))
     assert [(r["kind"], r["a"], r["b"]) for r in rows] == [("c16-c17", "tumor_001", "patient_000_node_0")]
-    assert int(rows[0]["distance"]) <= 4
+    assert float(rows[0]["score"]) >= 0.99
     with open(paths.qc / "overlap_nearest.csv") as f:
-        assert len(list(csv.DictReader(f))) == 3
+        near = list(csv.DictReader(f))
+    assert len(near) == 3
+    assert list(near[0]) == ["c17_slide", "patient_id", "nearest_c16", "score_c16", "nearest_c17", "score_c17"]
+    n0 = next(r for r in near if r["c17_slide"] == "patient_000_node_0")
+    assert n0["nearest_c16"] == "tumor_001" and float(n0["score_c16"]) >= 0.99
+    assert n0["nearest_c17"] == "patient_001_node_0"             # not its own patient's node_1
     assert (paths.qc / "overlap_pairs.png").exists()
 
 
@@ -117,13 +163,13 @@ def _corpus(tmp_path, c16: dict, c17: dict, missing: tuple[str, ...] = ()):
         store.write_slide(paths.features / "c16" / f"{sid}.h5", coords0=np.zeros((1, 2)), tile_size0=448.0,
                           mpp0=0.25, features={"phikon_raw": np.zeros((1, 1024))}, thumbnail=img,
                           tissue_mask=tissue.tissue_mask(img),
-                          attrs={"slide_id": sid, "mask_method": config.MASK_METHOD})
+                          attrs={"slide_id": sid, "mask_method": config.MASK_METHOD, "mask_mpp": MPP})
     out17 = paths.qc / "probe" / "c17"
     out17.mkdir(parents=True)
     for sid, img in c17.items():
         np.savez_compressed(out17 / f"{sid}.npz", thumb=img, mask=tissue.tissue_mask(img))
         (out17 / f"{sid}.json").write_text(json.dumps({"probe_version": probe.PROBE_VERSION, "coarse": True,
-                                                       "thumb": True}))
+                                                       "thumb": True, "mask_mpp": MPP}))
     recs = [SlideRecord(s, "c16", "train", 0, s, f"k/{s}", 1, "", "") for s in c16]
     recs += [SlideRecord(s, "c17", "labelled", 0, s[:11], f"k/{s}", 1, "", "") for s in (*c17, *missing)]
     manifest.write_records(paths.manifest, recs)
@@ -141,7 +187,7 @@ def test_run_finds_a_c17_pair_across_two_patients(tmp_path):
     a = _layout(1)
     paths = _corpus(tmp_path, {"normal_001": _layout(2)},
                     {"patient_000_node_0": a, "patient_001_node_0": np.rot90(a).copy()})
-    assert overlap.run(paths)["candidates"] == 1
+    assert overlap.run(paths, jobs=2)["candidates"] == 1           # through the process pool
     assert _candidates(paths) == [("c17-c17", "patient_000_node_0", "patient_001_node_0")]
 
 
@@ -166,5 +212,5 @@ def test_run_lists_a_c17_slide_without_probe_image_as_missing_only(tmp_path):
     paths = _corpus(tmp_path, {"tumor_001": a},
                     {"patient_000_node_0": np.rot90(a).copy()}, missing=("patient_001_node_0",))
     s = overlap.run(paths)
-    assert s == {"c16": 1, "c17": 1, "c17_missing": ["patient_001_node_0"], "candidates": 1}
+    assert (s["c16"], s["c17"], s["c17_missing"], s["candidates"]) == (1, 1, ["patient_001_node_0"], 1)
     assert _candidates(paths) == [("c16-c17", "tumor_001", "patient_000_node_0")]

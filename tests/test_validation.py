@@ -6,6 +6,7 @@ import h5py
 import pytest
 
 from camelyon_mil import config, gitinfo, glass, hospitals, validation
+from camelyon_mil.overlap import MIN_SCORE
 
 GIT = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
        "-c", "core.hooksPath=/dev/null"]
@@ -69,14 +70,15 @@ def test_a_full_report_shows_each_checks_numbers(tmp_path):
     _csv(paths.docs_data / "hospital-mapping.csv",
          [{"dataset": "c17", "center": 3, "hospital": "Rijnstate", "in_c16": "no", "basis": "scanner"}])
     _csv(paths.qc / "overlap_candidates.csv", [{"kind": "c16-c17", "a": "normal_001", "b": "patient_060_node_1",
-                                                "distance": 3}])
+                                                "score": 0.93}])
     _csv(paths.qc / "overlap_nearest.csv",
-         [{"c17_slide": "patient_060_node_1", "patient_id": "patient_060", "nearest_c16": "normal_001", "distance": 3},
+         [{"c17_slide": "patient_060_node_1", "patient_id": "patient_060", "nearest_c16": "normal_001",
+           "score_c16": 0.93, "nearest_c17": "patient_061_node_0", "score_c17": 0.31},
           {"c17_slide": "patient_061_node_0", "patient_id": "patient_061", "nearest_c16": "normal_002",
-           "distance": 25}])
+           "score_c16": 0.41, "nearest_c17": "patient_060_node_1", "score_c17": 0.31}])
     _csv(paths.docs_data / "c17_duplicates.csv",
          [{"c17_slide": "patient_060_node_1", "patient_id": "patient_060", "other_slide": "normal_001",
-           "distance": 3, "decision": "duplicate", "note": ""}])
+           "score": 0.93, "decision": "duplicate", "note": ""}])
     _csv(paths.docs_data / "c17_split.csv",
          [{"patient_id": "patient_060", "center": 3, "role": "excluded", "note": "duplicate of normal_001"},
           {"patient_id": "patient_061", "center": 3, "role": "held-out", "note": ""}])
@@ -99,6 +101,8 @@ def test_a_full_report_shows_each_checks_numbers(tmp_path):
     text = validation.build_report(paths)
     assert "| range | no | 1 |" in text and "| whole | yes | 1 |" in text
     assert "Rijnstate" in text and "c16-c17 1" in text and "duplicates: 1" in text
+    assert f"registration score ≥ {MIN_SCORE}" in text
+    assert "best CAMELYON16 score: max 0.930, median 0.670, over 2 slides" in text
     assert "excluded from the held-out set: patient_060" in text
     assert "7 lesions" in text and "0 missed" in text and "dice median 0.800" in text
     assert "c16: 1 of 1 slides flagged" in text

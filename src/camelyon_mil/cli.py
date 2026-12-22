@@ -410,10 +410,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "qc-overlap":
-        from .overlap import MAX_DISTANCE, run
+        from .overlap import MIN_SCORE, run
         s = run(paths)
         print(f"compared {s['c16']} CAMELYON16 and {s['c17']} CAMELYON17 slides; "
-              f"{s['candidates']} candidate pairs at distance ≤ {MAX_DISTANCE} (of 64 bits)")
+              f"{s['candidates']} candidate pairs at score ≥ {MIN_SCORE}; highest other pair "
+              + (f"{s['top_score_other']:.3f}" if s["top_score_other"] is not None else "none"))
         if s["c17_missing"]:
             print(f"warning: {len(s['c17_missing'])} CAMELYON17 slides have no probe image: "
                   + ", ".join(s["c17_missing"][:20]) + (" …" if len(s["c17_missing"]) > 20 else ""))
