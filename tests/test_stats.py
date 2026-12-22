@@ -1,0 +1,256 @@
+import math
+
+import numpy as np
+import pytest
+from scipy.optimize import minimize_scalar
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+
+from camelyon_mil import stats
+
+
+def test_auc_matches_sklearn_with_ties():
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        y = rng.integers(0, 2, 60)
+        if y.min() == y.max():
+            y[0] = 1 - y[0]
+        s = np.round(rng.random(60) + 0.3 * y, 1)
+        assert stats.auc(y, s) == pytest.approx(roc_auc_score(y, s), abs=1e-12)
+
+
+def test_auc_nan_with_one_class():
+    assert math.isnan(stats.auc(np.zeros(5, int), np.arange(5.0)))
+    assert math.isnan(stats.auc(np.ones(5, int), np.arange(5.0)))
+
+
+def _delong_reference(y, s):
+    pos, neg = s[y == 1], s[y == 0]
+    m, n = len(pos), len(neg)
+
+    def psi(a, b):
+        return 1.0 if a > b else 0.5 if a == b else 0.0
+
+    v10 = np.array([np.mean([psi(p, q) for q in neg]) for p in pos])
+    v01 = np.array([np.mean([psi(p, q) for p in pos]) for q in neg])
+    theta = v10.mean()
+    var = np.var(v10, ddof=1) / m + np.var(v01, ddof=1) / n
+    return theta, var
+
+
+def test_delong_matches_reference_variance():
+    rng = np.random.default_rng(1)
+    for _ in range(5):
+        y = np.r_[np.ones(25, int), np.zeros(40, int)]
+        s = np.round(rng.normal(size=65) + 0.8 * y, 1)
+        theta, var = _delong_reference(y, s)
+        a, lo, hi = stats.delong(y, s)
+        assert a == pytest.approx(stats.auc(y, s), abs=1e-12)
+        assert a == pytest.approx(theta, abs=1e-12)
+        half = 1.959963984540054 * math.sqrt(var)
+        assert lo == pytest.approx(max(0.0, theta - half), abs=1e-12)
+        assert hi == pytest.approx(min(1.0, theta + half), abs=1e-12)
+        # variance itself, recovered from the unclipped interval width
+        assert stats._delong_variance(y, s) == pytest.approx(var, abs=1e-12)
+
+
+def test_delong_known_perfect_case():
+    y = np.array([0, 0, 0, 1, 1, 1])
+    s = np.array([0.1, 0.4, 0.35, 0.8, 0.7, 0.9])
+    assert stats.delong(y, s) == (1.0, 1.0, 1.0)
+
+
+def test_stratified_indices():
+    y = np.array([0] * 7 + [1] * 3)
+    idx = stats.stratified_indices(y, 20, seed=3)
+    assert idx.shape == (20, 10)
+    for row in idx:
+        assert (y[row] == 1).sum() == 3 and (y[row] == 0).sum() == 7
+    assert np.array_equal(idx, stats.stratified_indices(y, 20, seed=3))
+    assert not np.array_equal(idx, stats.stratified_indices(y, 20, seed=4))
+
+
+def _fixture_groups():
+    # 3 hospitals x 4 patients x 5 slides
+    groups, strata = [], []
+    for h in range(3):
+        for p in range(4):
+            groups += [f"h{h}p{p}"] * 5
+            strata += [f"h{h}"] * 5
+    return np.array(groups), np.array(strata)
+
+
+def test_cluster_indices_whole_groups_and_counts():
+    groups, strata = _fixture_groups()
+    sets = stats.cluster_indices(groups, strata, 10, seed=5)
+    assert len(sets) == 10
+    for idx in sets:
+        assert len(idx) == 60  # 12 groups x 5 slides
+        for h in range(3):
+            in_h = [i for i in idx if strata[i] == f"h{h}"]
+            assert len(in_h) == 20  # 4 groups drawn per stratum
+        # each drawn group appears as a whole (chunks of 5, ascending, one group each)
+        for c in range(0, 60, 5):
+            chunk = idx[c : c + 5]
+            assert len(set(groups[chunk])) == 1
+            assert list(chunk) == sorted(chunk)
+            assert len(set(chunk)) == 5
+
+
+def test_cluster_indices_deterministic():
+    groups, strata = _fixture_groups()
+    a = stats.cluster_indices(groups, strata, 8, seed=9)
+    b = stats.cluster_indices(groups, strata, 8, seed=9)
+    c = stats.cluster_indices(groups, strata, 8, seed=10)
+    assert all(np.array_equal(x, y) for x, y in zip(a, b, strict=True))
+    assert any(not np.array_equal(x, y) for x, y in zip(a, c, strict=True))
+
+
+def test_cluster_indices_patient_level_draws_same_patients():
+    groups, strata = _fixture_groups()
+    slide_sets = stats.cluster_indices(groups, strata, 12, seed=7)
+    pat_groups, first = np.unique(groups, return_index=True)
+    pat_strata = strata[first]
+    # one row per patient, in sorted-id order == the row order of np.unique
+    pat_sets = stats.cluster_indices(pat_groups, pat_strata, 12, seed=7)
+    for s_idx, p_idx in zip(slide_sets, pat_sets, strict=True):
+        slide_patients = [groups[i] for i in s_idx[::5]]
+        assert slide_patients == [pat_groups[i] for i in p_idx]
+
+
+def test_bootstrap_flags_and_percentiles():
+    sets = [np.array([i]) for i in range(1000)]
+    vals = np.arange(1000, dtype=float)
+
+    def make(bad):
+        def stat(v):
+            x = float(v[0])
+            return math.nan if x in bad else x
+
+        return stat
+
+    bad2 = set(range(0, 1000, 50))  # 20 of 1000 = 2 %
+    r = stats.bootstrap(make(bad2), sets, vals)
+    assert r.n_undefined == 20 and r.flagged
+    defined = np.array([v for v in vals if v not in bad2])
+    lo, hi = np.percentile(defined, [2.5, 97.5])
+    assert (r.lo, r.hi) == (pytest.approx(lo), pytest.approx(hi))
+
+    bad05 = set(range(0, 1000, 200))  # 5 of 1000 = 0.5 %
+    r = stats.bootstrap(make(bad05), sets, vals)
+    assert r.n_undefined == 5 and not r.flagged
+
+
+def test_bootstrap_point_is_full_data_statistic():
+    vals = np.arange(10.0)
+    sets = [np.array([0, 1, 2]), np.array([3, 4, 5])]
+    r = stats.bootstrap(lambda v: float(v.mean()), sets, vals)
+    assert r.point == pytest.approx(4.5)
+
+
+def test_triage_threshold_111_positives():
+    rng = np.random.default_rng(2)
+    pos = rng.permutation(111) / 111 + 0.5
+    neg = rng.random(200) * 0.4
+    y = np.r_[np.ones(111, int), np.zeros(200, int)]
+    p = np.r_[pos, neg]
+    t = stats.triage_threshold(y, p)
+    assert (pos >= t).sum() == 106
+    higher = np.sort(pos[pos > t])[0]
+    assert (pos >= higher).sum() == 105
+
+
+def test_triage_threshold_ties_and_34():
+    y = np.r_[np.ones(10, int), np.zeros(5, int)]
+    p = np.r_[[0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.5, 0.5], np.zeros(5)]
+    t = stats.triage_threshold(y, p)  # k = 10 -> 10th largest = 0.5; both tied count
+    assert t == 0.5 and (p[y == 1] >= t).sum() == 10
+    pos = np.arange(34) / 34.0
+    t = stats.triage_threshold(np.ones(34, int), pos)
+    assert (pos < t).sum() <= 1 and (pos >= t).sum() >= 33
+
+
+def test_flagging_threshold_159_negatives():
+    rng = np.random.default_rng(4)
+    neg = rng.permutation(159) / 159.0
+    y = np.r_[np.zeros(159, int), np.ones(20, int)]
+    p = np.r_[neg, rng.random(20)]
+    t = stats.flagging_threshold(y, p)
+    assert (neg < t).sum() >= 152
+    assert (neg < np.nextafter(t, -np.inf)).sum() == 151
+
+
+def test_sens_spec():
+    y = np.array([0, 0, 1, 1])
+    p = np.array([0.1, 0.6, 0.6, 0.9])
+    assert stats.sens_spec(y, p, 0.6) == (1.0, 0.5)
+    se, sp = stats.sens_spec(np.ones(3, int), np.arange(3.0), 1.0)
+    assert se == pytest.approx(2 / 3) and math.isnan(sp)
+
+
+def _logistic_draw(n, a, b, seed):
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=n)
+    y = (rng.random(n) < 1 / (1 + np.exp(-(a + b * x)))).astype(int)
+    return x, y
+
+
+def test_fit_logistic_recovers_truth_and_matches_sklearn():
+    x, y = _logistic_draw(2000, -0.5, 1.7, 11)
+    fit = stats.fit_logistic(x, y)
+    assert fit.converged and not fit.separated
+    assert abs(fit.intercept + 0.5) < 0.15 and abs(fit.slope - 1.7) < 0.15
+    lr = LogisticRegression(alpha=0.0, tol=1e-12, max_iter=1000).fit(x[:, None], y)
+    assert fit.intercept == pytest.approx(lr.intercept_[0], abs=1e-5)
+    assert fit.slope == pytest.approx(lr.coef_[0, 0], abs=1e-5)
+
+
+def test_fit_logistic_offset_matches_direct_maximisation():
+    x, y = _logistic_draw(500, -0.3, 1.0, 12)
+
+    def nll(a):
+        z = a + x
+        return float(np.sum(np.logaddexp(0, z) - y * z))
+
+    ref = minimize_scalar(nll, bracket=(-1, 1), tol=1e-12).x
+    fit = stats.fit_logistic(x, y, slope=False)
+    assert fit.slope == 1.0 and fit.converged
+    assert fit.intercept == pytest.approx(ref, abs=1e-6)
+    off = stats.fit_logistic(np.zeros_like(x), y, offset=x, slope=False)
+    assert off.intercept == pytest.approx(ref, abs=1e-6)
+
+
+def test_fit_logistic_separated():
+    x = np.array([-2.0, -1.0, 1.0, 2.0])
+    y = np.array([0, 0, 1, 1])
+    fit = stats.fit_logistic(x, y)
+    assert fit.separated and not fit.converged
+    assert math.isnan(fit.intercept) and math.isnan(fit.slope)
+    rev = stats.fit_logistic(x, 1 - y)
+    assert rev.separated
+
+
+def test_calibration_of_calibrated_draws():
+    rng = np.random.default_rng(13)
+    p = rng.uniform(0.02, 0.98, 20000)
+    y = (rng.random(20000) < p).astype(int)
+    c = stats.calibration(y, p)
+    assert abs(c["intercept"]) < 0.05
+    assert abs(c["slope"] - 1) < 0.05
+    assert c["brier"] == pytest.approx(np.mean(p * (1 - p)), abs=0.005)
+
+
+def test_lowess_curve_on_diagonal_and_nan_outside():
+    rng = np.random.default_rng(14)
+    p = rng.uniform(0.05, 0.95, 5000)
+    y = (rng.random(5000) < p).astype(int)
+    grid = np.linspace(0.1, 0.9, 9)
+    curve = stats.lowess_curve(y, p, grid)
+    assert np.all(np.abs(curve - grid) < 0.06)
+    out = stats.lowess_curve(y, p, np.array([0.0, 0.5, 1.0]))
+    assert math.isnan(out[0]) and math.isnan(out[2]) and not math.isnan(out[1])
+
+
+def test_logit_clips():
+    out = stats.logit(np.array([0.0, 0.5, 1.0]))
+    assert np.all(np.isfinite(out)) and out[1] == 0.0

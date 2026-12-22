@@ -1,0 +1,223 @@
+"""The SAP's statistics (§4.1, §6.5, §7.3): own code, tested against scikit-learn and against synthetic data
+with known values (spec §8)."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+import numpy as np
+from scipy import stats as _sps
+from statsmodels.nonparametric.smoothers_lowess import lowess
+
+
+@dataclass(frozen=True)
+class BootResult:
+    point: float  # stat on the full data
+    lo: float
+    hi: float
+    n_undefined: int  # resamples where stat was nan, left out
+    flagged: bool  # n_undefined / len(index_sets) > 0.01
+
+
+@dataclass(frozen=True)
+class LogisticFit:
+    intercept: float
+    slope: float  # 1.0 when slope=False (offset model)
+    converged: bool
+    separated: bool  # complete or quasi-complete separation: no finite maximum
+
+
+def _arrays(y, s) -> tuple[np.ndarray, np.ndarray]:
+    return np.asarray(y).astype(int), np.asarray(s, dtype=float)
+
+
+def auc(y: np.ndarray, s: np.ndarray) -> float:
+    """Mann-Whitney AUC, ties count 1/2; nan if a class is empty."""
+    y, s = _arrays(y, s)
+    n_pos = int((y == 1).sum())
+    n_neg = len(y) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return math.nan
+    ranks = _sps.rankdata(s)  # average ranks
+    return float((ranks[y == 1].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
+
+
+def _delong_components(y: np.ndarray, s: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+    """Sun & Xu (2014) fast DeLong: (auc, V10 per positive, V01 per negative)."""
+    pos, neg = s[y == 1], s[y == 0]
+    m, n = len(pos), len(neg)
+    tx, ty, tz = _sps.rankdata(pos), _sps.rankdata(neg), _sps.rankdata(np.r_[pos, neg])
+    v10 = (tz[:m] - tx) / n
+    v01 = 1.0 - (tz[m:] - ty) / m
+    return float(v10.mean()), v10, v01
+
+
+def _delong_variance(y, s) -> float:
+    y, s = _arrays(y, s)
+    _, v10, v01 = _delong_components(y, s)
+    if len(v10) < 2 or len(v01) < 2:
+        return math.nan
+    return float(np.var(v10, ddof=1) / len(v10) + np.var(v01, ddof=1) / len(v01))
+
+
+def delong(y, s, level: float = 0.95) -> tuple[float, float, float]:
+    """(auc, lo, hi): DeLong variance, normal CI clipped to [0, 1]."""
+    y, s = _arrays(y, s)
+    if (y == 1).sum() == 0 or (y == 0).sum() == 0:
+        return math.nan, math.nan, math.nan
+    theta, v10, v01 = _delong_components(y, s)
+    if len(v10) < 2 or len(v01) < 2:
+        return theta, math.nan, math.nan
+    var = np.var(v10, ddof=1) / len(v10) + np.var(v01, ddof=1) / len(v01)
+    half = float(_sps.norm.ppf(0.5 + level / 2)) * math.sqrt(max(float(var), 0.0))
+    return theta, max(0.0, theta - half), min(1.0, theta + half)
+
+
+def stratified_indices(y, n_boot: int, seed: int) -> np.ndarray:
+    """(n_boot, n): resample within each class; each row keeps the class counts."""
+    y = np.asarray(y)
+    rng = np.random.default_rng(seed)
+    classes = [np.flatnonzero(y == c) for c in np.unique(y)]
+    out = np.empty((n_boot, len(y)), dtype=np.int64)
+    for r in range(n_boot):
+        out[r] = np.concatenate([rng.choice(idx, size=len(idx), replace=True) for idx in classes])
+    return out
+
+
+def cluster_indices(groups, strata, n_boot: int, seed: int) -> list[np.ndarray]:
+    """Resample groups (patients) with replacement within each stratum (hospital).
+
+    One rng for all resamples; for resample r, strata in sorted order; within a stratum, as many groups
+    as it has are drawn from its sorted unique groups; each item is the concatenation, in draw order, of
+    the slide indices of the drawn groups (ascending within a group).
+    """
+    groups, strata = np.asarray(groups), np.asarray(strata)
+    rng = np.random.default_rng(seed)
+    plan = []
+    for st in np.unique(strata):
+        in_st = strata == st
+        uniq = np.unique(groups[in_st])
+        members = {g: np.flatnonzero(in_st & (groups == g)) for g in uniq}
+        plan.append((uniq, members))
+    out = []
+    for _ in range(n_boot):
+        parts = []
+        for uniq, members in plan:
+            drawn = rng.choice(uniq, size=len(uniq), replace=True)
+            parts.extend(members[g] for g in drawn)
+        out.append(np.concatenate(parts))
+    return out
+
+
+def percentile_ci(values, level: float = 0.95) -> tuple[float, float]:
+    tail = (1 - level) / 2 * 100
+    lo, hi = np.percentile(np.asarray(values, dtype=float), [tail, 100 - tail])
+    return float(lo), float(hi)
+
+
+def bootstrap(stat: Callable[..., float], index_sets: Sequence[np.ndarray], *arrays: np.ndarray) -> BootResult:
+    """stat(*[a[idx] for a in arrays]) per index set; nan results are left out and counted."""
+    arrays = tuple(np.asarray(a) for a in arrays)
+    point = float(stat(*arrays))
+    vals = np.array([float(stat(*[a[idx] for a in arrays])) for idx in index_sets])
+    defined = vals[~np.isnan(vals)]
+    n_undefined = len(vals) - len(defined)
+    lo, hi = percentile_ci(defined) if len(defined) else (math.nan, math.nan)
+    flagged = n_undefined / len(index_sets) > 0.01 if len(index_sets) else False
+    return BootResult(point, lo, hi, n_undefined, flagged)
+
+
+def triage_threshold(y, p, sensitivity: float = 0.95) -> float:
+    """Highest t at which at least ceil(sensitivity * n_pos) positives score >= t."""
+    y, p = _arrays(y, p)
+    pos = np.sort(p[y == 1])[::-1]
+    k = math.ceil(sensitivity * len(pos) - 1e-9)
+    return float(pos[k - 1])
+
+
+def flagging_threshold(y, p, specificity: float = 0.95) -> float:
+    """Lowest t at which at least ceil(specificity * n_neg) negatives score below t."""
+    y, p = _arrays(y, p)
+    neg = np.sort(p[y == 0])
+    k = math.ceil(specificity * len(neg) - 1e-9)
+    return float(np.nextafter(neg[k - 1], np.inf))
+
+
+def sens_spec(y, p, t: float) -> tuple[float, float]:
+    """Positive = p >= t; nan for an empty class."""
+    y, p = _arrays(y, p)
+    pos, neg = p[y == 1], p[y == 0]
+    sens = float((pos >= t).mean()) if len(pos) else math.nan
+    spec = float((neg < t).mean()) if len(neg) else math.nan
+    return sens, spec
+
+
+def logit(p) -> np.ndarray:
+    p = np.clip(np.asarray(p, dtype=float), 1e-7, 1 - 1e-7)
+    return np.log(p / (1 - p))
+
+
+_NAN_FIT = LogisticFit(math.nan, math.nan, False, False)
+
+
+def fit_logistic(x, y, offset=None, slope: bool = True) -> LogisticFit:
+    """logit P(y=1) = a + b*x (+ offset), unpenalised Newton-Raphson from 0.
+
+    With slope=False b is fixed at 1 and x is the offset (only a is fitted).
+    """
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if (y == 1).sum() == 0 or (y == 0).sum() == 0:
+        return _NAN_FIT
+    off = np.zeros_like(x) if offset is None else np.asarray(offset, dtype=float)
+    if slope:
+        # With an extra offset the separation test on x alone is not valid; non-convergence covers it.
+        if offset is None and (x[y == 0].max() <= x[y == 1].min() or x[y == 0].min() >= x[y == 1].max()):
+            return LogisticFit(math.nan, math.nan, False, True)
+        design = np.column_stack([np.ones_like(x), x])
+    else:
+        off = off + x
+        design = np.ones((len(x), 1))
+    beta = np.zeros(design.shape[1])
+    converged = False
+    with np.errstate(all="ignore"):
+        for _ in range(100):
+            mu = 1 / (1 + np.exp(-(design @ beta + off)))
+            grad = design.T @ (y - mu)
+            hess = (design * (mu * (1 - mu))[:, None]).T @ design
+            try:
+                step = np.linalg.solve(hess, grad)
+            except np.linalg.LinAlgError:
+                break
+            if not np.all(np.isfinite(step)):
+                break
+            beta = beta + step
+            if np.max(np.abs(step)) < 1e-10:
+                converged = True
+                break
+    if not converged:
+        return _NAN_FIT
+    return LogisticFit(float(beta[0]), float(beta[1]) if slope else 1.0, True, False)
+
+
+def calibration(y, p) -> dict:
+    """Calibration-in-the-large (slope fixed at 1), calibration slope and Brier score."""
+    y, p = _arrays(y, p)
+    z = logit(p)
+    return {
+        "intercept": fit_logistic(z, y, slope=False).intercept,
+        "slope": fit_logistic(z, y).slope,
+        "brier": float(np.mean((p - y) ** 2)),
+    }
+
+
+def lowess_curve(y, p, grid) -> np.ndarray:
+    """statsmodels lowess (frac=0.75, it=0), interpolated on grid; nan outside the range of p."""
+    y, p = _arrays(y, p)
+    grid = np.asarray(grid, dtype=float)
+    fit = lowess(y, p, frac=0.75, it=0, return_sorted=True)
+    out = np.interp(grid, fit[:, 0], fit[:, 1])
+    out[(grid < p.min()) | (grid > p.max())] = math.nan
+    return out

@@ -17,6 +17,8 @@ dependencies = [
   "tifffile>=2025.1.10",
   "imagecodecs>=2025.3.30",
   "opentimestamps-client>=0.8.0",
+  "scikit-learn>=1.10.0",
+  "statsmodels>=0.15.0",
 ]
 
 [project.scripts]
