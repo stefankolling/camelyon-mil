@@ -1,0 +1,6 @@
+gradio==6.34.0
+torch
+transformers
+safetensors
+pillow
+numpy

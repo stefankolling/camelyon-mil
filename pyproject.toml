@@ -27,6 +27,9 @@ dependencies = [
 cm = "camelyon_mil.cli:main"
 
 [dependency-groups]
+demo = [
+    "gradio>=6.34.0",
+]
 dev = ["pytest>=8.3", "ruff>=0.9"]
 
 [build-system]

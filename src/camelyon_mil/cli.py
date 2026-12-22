@@ -139,6 +139,9 @@ def build_parser() -> argparse.ArgumentParser:
                                         "the error-review sheets (writes runs/explain/)")
     sub.add_parser("report", help="after `cm evaluate` and the explain commands (and stamp 2): write docs/figures/ and "
                                   "docs/results.md from the result files; a missing input leaves its section out")
+    sub.add_parser("demo-assets", help="after `cm package`, `cm explain-maps` and `cm evaluate` (and stamp 2): "
+                                       "build release/space/, a Hugging Face Space folder with the Gradio demo, the "
+                                       "model and the test-slide assets (not uploaded)")
     sub.add_parser("package", help="after stamp 2 (the gate), `cm adapt` and ideally `cm evaluate`: build "
                                    "release/model-m/ (safetensors, config.json, model card, inference.py); local only")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
@@ -669,6 +672,16 @@ def _main(argv: list[str] | None) -> int:
             print("cm package: " + " ".join(str(e).split()), file=sys.stderr)
             return 1
         print(f"wrote {out}/ ({len(list(out.iterdir()))} files); not uploaded")
+        return 0
+    if args.cmd == "demo-assets":
+        from . import demo_assets, evaluate
+        try:
+            out = demo_assets.run(paths)
+        except (evaluate.EvaluationError, FileNotFoundError, ValueError) as e:
+            print("cm demo-assets: " + " ".join(str(e).split()), file=sys.stderr)
+            return 1
+        mb = sum(f.stat().st_size for f in out.rglob("*") if f.is_file()) / 1e6
+        print(f"wrote {out}/ ({len(list((out / 'assets' / 'maps').iterdir()))} slides, {mb:.0f} MB); not uploaded")
         return 0
     if args.cmd == "data-report":
         from .validation import write_report
