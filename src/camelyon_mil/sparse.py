@@ -23,6 +23,7 @@ from __future__ import annotations
 import bisect
 import concurrent.futures
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -338,15 +339,25 @@ def _fill(remote: RemoteFile, region_tiles: int, allow_upsampling: bool, n_strea
     return _complete_tiles(remote, layout, n_streams)
 
 
+# What F_FULLFSYNC raises on a filesystem that does not support it (some external, SMB or exFAT volumes): the
+# os.fsync before it is then all the flush there is.
+_FULLFSYNC_UNSUPPORTED = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY})
+
+
 def _flush(path: Path) -> None:
     """Write the file's data through to the disk: os.fsync, and on macOS also F_FULLFSYNC, without which the drive
     may still hold it in its cache. A sparse copy has no MD5: a tile half written before a crash or a power loss
-    would decode silently, so the copy is flushed before it is renamed into place and its sidecar written."""
+    would decode silently, so the copy is flushed before it is renamed into place and its sidecar written. A
+    filesystem without F_FULLFSYNC keeps the fsync alone; any other error raises."""
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
         if hasattr(fcntl, "F_FULLFSYNC"):
-            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            try:
+                fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            except OSError as e:
+                if e.errno not in _FULLFSYNC_UNSUPPORTED:
+                    raise
     finally:
         os.close(fd)
 

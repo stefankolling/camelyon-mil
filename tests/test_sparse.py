@@ -1,3 +1,5 @@
+import errno
+import fcntl
 import functools
 import hashlib
 import json
@@ -481,6 +483,37 @@ def test_the_sparse_copy_is_flushed_to_disk_before_it_is_renamed_into_place(smal
         sparse.fetch_sparse(url, dest)
     assert seen == [("s.tif.part", small.src.stat().st_size, False, False)]     # the whole copy, before the rename
     assert dest.exists() and sparse.read_sidecar(dest)["fetch"] == "range"
+
+
+@pytest.mark.parametrize("code", [errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY])
+def test_a_filesystem_without_full_fsync_keeps_the_fsync_and_the_copy(small, tmp_path, monkeypatch, code):
+    """F_FULLFSYNC is refused on some volumes (external, SMB, exFAT): the fsync before it stands, and the copy is
+    renamed into place. Another error of the call fails the fetch, as any local error does."""
+    real_fcntl, real_fsync, calls = fcntl.fcntl, os.fsync, []
+    full = getattr(fcntl, "F_FULLFSYNC", 51)
+    monkeypatch.setattr(fcntl, "F_FULLFSYNC", full, raising=False)
+
+    def fake_fcntl(fd, cmd, *args):
+        if cmd == full:
+            calls.append("F_FULLFSYNC")
+            raise OSError(refused[0], os.strerror(refused[0]))
+        return real_fcntl(fd, cmd, *args)
+
+    def fsync(fd):
+        calls.append("fsync")
+        real_fsync(fd)
+
+    monkeypatch.setattr(fcntl, "fcntl", fake_fcntl)
+    monkeypatch.setattr(os, "fsync", fsync)
+    refused, dest = [code], tmp_path / "s.tif"
+    with serve_file(small.src) as (url, _):
+        sparse.fetch_sparse(url, dest)
+    assert calls == ["fsync", "F_FULLFSYNC"]
+    assert dest.exists() and sparse.read_sidecar(dest)["fetch"] == "range" and not (tmp_path / "s.tif.part").exists()
+    refused[0], dest = errno.EIO, tmp_path / "t.tif"
+    with serve_file(small.src) as (url, _), pytest.raises(fetch.LocalFileError, match="t.tif.part: flush"):
+        sparse.fetch_sparse(url, dest)
+    assert not dest.exists() and not (tmp_path / "t.tif.part").exists()
 
 
 def test_a_size_other_than_the_manifests_is_refused_before_any_byte(small, tmp_path, fake_time):
