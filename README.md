@@ -4,7 +4,9 @@ A weakly supervised deep-learning model that flags breast-cancer metastases in w
 nodes. It was trained on the public CAMELYON16 slides, then tested in the five CAMELYON17 hospitals, three of which it
 had never seen. The analysis plan was written and time-stamped before any model was trained.
 
-**Model:** [stefankolling/camelyon-mil](https://huggingface.co/stefankolling/camelyon-mil) · **Demo:** [Hugging Face Space](https://huggingface.co/spaces/stefankolling/camelyon-mil-demo)
+**Model:** [stefankolling/camelyon-mil](https://huggingface.co/stefankolling/camelyon-mil) · **Demo:** [Hugging Face Space](https://huggingface.co/spaces/stefankolling/camelyon-mil-demo) · **The project, step by step:** [`docs/project.md`](docs/project.md)
+
+![Graphical abstract: data, model, the protected sequence of stamps, and the results](docs/figures/graphical_abstract.png)
 
 > **Research only.** This model is not a medical device and was not built or validated for clinical use. The author is
 > a physician, not a pathologist.
@@ -127,6 +129,8 @@ uv run cm explain-maps --arm M
 uv run cm explain-eval                  # downloads the CAMELYON16 test annotations
 uv run cm report                        # docs/results.md and docs/figures/
 uv run cm package                       # release/model-m: weights, config, model card, inference.py
+uv run cm demo-assets                   # release/space: the static Space page, its assets and the local Gradio app
+uv run python docs/notes/graphical_abstract.py   # docs/figures/graphical_abstract.png
 ```
 
 `uv run cm --help` lists every command, including the data checks behind
@@ -137,6 +141,7 @@ uv run cm package                       # release/model-m: weights, config, mode
 
 | Path | What |
 |---|---|
+| `docs/project.md` | the project step by step: the question, the design and its reasons, each step, the results |
 | `src/camelyon_mil/` | the pipeline: data, features, MIL, adaptation, evaluation, explainability, report, release |
 | `docs/SAP.md` | the statistical analysis plan (v1.0, stamp 1) |
 | `docs/superpowers/specs/` | the design spec |
@@ -144,7 +149,7 @@ uv run cm package                       # release/model-m: weights, config, mode
 | `docs/data/` | the CAMELYON17 split, the hospital mapping, the duplicate check, the deviations |
 | `docs/data-validation.md`, `docs/notes/` | data checks and notes on the tissue mask, stain augmentation and range reads |
 | `stamps/` | the OpenTimestamps manifests and proofs (`uv run cm stamp-verify stamp1`) |
-| `demo/` | the Gradio demo (browse the CAMELYON16 test slides; score an uploaded region) |
+| `demo/` | the demo: a static page for the Hugging Face Space (browse the CAMELYON16 test slides) and a Gradio app to run locally (also scores an uploaded region) |
 | `tests/` | the test suite |
 
 ## Limitations
