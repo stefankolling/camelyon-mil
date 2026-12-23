@@ -4,6 +4,7 @@ emoji: 🔬
 sdk: gradio
 sdk_version: 6.34.0
 app_file: app.py
+python_version: "3.12"
 license: cc-by-nc-4.0
 pinned: false
 ---
@@ -16,6 +17,9 @@ slides and the CAMELYON17 hospitals under a time-stamped analysis plan.
 
 **Research only. This is not a medical device** and must not inform a diagnosis or treatment. The author is a
 physician, not a pathologist; no pathological judgement is offered with it.
+
+- **Model:** [stefankolling/camelyon-mil](https://huggingface.co/stefankolling/camelyon-mil)
+- **Code, analysis plan, time-stamps and full results:** [github.com/stefankolling/camelyon-mil](https://github.com/stefankolling/camelyon-mil)
 
 ## What it does
 

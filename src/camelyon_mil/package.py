@@ -45,6 +45,8 @@ TRIAGE_RULE = ("triage: the highest threshold at which at least 95 % of the CAME
                "which at least 95 % of the normal training slides are negative (SAP §6.5). A score at or above a "
                "threshold is positive; the thresholds apply to the unrecalibrated ensemble probability.")
 AUTHOR = "Stefan Kolling"
+REPO_URL = "https://github.com/stefankolling/camelyon-mil"
+SPACE_URL = "https://huggingface.co/spaces/stefankolling/camelyon-mil-demo"
 
 
 def release_dir(paths: Paths) -> Path:
@@ -221,7 +223,7 @@ def build_card(config: dict, res: dict | None) -> str:
         "1. Cut the slide into 224 px tiles at 0.5 µm/px (112 µm), keeping tiles with at least "
         f"{MIN_TISSUE_FRACTION:.0%} tissue (mask: `{MASK_METHOD}`).",
         f"2. Compute the Phikon-v2 CLS feature of every tile (`{enc['model']}`, revision `{enc['revision']}`). "
-        "The extraction code is in the study repository: `src/camelyon_mil/extract.py` and "
+        f"The extraction code is in the study repository ({REPO_URL}): `src/camelyon_mil/extract.py` and "
         "`src/camelyon_mil/encoders.py`.",
         "3. Score the (n, 1024) feature array with `inference.py` (torch, safetensors and numpy only):", "",
         "```python", "from inference import load_model_m, score, triage", "import json", "",
@@ -275,12 +277,15 @@ def build_card(config: dict, res: dict | None) -> str:
         "## Provenance", "",
         f"Trained with the study code at commit `{config['code_commit']}`; the models were frozen in time-stamp 2 at "
         f"commit `{config['stamp2_commit']}`.", "",
+        f"- **Code, analysis plan, time-stamps and full results:** {REPO_URL}",
+        f"- **Demo:** {SPACE_URL}", "",
         "## Citation", "",
         "```bibtex", "@misc{kolling2026modelm,",
         f"  author = {{{AUTHOR}}},",
         "  title  = {Slide-level detection of breast-cancer metastases in sentinel lymph-node sections: a weakly "
         "supervised model developed on CAMELYON16, adapted and validated in the CAMELYON17 hospitals},",
-        "  year   = {2026},", "  note   = {Model M, statistical analysis plan v1.0}", "}", "```", "",
+        "  year   = {2026},", f"  url    = {{{REPO_URL}}},",
+        "  note   = {Model M, statistical analysis plan v1.0}", "}", "```", "",
         "Please also cite: Litjens G, et al. 1399 H&E-stained sentinel lymph node sections of breast cancer "
         "patients: the CAMELYON dataset. GigaScience 2018;7(6):giy065; Filiot A, Jacob P, Mac Kain A, Saillard C. "
         "Phikon-v2, a large and public feature extractor for biomarker prediction. arXiv:2409.09173, 2024; Ilse M, "

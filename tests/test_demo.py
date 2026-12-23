@@ -399,7 +399,7 @@ def test_the_space_card_has_the_required_front_matter_and_text():
     text = (DEMO / "README.md").read_text()
     front = dict(line.split(": ", 1) for line in text.split("---")[1].strip().splitlines())
     assert front == {"title": "Lymph-node metastasis detector (research demo)", "emoji": "🔬", "sdk": "gradio",
-                     "sdk_version": locked("gradio"), "app_file": "app.py",
+                     "sdk_version": locked("gradio"), "app_file": "app.py", "python_version": '"3.12"',
                      "license": "cc-by-nc-4.0", "pinned": "false"}
     low = text.lower()
     for needle in ("not a medical device", "physician, not a pathologist", "camelyon16 test", "cc0", "phikon-v2",

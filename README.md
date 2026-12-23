@@ -4,6 +4,8 @@ A weakly supervised deep-learning model that flags breast-cancer metastases in w
 nodes. It was trained on the public CAMELYON16 slides, then tested in the five CAMELYON17 hospitals, three of which it
 had never seen. The analysis plan was written and time-stamped before any model was trained.
 
+**Model:** [stefankolling/camelyon-mil](https://huggingface.co/stefankolling/camelyon-mil) · **Demo:** [Hugging Face Space](https://huggingface.co/spaces/stefankolling/camelyon-mil-demo)
+
 > **Research only.** This model is not a medical device and was not built or validated for clinical use. The author is
 > a physician, not a pathologist.
 
