@@ -1,7 +1,10 @@
 """`cm demo-assets`: release/space/, a folder ready to become a Hugging Face Space (built locally, never uploaded).
 
-It holds demo/app.py and demo/core.py, the requirements and the Space card, model-m/ (a copy of the release folder
-`cm package` built) and assets/: index.csv, summary.json (the slide count and the technical failures left out) and,
+The Space is static: demo/index.html browses the test slides in the browser and reads assets/index.csv,
+assets/hypotheses.json and model-m/config.json. The folder also holds the Gradio app (demo/app.py, demo/core.py and
+the requirements), which runs locally and adds the scoring of an uploaded region. It holds the Space card,
+model-m/ (a copy of the release folder `cm package` built) and assets/: index.csv, summary.json (the slide count and
+the technical failures left out), hypotheses.json (H1 and H2 as runs/results/results.json reports them) and,
 per scored CAMELYON16 test slide, the thumbnail, the contribution map and the gallery of runs/explain/, each at most
 1024 px on the long side. The maps and galleries go as JPEG (quality 90) to keep the Space small; their PNG originals
 stay in runs/explain/. A test slide without a prediction is a technical failure only if the predictions record it as
@@ -26,12 +29,15 @@ from .explain import TEST_SET, explain_dir, technical_failures
 from .features import feature_files
 
 DEMO_DIR = Path(__file__).resolve().parents[2] / "demo"
-SPACE_FILES = ("app.py", "core.py", "requirements.txt", "README.md")
+SPACE_FILES = ("index.html", "app.py", "core.py", "requirements.txt", "README.md")
 INDEX_COLUMNS = ["slide_id", "centre", "class", "prob", "triage", "thumbnail", "map", "gallery"]
 THUMB_MAX_PX = 1024
 JPEG_QUALITY = 90
 JPEG_CLEARLY_SMALLER = 0.5        # a JPEG thumbnail is used only if it is under half the size of the PNG
 SUMMARY = "summary.json"
+HYPOTHESES = "hypotheses.json"
+HYPOTHESIS_KEYS = ("hypothesis", "label", "anchor", "status", "met", "n", "n_pos", "n_neg", "n_patients", "centres",
+                   "rule")
 _TEST_ID = re.compile(r"test_\d{3}")
 
 
@@ -78,6 +84,19 @@ def _predictions(paths: Paths) -> dict[str, float]:
                 if r["set"] == TEST_SET and r["stage"] == "unadapted"}
 
 
+def hypotheses(results: dict) -> dict:
+    """H1 and H2 for the page, as results.json reports them: the decision fields and the AUC estimate (point, lo,
+    hi). A key results.json lacks is left out, never filled in."""
+    out = {}
+    for h in ("h1", "h2"):
+        if h in results:
+            src = results[h]
+            out[h] = {k: src[k] for k in HYPOTHESIS_KEYS if k in src}
+            if isinstance(src.get("auc"), dict):
+                out[h]["auc"] = {k: src["auc"][k] for k in ("point", "lo", "hi") if k in src["auc"]}
+    return out
+
+
 def build(paths: Paths, release: Path, tmp: Path) -> dict:
     """Fill tmp (an empty folder); returns the summary written to assets/summary.json: {"slides", "technical_failures"
     (the test slides left out, sorted)}. The gate has passed."""
@@ -115,6 +134,8 @@ def build(paths: Paths, release: Path, tmp: Path) -> dict:
         w.writerows(rows)
     summary = {"slides": len(rows), "technical_failures": failed}
     (assets / SUMMARY).write_text(json.dumps(summary, indent=2) + "\n")
+    results = json.loads((paths.runs / "results" / "results.json").read_text())
+    (assets / HYPOTHESES).write_text(json.dumps(hypotheses(results), indent=2) + "\n")
     return summary
 
 

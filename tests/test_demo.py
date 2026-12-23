@@ -222,8 +222,9 @@ def assets(tmp_path, monkeypatch):
 
 def test_demo_assets_writes_the_space_folder_with_one_index_row_per_slide(assets):
     paths, out = assets
-    assert sorted(p.name for p in out.iterdir()) == ["README.md", "app.py", "assets", "core.py", "model-m",
-                                                     "requirements.txt"]
+    assert sorted(p.name for p in out.iterdir()) == ["README.md", "app.py", "assets", "core.py", "index.html",
+                                                     "model-m", "requirements.txt"]
+    assert (out / "index.html").read_text() == (DEMO / "index.html").read_text()
     assert (out / "model-m" / "inference.py").is_file() and (out / "model-m" / "config.json").is_file()
     rows = list(csv.DictReader(open(out / "assets" / "index.csv", newline="")))
     assert [r["slide_id"] for r in rows] == list(IDS)
@@ -239,6 +240,11 @@ def test_demo_assets_writes_the_space_folder_with_one_index_row_per_slide(assets
             assert r[k].endswith(".jpg") and Image.open(out / "assets" / r[k]).format == "JPEG"
             assert (paths.runs / "explain" / d / f"{r['slide_id']}.png").is_file()
     assert json.loads((out / "assets" / "summary.json").read_text()) == {"slides": 3, "technical_failures": []}
+    hyp = json.loads((out / "assets" / "hypotheses.json").read_text())
+    assert hyp["h1"] == {"hypothesis": "H1", "anchor": 0.884, "met": True, "n": 129, "n_pos": 49, "n_neg": 80,
+                         "auc": {"point": 0.9512, "lo": 0.9123, "hi": 0.9811}}
+    assert hyp["h2"]["status"] == "tested" and hyp["h2"]["met"] is True and hyp["h2"]["n_patients"] == 45
+    assert hyp["h2"]["centres"] == [1, 3, 4] and set(hyp["h2"]["auc"]) == {"point", "lo", "hi"}
     text = (out / "assets" / "index.csv").read_text()
     assert "normal_001" not in text and not (paths.root / "release" / "space").exists()
     assert all(re.fullmatch(r"test_\d{3}", r["slide_id"]) for r in rows)
@@ -398,9 +404,8 @@ def test_core_imports_only_numpy_pil_torch_and_the_standard_library_and_app_impo
 def test_the_space_card_has_the_required_front_matter_and_text():
     text = (DEMO / "README.md").read_text()
     front = dict(line.split(": ", 1) for line in text.split("---")[1].strip().splitlines())
-    assert front == {"title": "Lymph-node metastasis detector (research demo)", "emoji": "🔬", "sdk": "gradio",
-                     "sdk_version": locked("gradio"), "app_file": "app.py", "python_version": '"3.12"',
-                     "license": "cc-by-nc-4.0", "pinned": "false"}
+    assert front == {"title": "Lymph-node metastasis detector (research demo)", "emoji": "🔬", "sdk": "static",
+                     "app_file": "index.html", "license": "cc-by-nc-4.0", "pinned": "false"}
     low = text.lower()
     for needle in ("not a medical device", "physician, not a pathologist", "camelyon16 test", "cc0", "phikon-v2",
                    "non-commercial", "95 %", "not gated"):
@@ -411,17 +416,48 @@ def test_the_space_card_has_the_required_front_matter_and_text():
     assert len(pins) == len(reqs)                                  # every requirement is pinned
     assert pins == {name: locked(name) for name in ("gradio", "torch", "transformers", "safetensors", "pillow",
                                                     "numpy")}
-    assert pins["gradio"] == front["sdk_version"]
+    assert "Python 3.12" in text and "python app.py" in text           # the Gradio app runs locally
 
 
 def test_the_space_card_states_its_licences_limits_and_mask_approximation():
     text = " ".join((DEMO / "README.md").read_text().split())
-    assert "This Space's code (`app.py`, `core.py`) and the model weights: CC BY-NC 4.0." in text
+    assert "This Space's code (`index.html`, `app.py`, `core.py`) and the model weights: CC BY-NC 4.0." in text
     assert "The limit of 400 tiles counts the whole grid of the region, glass included" in text
     assert "approximates it: on test images at most 2 % of the mask pixels differ" in text
     assert "All 129 are shown except any technical failure" in text and "`assets/summary.json`" in text
     for claim in ("unopened", "unseen", "never seen"):
         assert claim not in text.lower()
+
+
+def test_the_page_reads_only_the_spaces_own_files_and_states_what_it_is():
+    html = (DEMO / "index.html").read_text()
+    for f in ("assets/index.csv", "model-m/config.json", "assets/hypotheses.json", "assets/summary.json"):
+        assert f'"{f}"' in html, f
+    # no script, style sheet or image from elsewhere
+    assert not re.search(r"<(script|link|img)[^>]+(src|href)=\"(https?:)?//", html)
+    assert "fetch(\"http" not in html
+    text = " ".join(re.sub(r"<[^>]+>", " ", html).split()).lower()
+    for needle in ("not a medical device", "physician, not a pathologist", "camelyon16 test", "95 %", "cc0",
+                   "only test slides are shown", "github.com/stefankolling/camelyon-mil"):
+        assert needle in text or needle in html, needle
+    for claim in ("unopened", "unseen", "never seen", "diagnos"):
+        assert claim not in text.replace("must not inform a diagnosis", ""), claim
+    for key in ("slide_id", "prob", "triage", "class", "centre", "thumbnail", "map", "gallery"):
+        assert f"s.{key}" in html or f'"{key}"' in html, key                   # the columns of index.csv
+
+
+def test_hypotheses_copies_the_decision_fields_and_never_fills_in_a_missing_one():
+    from test_package import results_json
+
+    from camelyon_mil import demo_assets
+    r = results_json(h1_met=False, h2_status="not tested")
+    hyp = demo_assets.hypotheses(r)
+    assert hyp["h1"]["met"] is False and hyp["h2"]["status"] == "not tested" and hyp["h2"]["met"] is None
+    assert "stamp" not in hyp and "slide_level" not in hyp
+    del r["h2"]
+    assert set(demo_assets.hypotheses(r)) == {"h1"}
+    r["h1"].pop("auc")
+    assert "auc" not in demo_assets.hypotheses(r)["h1"]
 
 
 def test_maps_and_galleries_become_jpegs_of_at_most_1024_px(tmp_path, monkeypatch):

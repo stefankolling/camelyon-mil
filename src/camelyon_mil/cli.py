@@ -164,8 +164,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("report", help="after `cm evaluate` and the explain commands (and stamp 2): write docs/figures/ and "
                                   "docs/results.md from the result files; a missing input leaves its section out")
     sub.add_parser("demo-assets", help="after `cm package`, `cm explain-maps` and `cm evaluate` (and stamp 2): "
-                                       "build release/space/, a Hugging Face Space folder with the Gradio demo, the "
-                                       "model and the test-slide assets (not uploaded)")
+                                       "build release/space/, a static Hugging Face Space folder (index.html) with the "
+                                       "test-slide assets, the model and the Gradio demo to run locally (not uploaded)")
     sub.add_parser("package", help="after stamp 2 (the gate), `cm adapt` and ideally `cm evaluate`: build "
                                    "release/model-m/ (safetensors, config.json, model card, inference.py); local only")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")

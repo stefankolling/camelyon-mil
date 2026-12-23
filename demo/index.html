@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Ccircle cx=%228%22 cy=%228%22 r=%227%22 fill=%22%23257de0%22/%3E%3C/svg%3E">
+<title>Lymph-node metastasis detector (research demo)</title>
+<meta name="description" content="Model M, a weakly supervised multiple-instance-learning model for breast-cancer metastases in lymph-node whole-slide images: browse its scores, contribution maps and top tiles on the 129 CAMELYON16 test slides. Research only, not a medical device.">
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f6f6f4;
+    --surface: #ffffff;
+    --surface-2: #f0f0ee;
+    --ink: #191919;
+    --ink-2: #5f5f5f;
+    --rule: #e1e1de;
+    --accent: #257de0;
+    --accent-soft: #e8f1fc;
+    --tick: #191919;
+    --row-hover: #f4f7fb;
+    --radius: 10px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #121212;
+      --surface: #191919;
+      --surface-2: #222222;
+      --ink: #efefef;
+      --ink-2: #a3a3a3;
+      --rule: #323232;
+      --accent: #338ced;
+      --accent-soft: #1b2a3d;
+      --tick: #efefef;
+      --row-hover: #20262e;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--page); color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  a { color: var(--accent); text-underline-offset: 2px; }
+  .wrap { max-width: 1440px; margin: 0 auto; padding: 28px 24px 48px; }
+  header h1 { font-size: 26px; line-height: 1.25; margin: 0 0 6px; letter-spacing: -0.01em; }
+  header p { margin: 0; color: var(--ink-2); max-width: 70em; }
+  .notice {
+    margin: 14px 0 0; padding: 10px 14px; border: 1px solid var(--rule); border-left: 4px solid var(--ink);
+    background: var(--surface); border-radius: 6px; max-width: 70em;
+  }
+  .links { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px 18px; }
+
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin: 24px 0 8px; }
+  .tile { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius); padding: 14px 16px; }
+  .tile .k { font-size: 13px; color: var(--ink-2); }
+  .tile .v { font-size: 26px; font-weight: 650; margin: 2px 0; font-variant-numeric: tabular-nums; }
+  .tile .v small { font-size: 15px; font-weight: 500; color: var(--ink-2); }
+  .tile .s { font-size: 13px; color: var(--ink-2); }
+
+  h2 { font-size: 19px; margin: 30px 0 4px; }
+  .lead { color: var(--ink-2); margin: 0 0 14px; max-width: 70em; }
+
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .chip {
+    font: inherit; font-size: 13px; padding: 5px 11px; border-radius: 999px; cursor: pointer;
+    border: 1px solid var(--rule); background: var(--surface); color: var(--ink);
+  }
+  .chip[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+  .chip:focus-visible, .btn:focus-visible, tr:focus-visible, .tablebox:focus-visible, input:focus-visible, th button:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  .search {
+    font: inherit; font-size: 13px; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--rule);
+    background: var(--surface); color: var(--ink); width: 150px; margin-left: auto;
+  }
+
+  .browser { display: grid; grid-template-columns: 540px minmax(0, 1fr); gap: 18px; align-items: start; }
+  @media (max-width: 980px) { .browser { grid-template-columns: 1fr; } }
+
+  .tablebox {
+    background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius);
+    max-height: calc(100vh - 120px); min-height: 360px; overflow: auto;
+  }
+  @media (max-width: 980px) { .tablebox { max-height: 420px; } }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+  thead th {
+    position: sticky; top: 0; background: var(--surface); z-index: 1; text-align: left; font-weight: 600;
+    border-bottom: 1px solid var(--rule); padding: 0;
+  }
+  th button {
+    font: inherit; color: inherit; background: none; border: 0; padding: 9px 10px; width: 100%; text-align: left;
+    cursor: pointer; white-space: nowrap;
+  }
+  th button::after { content: ""; display: inline-block; width: 1em; color: var(--ink-2); }
+  th[aria-sort="ascending"] button::after { content: " ▲"; }
+  th[aria-sort="descending"] button::after { content: " ▼"; }
+  td { padding: 7px 9px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: var(--row-hover); }
+  tbody tr[aria-current="true"] { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+  .score { display: flex; align-items: center; gap: 8px; }
+  .bar { position: relative; width: 44px; height: 6px; border-radius: 3px; background: var(--surface-2); flex: none; }
+  .bar i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--accent); }
+  .bar b { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--tick); border-radius: 1px; }
+  .dec { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--accent); flex: none; }
+  .dot.on { background: var(--accent); }
+  .tag {
+    font-size: 11.5px; font-weight: 600; padding: 0 6px; border-radius: 4px; border: 1px solid var(--ink);
+    margin-left: 6px; letter-spacing: 0.01em;
+  }
+  .empty { padding: 24px; color: var(--ink-2); }
+
+  .viewer { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius); padding: 16px; }
+  .viewer h3 { margin: 0; font-size: 18px; }
+  .vhead { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; align-items: baseline; }
+  .nav { display: flex; gap: 6px; }
+  .btn {
+    font: inherit; font-size: 13px; padding: 4px 11px; border-radius: 6px; border: 1px solid var(--rule);
+    background: var(--surface); color: var(--ink); cursor: pointer;
+  }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .info { margin: 6px 0 14px; color: var(--ink-2); }
+  .info strong { color: var(--ink); }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 720px) { .pair { grid-template-columns: 1fr; } }
+  figure { margin: 0; }
+  figure a { display: block; background: var(--surface-2); border-radius: 6px; overflow: hidden; }
+  figure img { display: block; width: 100%; height: auto; }
+  .pair figure a { height: min(64vh, 620px); display: flex; align-items: center; justify-content: center; }
+  .pair figure img { width: 100%; height: 100%; object-fit: contain; }
+  @media (max-width: 720px) { .pair figure a { height: auto; } .pair figure img { height: auto; } }
+  figcaption { font-size: 12.5px; color: var(--ink-2); margin: 5px 2px 0; }
+  .gallery { margin-top: 14px; }
+  .keys { font-size: 12px; color: var(--ink-2); margin-top: 10px; }
+  kbd {
+    font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid var(--rule); border-bottom-width: 2px;
+    border-radius: 4px; padding: 0 4px; background: var(--surface-2);
+  }
+
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
+  .card { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius); padding: 4px 18px 14px; }
+  .card h2 { margin-top: 14px; }
+  .card ul { padding-left: 18px; margin: 6px 0; }
+  .card li { margin: 4px 0; }
+  pre {
+    background: var(--surface-2); border-radius: 6px; padding: 10px 12px; overflow-x: auto; white-space: pre-wrap;
+    word-break: break-word;
+    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+  footer { margin-top: 30px; font-size: 13px; color: var(--ink-2); }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .err { color: var(--ink); background: var(--surface); border: 1px solid var(--ink); padding: 12px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Lymph-node metastasis detector (research demo)</h1>
+    <p>Model M is a weakly supervised multiple-instance-learning model that scores whole-slide images of sentinel
+      lymph-node sections for breast-cancer metastases. It was trained on CAMELYON16 and evaluated under an analysis
+      plan that was time-stamped before any model was trained.</p>
+    <p class="notice"><strong>Research only. This is not a medical device</strong> and must not inform a diagnosis or
+      treatment. The author is a physician, not a pathologist.</p>
+    <div class="links">
+      <a href="https://github.com/stefankolling/camelyon-mil">Code, analysis plan, time-stamps and full results (GitHub)</a>
+      <a href="https://huggingface.co/stefankolling/camelyon-mil">Model weights and model card</a>
+      <a href="https://github.com/stefankolling/camelyon-mil/blob/main/docs/project.md">The project, step by step</a>
+    </div>
+  </header>
+
+  <section class="tiles" id="tiles" aria-label="Pre-specified hypotheses"></section>
+
+  <section aria-labelledby="browse-h">
+    <h2 id="browse-h">Browse the CAMELYON16 test slides</h2>
+    <p class="lead" id="lead">Loading…</p>
+    <div class="controls" role="group" aria-label="Filter the slides">
+      <button class="chip" data-filter="all" aria-pressed="true">All</button>
+      <button class="chip" data-filter="flagged" aria-pressed="false">Flagged</button>
+      <button class="chip" data-filter="not flagged" aria-pressed="false">Not flagged</button>
+      <button class="chip" data-filter="missed" aria-pressed="false">Missed metastases</button>
+      <button class="chip" data-filter="macro" aria-pressed="false">Macrometastasis</button>
+      <button class="chip" data-filter="micro" aria-pressed="false">Micrometastasis</button>
+      <button class="chip" data-filter="negative" aria-pressed="false">Negative</button>
+      <label class="sr" for="q">Find a slide</label>
+      <input class="search" id="q" type="search" placeholder="Find a slide, e.g. 042" autocomplete="off">
+    </div>
+    <div class="browser">
+      <div class="tablebox" id="tablebox" tabindex="0" aria-label="Slide list; use the arrow keys to move">
+        <table>
+          <caption class="sr">CAMELYON16 test slides with model M's score and decision</caption>
+          <thead><tr>
+            <th scope="col" data-key="slide_id"><button>slide</button></th>
+            <th scope="col" data-key="prob"><button>score</button></th>
+            <th scope="col" data-key="triage"><button>decision</button></th>
+            <th scope="col" data-key="class"><button>true class</button></th>
+            <th scope="col" data-key="centre"><button>centre</button></th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div class="viewer" id="viewer" aria-live="polite">
+        <div class="vhead">
+          <h3 id="v-title">Select a slide</h3>
+          <div class="nav">
+            <button class="btn" id="prev" aria-label="Previous slide in the list">← previous</button>
+            <button class="btn" id="next" aria-label="Next slide in the list">next →</button>
+          </div>
+        </div>
+        <p class="info" id="v-info"></p>
+        <div class="pair">
+          <figure>
+            <a id="a-thumb" target="_blank" rel="noopener"><img id="i-thumb" alt=""></a>
+            <figcaption>The slide (tissue thumbnail)</figcaption>
+          </figure>
+          <figure>
+            <a id="a-map" target="_blank" rel="noopener"><img id="i-map" alt=""></a>
+            <figcaption>Contribution map: red tiles push the score towards tumour, blue tiles against</figcaption>
+          </figure>
+        </div>
+        <figure class="gallery">
+          <a id="a-gal" target="_blank" rel="noopener"><img id="i-gal" alt=""></a>
+          <figcaption>The 8 highest-contributing tiles (112 µm each), with each tile's contribution to the slide's
+            logit</figcaption>
+        </figure>
+        <p class="keys">Keys: <kbd>↑</kbd> <kbd>↓</kbd> move through the list. Click an image to open it at full
+          size.</p>
+      </div>
+    </div>
+  </section>
+
+  <div class="cols">
+    <section class="card" aria-labelledby="read-h">
+      <h2 id="read-h">How to read it</h2>
+      <ul>
+        <li><strong>Score:</strong> model M's probability that the slide contains a metastasis (the ensemble of 5
+          cross-validation folds). The bar marks the triage threshold.</li>
+        <li><strong>Decision:</strong> a slide at or above the triage threshold is <em>flagged</em> for a pathologist
+          to read first. The threshold was set on the CAMELYON16 training slides, before any test result, for 95 %
+          sensitivity there.</li>
+        <li><strong>Contribution map:</strong> the model's head is linear, so each tile's contribution to the slide's
+          logit is exact and the contributions add up to it. The map is an explanation, not a segmentation.</li>
+        <li><strong>Missed metastases:</strong> slides with a metastasis that stayed below the threshold. All are
+          micrometastases; the GitHub report reviews each one.</li>
+        <li><strong>True class</strong> comes from the CAMELYON16 reference standard; isolated tumour cells count as
+          negative. The centre is the CAMELYON16 hospital index.</li>
+      </ul>
+    </section>
+    <section class="card" aria-labelledby="run-h">
+      <h2 id="run-h">Score your own region</h2>
+      <p>This page is static. The Space also holds a Gradio app that scores an uploaded H&amp;E region with the same
+        model on your computer (CPU; the encoder, Phikon-v2, downloads once, about 1.2 GB). With Python 3.12:</p>
+<pre>pip install -U huggingface_hub
+hf download stefankolling/camelyon-mil-demo --repo-type space --local-dir camelyon-mil-demo
+cd camelyon-mil-demo
+python3.12 -m venv .venv &amp;&amp; . .venv/bin/activate
+pip install -r requirements.txt
+python app.py</pre>
+      <p>Then open the address it prints. To score whole slides, use the pipeline in the GitHub repository.</p>
+    </section>
+  </div>
+
+  <footer>
+    <p>Model and code: CC BY-NC 4.0. Tile features from Phikon-v2 (Owkin, non-commercial licence). Slides and labels:
+      CAMELYON16 (CC0); only test slides are shown. Images are JPEG copies (at most 1024 px) of the study's
+      originals. Author: Stefan Kolling.</p>
+  </footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const fmt3 = (x) => x.toFixed(3);
+  const sig4 = (x) => Number(x.toPrecision(4)).toString();
+  // a probability to 4 decimals, never rounded onto 0 or 1
+  const p4 = (x) => x > 0.99995 ? "> 0.9999" : x < 0.00005 ? "< 0.0001" : x.toFixed(4);
+  const CLASS_ORDER = { negative: 0, micro: 1, macro: 2 };
+
+  function parseCSV(text) {
+    const rows = [];
+    let row = [], field = "", quoted = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (quoted) {
+        if (c === '"' && text[i + 1] === '"') { field += '"'; i++; }
+        else if (c === '"') quoted = false;
+        else field += c;
+      } else if (c === '"') quoted = true;
+      else if (c === ",") { row.push(field); field = ""; }
+      else if (c === "\n" || c === "\r") {
+        if (c === "\r" && text[i + 1] === "\n") i++;
+        row.push(field); field = "";
+        if (row.length > 1 || row[0] !== "") rows.push(row);
+        row = [];
+      } else field += c;
+    }
+    if (field !== "" || row.length) { row.push(field); rows.push(row); }
+    const head = rows.shift();
+    return rows.map((r) => Object.fromEntries(head.map((h, j) => [h, r[j]])));
+  }
+
+  async function getJSON(url) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+    return r.json();
+  }
+
+  async function load() {
+    const [csv, cfg, hyp, summary] = await Promise.all([
+      fetch("assets/index.csv").then((r) => { if (!r.ok) throw new Error(`assets/index.csv: HTTP ${r.status}`); return r.text(); }),
+      getJSON("model-m/config.json"),
+      getJSON("assets/hypotheses.json"),
+      getJSON("assets/summary.json"),
+    ]);
+    const threshold = Number(cfg.thresholds.triage);
+    const slides = parseCSV(csv).map((r) => ({
+      ...r, prob: Number(r.prob), centre: Number(r.centre),
+      positive: r.class !== "negative", flagged: r.triage === "flagged",
+    }));
+    slides.forEach((s) => { s.missed = s.positive && !s.flagged; s.falseAlarm = !s.positive && s.flagged; });
+    return { slides, threshold, hyp, summary };
+  }
+
+  function tiles(hyp, slides, threshold) {
+    const pos = slides.filter((s) => s.positive), neg = slides.filter((s) => !s.positive);
+    const tp = pos.filter((s) => s.flagged).length, fp = neg.filter((s) => s.flagged).length;
+    const tile = (k, v, s) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`;
+    const auc = (h) => `${fmt3(h.auc.point)} <small>(95 % CI ${fmt3(h.auc.lo)}–${fmt3(h.auc.hi)})</small>`;
+    const verdict = (h) => h.status && h.status !== "tested" ? `not tested (${h.status})` : (h.met ? "met" : "not met");
+    let html = tile(`H1 (primary) · CAMELYON16 test, ${hyp.h1.n} slides`, auc(hyp.h1),
+      `Slide-level AUC. Pre-specified anchor ${fmt3(hyp.h1.anchor)}: <strong>${verdict(hyp.h1)}</strong>.`);
+    if (hyp.h2) {
+      html += tile(`H2 (key secondary) · ${(hyp.h2.centres || []).length} new CAMELYON17 hospitals, ${hyp.h2.n} slides of ${hyp.h2.n_patients} patients`,
+        hyp.h2.auc ? auc(hyp.h2) : "–",
+        `Unadapted model. Pre-specified anchor ${fmt3(hyp.h2.anchor)}: <strong>${verdict(hyp.h2)}</strong>.`);
+    }
+    html += tile(`Triage on the slides below (threshold ${sig4(threshold)})`,
+      `${tp} of ${pos.length} <small>slides with metastases flagged</small>`,
+      `${fp} of ${neg.length} negative slides flagged. The threshold was set on the training slides only.`);
+    $("tiles").innerHTML = html;
+  }
+
+  function main({ slides, threshold, hyp, summary }) {
+    tiles(hyp, slides, threshold);
+    const failed = (summary && summary.technical_failures) || [];
+    $("lead").textContent = `${slides.length} CAMELYON16 test slides` +
+      (failed.length ? `; ${failed.length} left out as technical failures (no features, no score): ${failed.join(", ")}.` : ".") +
+      " Select a slide to see its contribution map and its highest-contributing tiles; click a column header to sort.";
+
+    const state = { filter: "all", q: "", key: "prob", dir: -1, view: [], sel: null };
+    const tbody = $("rows");
+
+    function matches(s) {
+      const f = state.filter;
+      if (f === "flagged" || f === "not flagged") { if (s.triage !== f) return false; }
+      else if (f === "missed") { if (!s.missed) return false; }
+      else if (f !== "all" && s.class !== f) return false;
+      return !state.q || s.slide_id.includes(state.q);
+    }
+    function cmp(a, b) {
+      const k = state.key;
+      let x = a[k], y = b[k];
+      if (k === "class") { x = CLASS_ORDER[x]; y = CLASS_ORDER[y]; }
+      if (k === "triage") { x = a.flagged ? 1 : 0; y = b.flagged ? 1 : 0; }
+      if (x < y) return -state.dir;
+      if (x > y) return state.dir;
+      return a.slide_id < b.slide_id ? -1 : 1;
+    }
+
+    function render() {
+      state.view = slides.filter(matches).sort(cmp);
+      document.querySelectorAll("thead th").forEach((th) => {
+        th.setAttribute("aria-sort", th.dataset.key === state.key ? (state.dir > 0 ? "ascending" : "descending") : "none");
+      });
+      if (!state.view.length) { tbody.innerHTML = `<tr><td colspan="5" class="empty">No slide matches.</td></tr>`; return; }
+      const tpos = (threshold * 100).toFixed(1);
+      tbody.innerHTML = state.view.map((s) => `
+        <tr tabindex="-1" data-id="${s.slide_id}" aria-current="${s.slide_id === state.sel}">
+          <td>${s.slide_id}</td>
+          <td><span class="score"><span class="bar" aria-hidden="true"><i style="width:${(s.prob * 100).toFixed(1)}%"></i><b style="left:calc(${tpos}% - 1px)"></b></span>${p4(s.prob)}</span></td>
+          <td><span class="dec"><span class="dot${s.flagged ? " on" : ""}" aria-hidden="true"></span>${s.triage}</span>${s.missed ? '<span class="tag">missed</span>' : ""}${s.falseAlarm ? '<span class="tag">false alarm</span>' : ""}</td>
+          <td>${s.class}</td>
+          <td>${s.centre}</td>
+        </tr>`).join("");
+    }
+
+    function select(id, { scroll = true, focus = false } = {}) {
+      const s = slides.find((x) => x.slide_id === id);
+      if (!s) return;
+      state.sel = id;
+      tbody.querySelectorAll("tr").forEach((tr) => tr.setAttribute("aria-current", String(tr.dataset.id === id)));
+      const tr = tbody.querySelector(`tr[data-id="${id}"]`);
+      if (tr && scroll) tr.scrollIntoView({ block: "nearest" });
+      if (tr && focus) tr.focus({ preventScroll: true });
+      $("v-title").textContent = s.slide_id;
+      const outcome = s.missed ? " A metastasis the model missed at the threshold." :
+        s.falseAlarm ? " A negative slide the model flagged." : "";
+      $("v-info").innerHTML = `Model M score <strong>${p4(s.prob)}</strong>; triage threshold ${sig4(threshold)}: ` +
+        `<strong>${s.triage}</strong>. True class: <strong>${s.class}</strong> (centre ${s.centre}).${outcome}`;
+      for (const [k, file, alt] of [["thumb", s.thumbnail, "slide thumbnail"], ["map", s.map, "contribution map"],
+                                     ["gal", s.gallery, "the 8 highest-contributing tiles"]]) {
+        const src = `assets/${file}`;
+        $(`i-${k}`).src = src; $(`i-${k}`).alt = `${s.slide_id}: ${alt}`; $(`a-${k}`).href = src;
+      }
+      const i = state.view.findIndex((x) => x.slide_id === id);
+      $("prev").disabled = i <= 0; $("next").disabled = i < 0 || i >= state.view.length - 1;
+      if (location.hash !== `#${id}`) history.replaceState(null, "", `#${id}`);
+    }
+    function step(d) {
+      const i = state.view.findIndex((x) => x.slide_id === state.sel);
+      const j = i < 0 ? 0 : i + d;
+      if (j >= 0 && j < state.view.length) select(state.view[j].slide_id, { focus: true });
+    }
+
+    tbody.addEventListener("click", (e) => { const tr = e.target.closest("tr[data-id]"); if (tr) select(tr.dataset.id, { scroll: false }); });
+    $("tablebox").addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); step(e.key === "ArrowDown" ? 1 : -1); }
+    });
+    $("prev").addEventListener("click", () => step(-1));
+    $("next").addEventListener("click", () => step(1));
+    document.querySelectorAll("thead th").forEach((th) => th.querySelector("button").addEventListener("click", () => {
+      const k = th.dataset.key;
+      if (state.key === k) state.dir = -state.dir; else { state.key = k; state.dir = k === "prob" ? -1 : 1; }
+      render(); if (state.sel) select(state.sel);
+    }));
+    document.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => {
+      state.filter = b.dataset.filter;
+      document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", String(c === b)));
+      render();
+      const keep = state.view.some((x) => x.slide_id === state.sel);
+      if (state.view.length) select(keep ? state.sel : state.view[0].slide_id);
+    }));
+    $("q").addEventListener("input", (e) => {
+      state.q = e.target.value.trim().toLowerCase();
+      render();
+      if (state.view.length && !state.view.some((x) => x.slide_id === state.sel)) select(state.view[0].slide_id);
+    });
+    window.addEventListener("hashchange", () => select(location.hash.slice(1)));
+
+    render();
+    const start = location.hash.slice(1);
+    select(slides.some((s) => s.slide_id === start) ? start : state.view[0].slide_id, { scroll: true });
+  }
+
+  load().then(main).catch((e) => {
+    $("lead").innerHTML = "";
+    const p = document.createElement("p");
+    p.className = "err";
+    p.textContent = `The slide index could not be loaded (${e.message}). Serve this folder over HTTP, for example with ` +
+      "`python -m http.server`, rather than opening the file directly.";
+    $("lead").replaceWith(p);
+  });
+})();
+</script>
+</body>
+</html>
