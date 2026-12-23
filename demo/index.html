@@ -81,13 +81,13 @@
 
   .tablebox {
     background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius);
-    max-height: calc(100vh - 120px); min-height: 360px; overflow: auto;
+    max-height: calc(100vh - 120px); min-height: 360px; overflow: auto; position: relative;
   }
   @media (max-width: 980px) { .tablebox { max-height: 420px; } }
-  table { border-collapse: collapse; width: 100%; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+  table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13.5px; font-variant-numeric: tabular-nums; }
   thead th {
     position: sticky; top: 0; background: var(--surface); z-index: 1; text-align: left; font-weight: 600;
-    border-bottom: 1px solid var(--rule); padding: 0;
+    padding: 0; box-shadow: 0 -12px 0 var(--surface), inset 0 -1px 0 var(--rule);
   }
   th button {
     font: inherit; color: inherit; background: none; border: 0; padding: 9px 10px; width: 100%; text-align: left;
@@ -394,7 +394,7 @@ python app.py</pre>
       state.sel = id;
       tbody.querySelectorAll("tr").forEach((tr) => tr.setAttribute("aria-current", String(tr.dataset.id === id)));
       const tr = tbody.querySelector(`tr[data-id="${id}"]`);
-      if (tr && scroll) tr.scrollIntoView({ block: "nearest" });
+      if (tr && scroll) scrollRow(tr);
       if (tr && focus) tr.focus({ preventScroll: true });
       $("v-title").textContent = s.slide_id;
       const outcome = s.missed ? " A metastasis the model missed at the threshold." :
@@ -409,6 +409,13 @@ python app.py</pre>
       const i = state.view.findIndex((x) => x.slide_id === id);
       $("prev").disabled = i <= 0; $("next").disabled = i < 0 || i >= state.view.length - 1;
       if (location.hash !== `#${id}`) history.replaceState(null, "", `#${id}`);
+    }
+    function scrollRow(tr) {
+      // scroll the list only, never the page: the row ends up below the sticky header and inside the box
+      const box = $("tablebox"), head = box.querySelector("thead").offsetHeight;
+      const top = tr.offsetTop - head, bottom = tr.offsetTop + tr.offsetHeight;
+      if (top < box.scrollTop) box.scrollTop = top;
+      else if (bottom > box.scrollTop + box.clientHeight) box.scrollTop = bottom - box.clientHeight;
     }
     function step(d) {
       const i = state.view.findIndex((x) => x.slide_id === state.sel);
