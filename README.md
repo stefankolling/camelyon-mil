@@ -25,6 +25,9 @@ Both pre-specified hypotheses are met. The full report, generated from the resul
   - **CAMELYON16 test:** sensitivity 0.898 (0.796–0.980) at specificity 1.000, below the 95 % the threshold was set
     for. All 5 missed slides are micrometastases; in each, at most 2 tiles (112 µm) lie at least half inside the annotated
     tumour. The unadapted model caught every macrometastasis in both datasets.
+  - **Error review:** the author classed all 5 misses as very small deposits, with no artefact seen. Measured post
+    hoc from the annotations, their largest tumour regions are 0.08–0.38 mm across. In two of them (test_110,
+    test_116) the model ranked the tumour tiles first, and the slide score stayed just under the threshold.
 - **Adaptation to the new hospitals:**
   - **Recalibration** on 25 patients fixed the calibration, which is what it is for. On CAMELYON17 held-out, the
     calibration slope rose from 0.68 to 0.90 and the intercept from −2.23 to −0.16; the Brier score fell from 0.044 to
@@ -155,6 +158,8 @@ uv run cm package                       # release/model-m: weights, config, mode
   hospitals.
 - **Overlapping patients.** A patient in both CAMELYON16 and CAMELYON17 cannot be ruled out (Radboud and Utrecht
   contributed to both). Only copies of the same section were ruled out.
+- **Tissue mask.** At some slide edges the mask lets dark scanner background through. These tiles appear among the
+  top tiles of 34 test slides, but they contribute about 0 to the score.
 - **Slide level only.** The model is not a lesion detector. Its maps are explanations, not segmentations.
 - **Error review.** The author categorised the model's errors without a pathologist.
 - **Operating point.** The triage threshold, set on CAMELYON16 training, gave less than its target sensitivity on

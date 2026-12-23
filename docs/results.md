@@ -433,9 +433,9 @@ C16-test slides left out as technical failures (no features, no prediction; SAP 
 | sinus histiocytes | 0 | 0 |
 | capsule or fat | 0 | 0 |
 | artefact | 0 | 0 |
-| very small deposit | 0 | 0 |
+| very small deposit | 5 | 0 |
 | other | 0 | 0 |
-| not yet reviewed | 5 | 0 |
+| not yet reviewed | 0 | 0 |
 
 **Example maps and galleries** (CAMELYON16 test slides; red is towards tumour, blue against):
 
