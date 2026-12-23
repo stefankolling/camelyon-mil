@@ -119,6 +119,12 @@ def read_annotation(path: Path) -> Annotation:
     The file must be named after a train tumour slide (AnnotationRefused, raised before it is opened). A file that
     cannot be read raises AnnotationError (any other group, a coordinate that is not a number, not XML)."""
     _require_train_tumour(Path(path).stem)
+    return _parse_asap(path)
+
+
+def _parse_asap(path: Path) -> Annotation:
+    """The ASAP XML of any annotation file, with no check of whose slide it is: the callers own that rule
+    (read_annotation: train tumour slides; explain.read_test_annotation: behind the stamp-2 gate)."""
     name = Path(path).name
     try:
         root = ET.parse(path).getroot()

@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 import statistics
 import sys
 import urllib.error
@@ -18,6 +19,21 @@ from pathlib import Path
 from .config import NUM_WORKERS, TUMOR_108_MD5, project_paths
 
 KEEP = frozenset({"tumor_108"})   # the benchmark slide stays on disk
+_TRAINING_ID = re.compile(r"(?:normal|tumor)_\d+")
+
+
+def _refusal(cmd: str, e: BaseException, kind: bool = False) -> int:
+    """One line on stderr, `cm <cmd>: <message>` (with the error's type if kind), every CAMELYON16 training slide id
+    masked as <slide>: an error of the explain or demo commands must not name a training slide beside the test
+    slides. Returns 1."""
+    msg = _TRAINING_ID.sub("<slide>", " ".join(str(e).split()))
+    print(f"cm {cmd}: " + (f"{type(e).__name__}: " if kind else "") + msg, file=sys.stderr)
+    return 1
+
+
+def _f3(x) -> str:
+    """x to 3 decimals; "n/a" for None or nan (a summary with nothing scored)."""
+    return f"{x:.3f}" if isinstance(x, int | float) and math.isfinite(x) else "n/a"
 
 
 class AlreadyRunning(RuntimeError):
@@ -102,6 +118,56 @@ def build_parser() -> argparse.ArgumentParser:
     qg = sub.add_parser("qc-glass", help="check 5: tinted glass the tissue mask takes for tissue, on every "
                                          "CAMELYON16 feature file and CAMELYON17 probe image")
     qg.add_argument("--jobs", type=int, default=4)
+    tr = sub.add_parser("train", help="train the MIL arms: stratified 5-fold CV on the CAMELYON16 training slides")
+    tr.add_argument("--arm", choices=["M", "A-raw", "A-mac", "B-mean", "B-r50", "all"], required=True)
+    tr.add_argument("--max-epochs", type=int, default=None, help="at least 1 (default: the SAP's 200)")
+    tr.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto")
+    tr.add_argument("--force", action="store_true", help="overwrite an existing runs/<arm>/; a crash mid-arm leaves a "
+                    "partial runs/<arm>/, so rerun with --force")
+    arms = ["M", "A-raw", "A-mac", "B-mean", "B-r50", "all"]
+    ad = sub.add_parser("adapt", help="recalibrate and fine-tune the trained arms on the CAMELYON17 adaptation "
+                                      "slides, less any recorded technical failure (writes runs/<arm>/recal*.json "
+                                      "and ft_fold*.pt)")
+    pd = sub.add_parser("predict", help="write the frozen predictions runs/predictions/<arm>.csv and .json, on the "
+                                        "CPU (no labels; prints counts only)")
+    for q in (ad, pd):
+        q.add_argument("--arm", choices=arms, required=True)
+        q.add_argument("--force", action="store_true", help="overwrite the existing outputs")
+    ad.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto",
+                    help="the fine-tuning device; the logits the recalibrations are fitted on are computed on the CPU, "
+                         "as `cm predict` computes them (deviations entry 9)")
+    pd.add_argument("--device", choices=["auto", "cpu", "mps"], default=None,
+                    help="ignored: the frozen predictions are always computed on the CPU (deterministic; deviations "
+                         "entry 9)")
+    sub.add_parser("frozen-files", help="list the files stamp 2 freezes, one path per line: every arm's models, "
+                                        "thresholds and adaptation files, and the predictions (refuses an incomplete "
+                                        "arm, and files that are not one chain: thresholds from oof.csv, "
+                                        "recalibrations from the c17-adapt predictions, a spot re-score); for "
+                                        "`cm stamp stamp2 $(cm frozen-files)`")
+    ev = sub.add_parser("evaluate", help="the SAP's evaluation, once, after stamp 2: the gate, then H1, H2 and every "
+                                         "analysis (writes runs/results/)")
+    ev.add_argument("--allow-code-change", metavar="REASON", default=None,
+                    help="run although the evaluation code (every package module `cm evaluate` runs) differs "
+                         "from stamp 2's commit, or an untracked module sits beside it; recorded as a deviation")
+    ev.add_argument("--n-boot", type=int, default=None,
+                    help="bootstrap resamples (default: the SAP's 10,000); for tests and dry runs only, and recorded")
+    ev.add_argument("--force", metavar="REASON", default=None,
+                    help="run again over runs/results/results.json: the earlier results are kept and the rerun "
+                         "recorded with its reason")
+    em = sub.add_parser("explain-maps", help="after stamp 2: per-tile contributions of model M's fold models, a "
+                                             "contribution map and a tile gallery per CAMELYON16 test slide, and the "
+                                             "morphology clusters (writes runs/explain/; label-free)")
+    em.add_argument("--arm", choices=["M"], default="M", help="SAP §7.7 explains model M only")
+    sub.add_parser("explain-eval", help="after stamp 2 and `cm evaluate`: download the CAMELYON16 test annotations of "
+                                        "the positive slides (network), then the localisation, the deletion test and "
+                                        "the error-review sheets (writes runs/explain/)")
+    sub.add_parser("report", help="after `cm evaluate` and the explain commands (and stamp 2): write docs/figures/ and "
+                                  "docs/results.md from the result files; a missing input leaves its section out")
+    sub.add_parser("demo-assets", help="after `cm package`, `cm explain-maps` and `cm evaluate` (and stamp 2): "
+                                       "build release/space/, a Hugging Face Space folder with the Gradio demo, the "
+                                       "model and the test-slide assets (not uploaded)")
+    sub.add_parser("package", help="after stamp 2 (the gate), `cm adapt` and ideally `cm evaluate`: build "
+                                   "release/model-m/ (safetensors, config.json, model card, inference.py); local only")
     sub.add_parser("data-report", help="write docs/data-validation.md from the outputs of the data checks")
     st = sub.add_parser("stamp", help="hash files into stamps/<name>/MANIFEST.txt and time-stamp it with "
                                       "OpenTimestamps (sends one SHA-256 to the public calendars)")
@@ -272,6 +338,7 @@ def _qc_tumour(paths, any_mask: bool = False) -> int:
 
 def _extract(args, parser, paths) -> int:
     """`cm extract`, run under the set's lock (_single_instance)."""
+    from .features import failures_csv
     from .manifest import read_records
     from .runner import RunStopped, extract_job, pilot_ids, plan_jobs, run_jobs
     records = read_records(paths.manifest)
@@ -288,7 +355,7 @@ def _extract(args, parser, paths) -> int:
             + ("only the bytes extraction reads, MD5 not checked, kept slides whole; docs/notes/range-reads.md)"
                if args.fetch == "range" else "whole slides, MD5 checked)"))
         try:
-            summary = run_jobs(jobs, run_one, paths.logs / f"failures-{args.set}.csv", log=log, keep_ids=KEEP,
+            summary = run_jobs(jobs, run_one, failures_csv(paths, args.set), log=log, keep_ids=KEEP,
                                fetch_mode=args.fetch)
         except RunStopped:
             return 3                          # already logged: why, and that the same command resumes
@@ -313,6 +380,38 @@ def _probe(args, parser, paths) -> int:
     log(f"probe {args.set}: done {s.done}, skipped {s.skipped}, failed {s.failed}"
         + (f", stopped: {s.stop_reason}" if s.stopped else ""))
     return 3 if s.stopped else (1 if s.failed else 0)
+
+
+def _adapt_predict(args, paths) -> int:
+    """cm adapt / cm predict: counts only, never a score or a label (SAP §6.6)."""
+    from . import adapt, mil, predict
+    names = [n for n in mil.TRAIN_ORDER if args.arm in ("all", n)]
+    outputs = {"adapt": lambda n: [paths.runs / n / "recal.json", paths.runs / n / "ft_recal.json",
+                                   paths.runs / n / "recal_per_hospital.json",
+                                   *sorted((paths.runs / n).glob("ft_fold*.pt"))],
+               "predict": lambda n: [paths.runs / "predictions" / f"{n}.csv",
+                                     predict.companion_path(paths, n)]}[args.cmd]
+    existing = [p for n in names for p in outputs(n) if p.exists()]
+    if existing and not args.force:
+        print(f"cm {args.cmd}: {existing[0]} already exists; use --force to overwrite", file=sys.stderr)
+        return 1
+    if args.cmd == "predict":
+        ignored = f" (--device {args.device} ignored)" if args.device not in (None, "cpu") else ""
+        print(f"cm predict: device cpu{ignored}")
+        for n in names:
+            predict.predict_arm(paths, mil.ARMS[n])
+        return 0
+    import torch
+    device = args.device
+    if device == "mps" and not torch.backends.mps.is_available():
+        print("cm adapt: --device mps, but MPS is not available on this machine", file=sys.stderr)
+        return 1
+    if device == "auto":
+        device = "mps" if torch.backends.mps.is_available() else "cpu"
+    print(f"cm adapt: device {device} for the fine-tuning; device cpu for the logits the recalibrations are fitted on")
+    for n in names:
+        adapt.adapt_arm(paths, mil.ARMS[n], torch.device(device))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -504,6 +603,115 @@ def _main(argv: list[str] | None) -> int:
             print(f"centre {c}: " + ", ".join(f"{role} {by[(c, role)]}" for role in ("adaptation", "held-out",
                                                                                    "excluded")))
         print(f"split: {paths.docs_data / 'c17_split.csv'}; counts: {paths.meta / 'c17_split_counts.csv'}")
+        return 0
+    if args.cmd == "train":
+        from . import mil
+        if args.max_epochs is not None and args.max_epochs < 1:
+            print("cm train: --max-epochs must be at least 1", file=sys.stderr)
+            return 1
+        names = list(mil.TRAIN_ORDER) if args.arm == "all" else [args.arm]
+        existing = [n for n in names if (paths.runs / n).exists()]
+        if existing and not args.force:
+            print(f"cm train: {', '.join(str(paths.runs / n) for n in existing)} already exists; use --force to "
+                  "overwrite", file=sys.stderr)
+            return 1
+        import torch
+        device = args.device
+        if device == "mps" and not torch.backends.mps.is_available():
+            print("cm train: --device mps, but MPS is not available on this machine", file=sys.stderr)
+            return 1
+        if device == "auto":
+            device = "mps" if torch.backends.mps.is_available() else "cpu"
+        print(f"cm train: device {device}")
+        epochs = mil.MAX_EPOCHS if args.max_epochs is None else args.max_epochs
+        mil.train_arms(paths, names, torch.device(device), epochs)
+        return 0
+    if args.cmd in ("adapt", "predict"):
+        return _adapt_predict(args, paths)
+    if args.cmd == "frozen-files":
+        from . import evaluate
+        if problems := evaluate.check_frozen(paths):
+            print("cm frozen-files: " + "; ".join(" ".join(p.split()) for p in problems), file=sys.stderr)
+            return 1
+        print("\n".join(evaluate.frozen_files(paths)))
+        return 0
+    if args.cmd == "evaluate":
+        from . import evaluate
+        try:
+            results = evaluate.run(paths, allow_code_change=args.allow_code_change,
+                                   n_boot=evaluate.N_BOOT if args.n_boot is None else args.n_boot,
+                                   rerun_reason=args.force)
+        except evaluate.EvaluationError as e:
+            print("cm evaluate: " + " ".join(str(e).split()), file=sys.stderr)
+            return 1
+        print("\n".join(evaluate.decision_lines(results)))
+        out = paths.runs / "results"
+        print(f"wrote {out / 'results.json'} and {out / 'tables'}/")
+        return 0
+    if args.cmd == "explain-maps":
+        from . import evaluate, explain
+        from .features import FeatureSetError
+        try:
+            evaluate.check_stamp2(paths)
+            res = explain.run(paths, args.arm)
+        except evaluate.EvaluationError as e:
+            return _refusal("explain-maps", e)
+        except (FeatureSetError, FileNotFoundError, ValueError) as e:
+            return _refusal("explain-maps", e, kind=True)
+        print(f"{res['slides']} slides ({res['technical_failures']} recorded technical failures left out); clusters "
+              f"from {res['cluster_tiles']} tiles, sizes {res['cluster_sizes']}")
+        print(f"wrote {explain.explain_dir(paths)}/")
+        return 0
+    if args.cmd == "explain-eval":
+        from . import evaluate, explain, qc
+        from .features import FeatureSetError
+        try:
+            evaluate.check_stamp2(paths)
+            res = explain.run_eval(paths)
+        except (evaluate.EvaluationError, FileNotFoundError, qc.AnnotationError, urllib.error.HTTPError,
+                FeatureSetError) as e:
+            return _refusal("explain-eval", e, kind=True)
+        loc, dele, err = res["localisation"], res["deletion"], res["error_review"]
+        print(f"localisation: {loc['n_scored']} of {loc['n_positive']} positive slides in the median, tile AUC "
+              f"median {_f3(loc['median'])} (IQR {_f3(loc['q1'])} to {_f3(loc['q3'])}); "
+              f"{len(loc.get('separate') or {})} reported separately, {len(loc['no_tumour_tile'])} with no tumour "
+              f"tile, {len(loc['annotation_missing'])} without an annotation, "
+              f"{len(loc.get('annotation_unreadable') or {})} with an unreadable annotation, "
+              f"{len(loc.get('technical_failure') or [])} technical failures")
+        print(f"deletion test: {dele['n_slides']} true-positive slides")
+        print(f"error review: {err['false_negatives']} false negatives, {err['false_positives']} false positives; "
+              f"{len(res.get('technical_failures') or [])} c16-test technical failures left out")
+        print(f"wrote {explain.explain_dir(paths)}/")
+        return 0
+    if args.cmd == "report":
+        from . import evaluate, report
+        try:
+            res = report.run(paths)
+        except evaluate.EvaluationError as e:
+            print("cm report: " + " ".join(str(e).split()), file=sys.stderr)
+            return 1
+        print(f"wrote {res['results_md']} and {len(res['figures'])} figures in {res['results_md'].parent / 'figures'}/")
+        return 0
+    if args.cmd == "package":
+        from . import evaluate, package
+        try:
+            out = package.run(paths)
+        except (evaluate.EvaluationError, FileNotFoundError, ValueError) as e:
+            print("cm package: " + " ".join(str(e).split()), file=sys.stderr)
+            return 1
+        print(f"wrote {out}/ ({len(list(out.iterdir()))} files); not uploaded")
+        return 0
+    if args.cmd == "demo-assets":
+        from . import demo_assets, evaluate
+        from .features import FeatureSetError
+        try:
+            out = demo_assets.run(paths)
+        except (evaluate.EvaluationError, FileNotFoundError, ValueError, FeatureSetError) as e:
+            return _refusal("demo-assets", e)
+        mb = sum(f.stat().st_size for f in out.rglob("*") if f.is_file()) / 1e6
+        summary = json.loads((out / "assets" / demo_assets.SUMMARY).read_text())
+        print(f"wrote {out}/ ({summary['slides']} slides, {len(summary['technical_failures'])} c16-test technical "
+              f"failures left out, {mb:.0f} MB); not uploaded")
         return 0
     if args.cmd == "data-report":
         from .validation import write_report

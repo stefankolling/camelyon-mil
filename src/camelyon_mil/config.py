@@ -40,6 +40,35 @@ MAX_CONSECUTIVE_DOWNLOAD_FAILURES = 3     # other download errors in a row (disk
 
 TUMOR_108_MD5 = "115fc4481e0519fff513f34d975d4397"   # the benchmark slide, kept on disk for `cm smoke`
 
+# MIL training (SAP §6.2-6.4, §6.6, §6.7); CLAM's own CAMELYON16 values (decision D1)
+MASTER_SEED = 1            # §6.7: fixes folds, inner split, initialisation and epoch order
+N_FOLDS = 5                # §6.4: outer folds
+INNER_VAL_FRACTION = 0.15  # §6.4: share of each training fold held out for early stopping
+HIDDEN_DIM = 512           # §6.2: CLAM "small"
+ATTN_DIM = 256             # §6.2
+DROPOUT = 0.25             # §6.2, §6.3
+LR = 2e-4                  # §6.3
+WEIGHT_DECAY = 1e-5        # §6.3
+MAX_EPOCHS = 200           # §6.3
+PATIENCE = 20              # §6.3: epochs without a better validation loss
+MIN_EPOCHS = 50            # §6.3: never stop before
+FT_EPOCHS = 10             # §6.6: fine-tuning epochs on the adaptation set
+FT_LR = 1e-4               # §6.6
+
+# The analysis (SAP §4, §6.5, §7)
+TRIAGE_SENSITIVITY = 0.95  # §6.5: triage, the highest threshold with >= 95 % sensitivity
+FLAG_SPECIFICITY = 0.95    # §6.5: flagging, the lowest threshold with >= 95 % specificity
+H1_ANCHOR = 0.884          # §2.2, §7.2: the best pathologist under time pressure; H1 met if the lower bound is above
+H2_ANCHOR = 0.810          # §2.2, §7.2: the mean of the 11 pathologists; H2 met if the lower bound is above
+N_BOOT = 10_000            # §4.1: percentile bootstrap resamples
+BOOT_SEED = 1              # §4.1: one set of resample indices per analysis set, seed 1
+UNDEFINED_FLAG_FRACTION = 0.01   # §4.1: an interval is flagged if more resamples than this are left out
+H2_CENTRES = (1, 3, 4)     # §3.2, §7.2: the CAMELYON17 hospitals that contributed nothing to CAMELYON16
+H2_ALT_CENTRES = ((0, 3, 4), (0, 1, 4))   # §7.4 (5): the new hospitals if Radboud is centre 1, or centre 3
+LOWESS_FRAC = 0.75         # §7.3 (2): locally linear lowess (statsmodels), span 0.75, no robustness iterations;
+#                            R's loess, used by Van Calster et al., is locally quadratic (deviations entry 8)
+TEST_116 = "test_116"      # §7.4 (6): H1 also without the test slide that shares a case with a training slide
+
 PHIKON_REPO = "owkin/phikon-v2"
 PHIKON_REVISION = "2ae989a9c40cffaa27f0a6cb29cc94d1d6f9a5fd"
 
@@ -82,6 +111,11 @@ class Paths:
         return self.root / "docs" / "data"
 
     @property
+    def runs(self) -> Path:
+        """runs/: models, predictions and results (git-ignored)."""
+        return self.root / "runs"
+
+    @property
     def manifest(self) -> Path:
         return self.meta / "manifest.csv"
 
@@ -99,3 +133,24 @@ def find_root(start: Path | None = None) -> Path:
 
 def project_paths(root: Path | None = None) -> Paths:
     return Paths(root or find_root())
+
+# The explainability outputs (SAP §7.7)
+GALLERY_TILES = 8          # §7.7: the highest-contributing tiles shown per slide
+CLUSTER_K = 8              # §7.7: k-means clusters of the top-contributing tiles
+CLUSTER_N_INIT = 10        # §7.7: k-means restarts (seed MASTER_SEED)
+CLUSTER_TOP_FRACTION = 0.01   # §7.7: the top 1 % contributing tiles of each CAMELYON16 test slide
+CLUSTER_EXAMPLES = 6       # §7.7: the tiles closest to each centroid shown
+MAP_ALPHA = 0.55           # contribution maps: opacity of the coloured tiles over the thumbnail
+
+# Label-based checks of the explanations (SAP §7.7)
+TUMOUR_TILE_FRACTION = 0.5     # §7.7: a tile is tumour if at least this share of its area is in tumour polygons
+EXCLUDED_TILE_FRACTION = 0.5   # §7.7: a tile at least this share inside exclusion polygons is left out
+DELETION_TOP_K = (1, 5, 20)    # §7.7: deletion test, the top k tiles removed
+DELETION_TOP_FRACTION = (0.01, 0.05)   # §7.7: deletion test, the top 1 % and 5 % (ceil) removed
+DELETION_RANDOM_DRAWS = 100    # §7.7: random baseline, draws per case (rng seeded with MASTER_SEED and the slide)
+DELETION_RATIO_MIN_RANDOM = 0.01   # §7.7, deviations entry 10: the ratio top / random is reported only when the
+#                                    median random drop exceeds this (logit); otherwise it is not defined
+NOT_EXHAUSTIVELY_ANNOTATED = ("test_114",)   # §7.7, deviations entry 12: a scored positive slide among these has its
+#                                              localisation AUC reported separately, outside the median and IQR
+ERROR_CATEGORIES = ("germinal centre", "sinus histiocytes", "capsule or fat", "artefact", "very small deposit",
+                    "other")   # §7.7, D14: the author's categories for the false negatives and positives

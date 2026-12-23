@@ -17,12 +17,19 @@ dependencies = [
   "tifffile>=2025.1.10",
   "imagecodecs>=2025.3.30",
   "opentimestamps-client>=0.8.0",
+  "scikit-learn>=1.10.0",
+  "statsmodels>=0.15.0",
+  "matplotlib>=3.11.2",
+  "safetensors>=0.8.0",
 ]
 
 [project.scripts]
 cm = "camelyon_mil.cli:main"
 
 [dependency-groups]
+demo = [
+    "gradio>=6.34.0",
+]
 dev = ["pytest>=8.3", "ruff>=0.9"]
 
 [build-system]
