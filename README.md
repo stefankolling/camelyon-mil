@@ -88,7 +88,8 @@ Both pre-specified hypotheses are met. The full report, generated from the resul
 - **Two time-stamps.** OpenTimestamps proves when each was made:
   - stamp 1 (the plan, the CAMELYON17 split and the data checks) before any training, anchored in Bitcoin block
     981189;
-  - stamp 2 (every frozen model and prediction, and the evaluation code) before any test label was read.
+  - stamp 2 (every frozen model and prediction, and the evaluation code) before any test label was read,
+    anchored in Bitcoin block 981310.
 
   This is a time-stamp, not a registration in a trial registry.
 - **Sealed labels.** The test and held-out labels stayed sealed in code until stamp 2. The evaluation refuses to run

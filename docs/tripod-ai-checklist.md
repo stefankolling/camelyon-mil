@@ -52,7 +52,7 @@ BMJ 2024;385:e078378).
 | 18a | Funding | None. This is a personal project without funding. |
 | 18b | Conflicts of interest | None declared (README) |
 | 18c | Protocol | SAP v1.0 (time-stamped, stamp 1) and the design spec |
-| 18d | Registration | Not registered in a trial registry. The SAP is time-stamped instead (OpenTimestamps, stamp 1 anchored in Bitcoin block 981189; stamp 2 before the evaluation). |
+| 18d | Registration | Not registered in a trial registry. The SAP is time-stamped instead (OpenTimestamps, stamp 1 anchored in Bitcoin block 981189; stamp 2, before the evaluation, in block 981310). |
 | 18e | Data availability | Public: CAMELYON16 and CAMELYON17 (CC0, AWS open data); the split and the data checks are in `docs/data/` |
 | 18f | Code and model availability | The code is in this repository. The model is in `release/model-m` (CC BY-NC 4.0; Phikon-v2 under Owkin's licence). |
 | 19 | Patient and public involvement | None |
