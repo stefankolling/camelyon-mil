@@ -91,6 +91,11 @@ Both pre-specified hypotheses are met. The full report, generated from the resul
   - stamp 2 (every frozen model and prediction, and the evaluation code) before any test label was read,
     anchored in Bitcoin block 981310.
 
+  `uv run cm stamp-verify stamp1` reports `uv.lock` as changed since stamp 1, as SAP §7.8 planned: the packages for the
+  statistics, the figures, the release and the demo (scikit-learn, statsmodels, matplotlib, safetensors, gradio) were
+  added afterwards. Every package already locked at stamp 1 keeps its version, except tomlkit (a TOML parser that only
+  gradio uses, 0.15.3 → 0.14.0). Stamp 2's commit fixes the lock the evaluation ran on.
+
   This is a time-stamp, not a registration in a trial registry.
 - **Sealed labels.** The test and held-out labels stayed sealed in code until stamp 2. The evaluation refuses to run
   unless its code and the frozen files match stamp 2 byte for byte. Its single run is recorded.
