@@ -1,0 +1,174 @@
+# stamp: stamp2
+# created: 2026-12-23T11:28:11Z
+# git commit: d8de5eb5f54af8900c6d6eba2fa08b1218013850
+# format: the SHA-256 of each file, two spaces, its path from the repository root
+# not in git: runs/A-mac/fold0.pt
+# not in git: runs/A-mac/fold1.pt
+# not in git: runs/A-mac/fold2.pt
+# not in git: runs/A-mac/fold3.pt
+# not in git: runs/A-mac/fold4.pt
+# not in git: runs/A-mac/ft_fold0.pt
+# not in git: runs/A-mac/ft_fold1.pt
+# not in git: runs/A-mac/ft_fold2.pt
+# not in git: runs/A-mac/ft_fold3.pt
+# not in git: runs/A-mac/ft_fold4.pt
+# not in git: runs/A-mac/ft_recal.json
+# not in git: runs/A-mac/oof.csv
+# not in git: runs/A-mac/recal.json
+# not in git: runs/A-mac/recal_per_hospital.json
+# not in git: runs/A-mac/thresholds.json
+# not in git: runs/A-raw/fold0.pt
+# not in git: runs/A-raw/fold1.pt
+# not in git: runs/A-raw/fold2.pt
+# not in git: runs/A-raw/fold3.pt
+# not in git: runs/A-raw/fold4.pt
+# not in git: runs/A-raw/ft_fold0.pt
+# not in git: runs/A-raw/ft_fold1.pt
+# not in git: runs/A-raw/ft_fold2.pt
+# not in git: runs/A-raw/ft_fold3.pt
+# not in git: runs/A-raw/ft_fold4.pt
+# not in git: runs/A-raw/ft_recal.json
+# not in git: runs/A-raw/oof.csv
+# not in git: runs/A-raw/recal.json
+# not in git: runs/A-raw/recal_per_hospital.json
+# not in git: runs/A-raw/thresholds.json
+# not in git: runs/B-mean/fold0.pt
+# not in git: runs/B-mean/fold1.pt
+# not in git: runs/B-mean/fold2.pt
+# not in git: runs/B-mean/fold3.pt
+# not in git: runs/B-mean/fold4.pt
+# not in git: runs/B-mean/ft_fold0.pt
+# not in git: runs/B-mean/ft_fold1.pt
+# not in git: runs/B-mean/ft_fold2.pt
+# not in git: runs/B-mean/ft_fold3.pt
+# not in git: runs/B-mean/ft_fold4.pt
+# not in git: runs/B-mean/ft_recal.json
+# not in git: runs/B-mean/oof.csv
+# not in git: runs/B-mean/recal.json
+# not in git: runs/B-mean/recal_per_hospital.json
+# not in git: runs/B-mean/thresholds.json
+# not in git: runs/B-r50/fold0.pt
+# not in git: runs/B-r50/fold1.pt
+# not in git: runs/B-r50/fold2.pt
+# not in git: runs/B-r50/fold3.pt
+# not in git: runs/B-r50/fold4.pt
+# not in git: runs/B-r50/ft_fold0.pt
+# not in git: runs/B-r50/ft_fold1.pt
+# not in git: runs/B-r50/ft_fold2.pt
+# not in git: runs/B-r50/ft_fold3.pt
+# not in git: runs/B-r50/ft_fold4.pt
+# not in git: runs/B-r50/ft_recal.json
+# not in git: runs/B-r50/oof.csv
+# not in git: runs/B-r50/recal.json
+# not in git: runs/B-r50/recal_per_hospital.json
+# not in git: runs/B-r50/thresholds.json
+# not in git: runs/M/fold0.pt
+# not in git: runs/M/fold1.pt
+# not in git: runs/M/fold2.pt
+# not in git: runs/M/fold3.pt
+# not in git: runs/M/fold4.pt
+# not in git: runs/M/ft_fold0.pt
+# not in git: runs/M/ft_fold1.pt
+# not in git: runs/M/ft_fold2.pt
+# not in git: runs/M/ft_fold3.pt
+# not in git: runs/M/ft_fold4.pt
+# not in git: runs/M/ft_recal.json
+# not in git: runs/M/oof.csv
+# not in git: runs/M/recal.json
+# not in git: runs/M/recal_per_hospital.json
+# not in git: runs/M/thresholds.json
+# not in git: runs/predictions/A-mac.csv
+# not in git: runs/predictions/A-mac.json
+# not in git: runs/predictions/A-raw.csv
+# not in git: runs/predictions/A-raw.json
+# not in git: runs/predictions/B-mean.csv
+# not in git: runs/predictions/B-mean.json
+# not in git: runs/predictions/B-r50.csv
+# not in git: runs/predictions/B-r50.json
+# not in git: runs/predictions/M.csv
+# not in git: runs/predictions/M.json
+3914697000524ecd877cc8c0104e088cf276b6916a65edd8d28633eb86f5177f  runs/A-mac/fold0.pt
+31e5faa932e0fbdfa0e8c5f418516f82e467850f2d247ac39ab8f68b26c9bf20  runs/A-mac/fold1.pt
+ddffe2db542f4fa77ae72f43b6d4906118491ec3ba70f5dbdcadc7443424b1dc  runs/A-mac/fold2.pt
+86beda7e0dbd208ad43bbe18b735b68f21711c83013c00f7a87f6a351606d86e  runs/A-mac/fold3.pt
+c9ebfb1362361eb74facfdb216e09324c9601761434105e35b184f96d0a00e15  runs/A-mac/fold4.pt
+08e1861313698eb80354d685a03d36163e41eab9cb03447926ab1dec74a92726  runs/A-mac/ft_fold0.pt
+f426690fb8fbf19c5e3fef1bf61b37e42cc5ea3c345a82e5f3cfd254edd3e5f5  runs/A-mac/ft_fold1.pt
+6aef7566f603c8e27616704ccc8641e858b26939ef7745745182ecffb493bfe6  runs/A-mac/ft_fold2.pt
+8fde391492faf2c7ddf49c22e41d1aa3fac9de282bc06f40e4844111637a263c  runs/A-mac/ft_fold3.pt
+ae856bb39d4cb65fcae73bb66053abcabb1b0900539d1c4d2a766068f767fd64  runs/A-mac/ft_fold4.pt
+0daa54e6491c9a39393497316996ceb741d07557cfebb59bffc2bee31d6d6f8d  runs/A-mac/ft_recal.json
+be95ddf6db4e6c5e374ecbb22fdbdcef32f29d6555ca37b730878e8c07a957b4  runs/A-mac/oof.csv
+aaefd1976b95d56abf5f38f0a93fea67ed3b80d876cf300d0cf3f2d0c2e54ada  runs/A-mac/recal.json
+30e71cdf32ed78ba6adbfad56af8b519c185ba2fdcdd47a30d19a17d5736f237  runs/A-mac/recal_per_hospital.json
+80488f34eb572b1ba99051e3e714cdf790cf468160cf1face36a72e808c302f4  runs/A-mac/thresholds.json
+38b79d32ed7742a04fdde3cc53dd07c4b09b6e31cdccaf705c5debf8d7848fd2  runs/A-raw/fold0.pt
+b57754de5b50e8f58e1227f7332a3ea47f6b1f9bd428f8041977079326a5f15d  runs/A-raw/fold1.pt
+67728d7a41d16e0850b7caa24da6170ace46f86e251976752e2e21ce7216cadd  runs/A-raw/fold2.pt
+dbb743061b703922a00c4d9eed1095664e8c04965222e3d2920327e3905693bd  runs/A-raw/fold3.pt
+80a647576f3c808da065c4edd6ee283da8370ce40070e369735605e340859841  runs/A-raw/fold4.pt
+8660020147e36aabfdbfe3dc21d2029a0ef4e62c5b8413c9fd26a86d366dcca9  runs/A-raw/ft_fold0.pt
+73741d67b92674e261f5fda46b47aa22bdd9a5e516995c01f0c9071373b85687  runs/A-raw/ft_fold1.pt
+d2bb9998327c62ae995904c4f96e6b852d78b5aa769a1278b7a80579f5e81e20  runs/A-raw/ft_fold2.pt
+2288525c667969050ad6e645a6ca25eea0026a9f01387fa262441f1cfb6b88cd  runs/A-raw/ft_fold3.pt
+2ff4382fb543cf868bfed6df66955750d3d66f8343fef8949023a41e0f7e1229  runs/A-raw/ft_fold4.pt
+a56e0ccedd54b5b3d666832dc373c9d7d15adc2ef2ee6f46a9ddcc44a20cb7a3  runs/A-raw/ft_recal.json
+0a86756f8b0c8da848d215a3358efab89bac5f578d9ec3438506cb1346383ed3  runs/A-raw/oof.csv
+d6e87b9fef01abf273e4f83801d5cd5d773a9f2256110abedb73863beef1ebca  runs/A-raw/recal.json
+c0a069def2da4ae761951a310802bc6dc891b85ee00e7c82d9dc6645a78dda7e  runs/A-raw/recal_per_hospital.json
+1ce4870f1fa9516501229f6eb11499ccc56f31757ab4d1a3484fa0e21da77a87  runs/A-raw/thresholds.json
+bbe07159379163fe785b44b229e009797b5138af049179c47cbefba4b7814fbe  runs/B-mean/fold0.pt
+cc33cd106b1733405e29ea4b687832179f886421bbfe79b4892e39caa5c46078  runs/B-mean/fold1.pt
+c25891eebf6099925b6e4a23eb07d8185f52d8c1d00b1050232920508c681e3e  runs/B-mean/fold2.pt
+53f163063c537fec48e14efd6d82e350c38abca18e58480b1f59babb0c7e1cba  runs/B-mean/fold3.pt
+65feb76c8390d56829938cf814464859e2a5fcaabd08c6f293716fd4ffb5aba8  runs/B-mean/fold4.pt
+18b1840feb862e7efaec2eca5d4462727a55c7e1d45f70d096daa1ed99126f91  runs/B-mean/ft_fold0.pt
+28c343cca8e80abd31198a61a75ece47c1e39d85d3784ce30933d45fcc3535f1  runs/B-mean/ft_fold1.pt
+bc544a40c68831142a947276acd722efdc8d54bb7d9c0561c5b4be1561856bbf  runs/B-mean/ft_fold2.pt
+607e7610db9db86c9107733660bc127a0ebfb9b32885b6842e7988ae3f50beff  runs/B-mean/ft_fold3.pt
+88c7ce1642bc7eee164b761538c3602cacc06d53e8c4df3783209d339880ac6e  runs/B-mean/ft_fold4.pt
+8fb26118c00b92f74c3fc0366883e98c199396d6b8307651a7998dd0023a2739  runs/B-mean/ft_recal.json
+b22e5560157e214396d6bf7324c746f037de588caa1b60a78dc5cdd6a75ebb80  runs/B-mean/oof.csv
+a6523170a3eb536a1f9ebc89807c848bc7bc5581d0c2c1adbe387b845062ab17  runs/B-mean/recal.json
+6e158e9acccfd7ae2eaf5830e96f8f102f270cf91a20eb65c34f40797a023326  runs/B-mean/recal_per_hospital.json
+3ebbabc15ee79d8f2cc501a31ac3d1aef28de1247023636535bf0986c296512c  runs/B-mean/thresholds.json
+8410b95a20a2a2a9f464d9405f036c26ecf987058442def4662da6eeda8bdf71  runs/B-r50/fold0.pt
+278a2ea4d6c8b395a9d3c5055ee7d55cdb36c44b4b3f23b7872b41300635b2a4  runs/B-r50/fold1.pt
+c14e7998db1853d3105349d4ca0d217fe0c1728c8a939fe15f932ed842e8868e  runs/B-r50/fold2.pt
+0ae1b881b65379b1ad937f954708070d28c728c1fd904ae1352cc4d05726d592  runs/B-r50/fold3.pt
+0eb8c8ee656eccc583965e2f1a4440184f29ecd13908723cf638cf9fd40c12f0  runs/B-r50/fold4.pt
+0f9151dd0283d41bbfc0383443b1f035ba71b0ff62b68ca459436c52c6ec3cae  runs/B-r50/ft_fold0.pt
+edf111c1cb07b06c27304e9441d2cef2e2499ec785bcf1576ac2f7fa44d614ba  runs/B-r50/ft_fold1.pt
+af17cb2d54bfbd24d2aa93456bb00a0d927cc12262160589c5b96a18901f313c  runs/B-r50/ft_fold2.pt
+95733f4ef6468ef59a9106660b17b2e92d8a6f89523eca67f783c1e83fde446b  runs/B-r50/ft_fold3.pt
+abcc110d3891c00fe752a6cc046c0d5fee42f69b1f0d8db1a9635b24b58589fc  runs/B-r50/ft_fold4.pt
+ce20e857ec2ec32bb742fbba984f854c0ad93796ca086b970ffab85087a73c42  runs/B-r50/ft_recal.json
+b2389f982a24713c207389ee3bd0e4746233b915bc568351e023414b1e104809  runs/B-r50/oof.csv
+6241e20d4615e75639ab257b71c1779f2938b2a71148f0d6d3e6180857007da4  runs/B-r50/recal.json
+ec2d32efac27ced482931dd67aa2114dfd2c739b29530946567b0ac1a8c5b122  runs/B-r50/recal_per_hospital.json
+afff7ea35a34df1771818d45a21b58b0d638df82dff17cb959db4aa6678244e9  runs/B-r50/thresholds.json
+e2047349842bc41b890819258b3219e43efd10338718800cb4f107e48ef3b6f9  runs/M/fold0.pt
+966122ed1ee40b6c9e7333cbc6d3209c91035ebde6b7215565b5e02800de98a9  runs/M/fold1.pt
+409d8d262890f24bc577c52bfadad9f1dcb3425d4296935764ecd79c3d981885  runs/M/fold2.pt
+cb9a1ed249e7e2f1a4ef9209284984d050158bcd7b77facf9489cedfa54aff69  runs/M/fold3.pt
+c2de331248e8d2ee582be397d0b1e3d67c7d6b9a1a5bb04febc353d36043493d  runs/M/fold4.pt
+68df1043be45878fd84e4d968cab480d24841277e9f7cf7da2b247fe6481b846  runs/M/ft_fold0.pt
+83d39a04bc565be693323820a6f54dca93b668ce094a803fa04340b4f59599e8  runs/M/ft_fold1.pt
+55955f3c910e5559be6217da2924498bb45a9ecb2c2bffa48e3e438badb8238f  runs/M/ft_fold2.pt
+435f99cb253a2bbc827eac879c390f30c6df5fce4def3ee1ab6b2270b0edf62d  runs/M/ft_fold3.pt
+ad580738bc5fa6ebbea64ab8dfebe5d2a53534fe20c53f209b725534a4c63507  runs/M/ft_fold4.pt
+b2b3009442ab46074e2aba5252bc35753422b80b134ce9d9970ffacba71142de  runs/M/ft_recal.json
+b54b1062fda371e54bc802becaf8e86b9a4f52083a2393026cf3edd90c11b10a  runs/M/oof.csv
+3c2261e82dce30c37c66df9c94dc7980f5912c80d65f9f8b5bed102f7c7e542f  runs/M/recal.json
+121259509eb807101028dfb6580c5d8b8650249313a63933f7dec2ad6224a99d  runs/M/recal_per_hospital.json
+9946d5104ee124aee4e540bcccd0c6b4cec89ff20c13760fac06ab1b66e2786c  runs/M/thresholds.json
+8eebc2a5da555f18bd73e2bed3af8c433e6bfcec0ef06764482a3f655e0d056b  runs/predictions/A-mac.csv
+10c5765eb1ba0b5dfef2d8dcaebf6724a19c9d7f18598358ac8e6d690004f034  runs/predictions/A-mac.json
+a0abffabe8e5f5567addb5e25c60d262ce2ea67f0c2dd0c43629dd166ff24cdc  runs/predictions/A-raw.csv
+4d18ee1e68a441bbac72edb7eee968630ed43ff75bd4f54791f4a23491cb4484  runs/predictions/A-raw.json
+e2e19818a48648338d275718f20350ed93fb117762923b0cc5d2dd6ea456005e  runs/predictions/B-mean.csv
+5d7403d27cb0f6a3b429aaa5d4e4666772513bea805c7f5fed6ed7153d0a63b4  runs/predictions/B-mean.json
+8a9c5fd844b57ac87df9218b1a4c82b1a3787a370f3c37b9b2a85daf272ab717  runs/predictions/B-r50.csv
+9ceff4b10f104124f59f099c030a4cc9b95838c9dfee6b56d082d2e9de5eb6b8  runs/predictions/B-r50.json
+30a61bdfea8df8d79561486c595c8b09d0adeb75bb24944c5c0998734d428a07  runs/predictions/M.csv
+9b59d1446b32eda5f0f555b72c476134b25e949dfdef8db1b35f6f3fc3ef1693  runs/predictions/M.json
